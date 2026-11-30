@@ -19463,7 +19463,7 @@ function wheelsOf(d, t, eye) {
     wheelState.set(d.id, s = { kind: d.k, t, x: d.x, z: d.z, qy: d.q[1], yaw: 0, spin: 0, steer: 0, go: 0, turn: 0, fresh: true,
       base: Math.max(...zs) - Math.min(...zs), gy: W.at.map(() => NaN), staticL: W.at.map(() => W.rest - 0.1), out: W.at.map(() => ({ pos: [0, 0, 0], quat: [0, 0, 0, 1] })) })
   }
-  const out = s.out, own = d.car ? d : objs.length ? objs.find(o => o.id === d.id && o.car) : null
+  const out = s.out, own = d.car ? d : d.of?.car ? d.of : objs.length ? objs.find(o => o.id === d.id && o.car) : null
   if (own) {
     if (own.parked && !(own.kin && camera && Math.hypot(camera.position.x - own.x, camera.position.z - own.z) < 70)) return null
     const v = own.body.getLinearVelocity()
@@ -20195,14 +20195,24 @@ function parkedStandClear() {
   for (const C of parkedStand.cells.values()) parkedStandDrop(C)
   parkedStand.mat.map.dispose(); parkedStand.mat.roughnessMap.dispose(); parkedStand.mat.dispose(); parkedStand = null
 }
-function parkedLiveFade(m, d, state) {
-  const key = (Math.round(2 * m.position.x) + 4096) * 8192 + Math.round(2 * m.position.z) + 4096, row = parkedStand?.rowByKey.get(key)
+const parkedLiveMap = new Map(), parkedLivePool = []
+let parkedLiveN = 0
+function parkedLiveNote(x, z, cov) {
+  let e = parkedLivePool[parkedLiveN]
+  if (!e) parkedLivePool[parkedLiveN] = e = { x: 0, z: 0, userData: { parkStandFrame: 0, parkCoverage: 1 } }
+  parkedLiveN++
+  e.x = x; e.z = z; e.userData.parkCoverage = cov
+  return e
+}
+function parkedLiveFadeAt(x, z, d, state) {
+  const key = (Math.round(2 * x) + 4096) * 8192 + Math.round(2 * z) + 4096, row = parkedStand?.rowByKey.get(key)
   if (!row || !row.C.sets[1]?.mesh || row.C.sets[1].fresh > 0 || row.C.seen < parkedStand.frame - 1) {
     const f = state.parked ||= {}; f.d = d; f.value = 1; f.t = frameT || performance.now(); return 1
   }
   const near = PARKED.near
   return Math.ceil(periodBlend(state, 'parked', d, near / (1 + PERIOD.fade * 0.5 + PERIOD.hysteresis)) * 64 - 0.5) / 64
 }
+function parkedLiveFade(m, d, state) { return parkedLiveFadeAt(m.position.x, m.position.z, d, state) }
 function parkedStandFade(C) {
   const T = C.sets[1]
   if (!T?.mesh) return
@@ -20231,6 +20241,7 @@ function parkedStandFrame() {
   const stand = S.stand, now = S.frame
   if (now % 600 === 0) stand.clear()
   for (const m of objOf.values()) if (m.visible && m.userData?.P) { m.userData.parkStandFrame = now; const a = Math.round(2 * m.position.x) + 4096, b = Math.round(2 * m.position.z) + 4096; for (let i = -1; i <= 1; i++) for (let j = -1; j <= 1; j++) stand.set((a + i) * 8192 + b + j, m) }
+  for (let k = 0; k < parkedLiveN; k++) { const e = parkedLivePool[k]; e.userData.parkStandFrame = now; const a = Math.round(2 * e.x) + 4096, b = Math.round(2 * e.z) + 4096; for (let i = -1; i <= 1; i++) for (let j = -1; j <= 1; j++) stand.set((a + i) * 8192 + b + j, e) }
   const reach = far * (1 + PERIOD.fade * 0.5 + PERIOD.hysteresis) + e + 68
   let fresh = 0
   for (let ci = Math.max(0, Math.floor((cx - reach + A) / 96)); ci <= Math.min(F.S - 1, Math.floor((cx + reach + A) / 96)); ci++)
@@ -21252,13 +21263,14 @@ function trafficHwSpawn(T, H, people, clock) {
     return
   }
 }
+const trafficObjSet = new Set(), trafficDriverTmp = { id: 0, seat: [null, 0] }
 function trafficHwTick(T, dt, people, clock) {
   const H = trafficHwInit(T)
   if (!H) return
   const out = trafficHwOut, recs = []
-  for (const o of [...H.cars.values()]) {
+  for (const o of H.cars.values()) {
     const a = o.traffic
-    if (!a || !a.hw || !objs.includes(o)) { H.cars.delete(o.id); continue }
+    if (!a || !a.hw || !trafficObjSet.has(o)) { H.cars.delete(o.id); continue }
     if (!o.kin || o.hp < a.hp - 0.1 || !o.V || o.heldBy !== undefined || o.riders.some(v => v !== undefined) || o.fuse !== undefined || o.thrownBy !== undefined || o.launchBy !== undefined || upOf(o) < 0.9 || trafficHwContact(a, people)) {
       H.cars.delete(o.id); trafficDetach(o, o.riders.some(v => v !== undefined))
       if (o.car && o.V) o.V.wheels.at.forEach((w, k) => o.car.setBrake(0, k))
@@ -21292,7 +21304,8 @@ function trafficTick(dt, all) {
   let lane = null, kinNew = []
   const movers = []
   trafficGridBuild()
-  for (const p of objs) if (p.V && !p.traffic && !p.kin && p.body.isActive() && speedOf(p) > 3) movers.push(p)
+  trafficObjSet.clear()
+  for (const p of objs) { trafficObjSet.add(p); if (p.V && !p.traffic && !p.kin && p.body.isActive() && speedOf(p) > 3) movers.push(p) }
   const tp0 = performance.now()
   parkedTick(dt, people, all)
   const tp1 = performance.now()
@@ -21313,7 +21326,7 @@ function trafficTick(dt, all) {
   const tl0 = performance.now()
   for (let ci = 0; ci < nCars; ci++) {
     const o = cars[(rr + ci) % nCars]
-    if (!objs.includes(o)) { T.cars.delete(o.id); continue }
+    if (!trafficObjSet.has(o)) { T.cars.delete(o.id); continue }
     const a = o.traffic
     if (a) {
       if (!o.V || o.heldBy !== undefined || o.riders.some(v => v !== undefined) || upOf(o) < 0.4 || o.fuse !== undefined) { const d0 = performance.now(); trafficDetach(o, !!o.V); detMs += performance.now() - d0 }
@@ -21342,13 +21355,14 @@ function trafficTick(dt, all) {
         if (o.kin) { const t0 = performance.now(); trafficKinStep(o, a, dt, lane ||= trafficKinLane(T)); kinMs += performance.now() - t0; kinN++ }
         else {
         if (o.jackHold) a.input = { f: 0, r: 0, j: true }
-        const driver = { id: -1000 - o.id, seat: [o, 0] }, saved = o.riders[0]
+        const driver = trafficDriverTmp, saved = o.riders[0]
+        driver.id = -1000 - o.id; driver.seat[0] = o; driver.seat[1] = 0
         o.riders[0] = driver.id; const t0 = performance.now(); driveStep(driver, a.input); driveMs += performance.now() - t0; o.riders[0] = saved
         }
       }
     }
     if (retN < retCap && !o.riders?.some(v => v !== undefined) && o.heldBy === undefined && people.length && (people.every(p => Math.hypot(o.x - p.x, o.z - p.z) > TRAFFIC.retire) || (o.traffic?.stuck || 0) > ROUND.stuck) && trafficHidden(o.x, o.z, people) && o.trafficAmbient) {
-      const q0 = performance.now(); retN++; trafficDetach(o, false); dropObject(o); objs.splice(objs.indexOf(o), 1); T.cars.delete(o.id); T.departures.push({id:o.id,until:clock+12}); T.stats.retired++
+      const q0 = performance.now(); retN++; trafficDetach(o, false); dropObject(o); objs.splice(objs.indexOf(o), 1); trafficObjSet.delete(o); T.cars.delete(o.id); T.departures.push({id:o.id,until:clock+12}); T.stats.retired++
       for (const sent of objSent.values()) sent.delete(o.id)
       retMs += performance.now() - q0
     }
@@ -21358,9 +21372,9 @@ function trafficTick(dt, all) {
   trafficGrid = null
   T.rr = rrNext >= 0 ? rrNext : rr
   kinNew.sort((p, q) => q[2] - p[2])
-  for (const [o, a] of kinNew.slice(0, TRAFFIC.kinMax)) if (objs.includes(o) && o.traffic === a && !o.kin) kinOn(o, a)
+  for (let ki = 0; ki < kinNew.length && ki < TRAFFIC.kinMax; ki++) { const [o, a] = kinNew[ki]; if (trafficObjSet.has(o) && o.traffic === a && !o.kin) kinOn(o, a) }
   { const t0 = performance.now(); trafficHwTick(T, dt, people, clock); background.simAdd('traffic highway', performance.now() - t0) }
-  T.departures = T.departures.filter(d => d.until > clock)
+  { let w = 0; for (let i = 0; i < T.departures.length; i++) if (T.departures[i].until > clock) T.departures[w++] = T.departures[i]; T.departures.length = w }
   const warm = people.map(p => FAUSTLAND_API.cellAt(p.x,p.z).join(':')).join('|')
   if (warm !== T.warm) {
     const t0 = performance.now()
@@ -21405,19 +21419,29 @@ function trafficTake(rows) {
   trafficRemote.clear(); for (const r of rows) trafficRemote.set(r[0], r)
 }
 let trafficLights = null
+const trafficActive = new Set(), trafficKnown = new Set(), trafficSeatObj = { x: 0, y: 0, z: 0, q: null, at0: null }, trafficFwd = [0, 0, -1]
 function trafficDrawSignals() {
   if (!LV.faust || !objGroup || !camera) return
   if (!trafficState) trafficReset()
-  trafficNear(camera.position.x, camera.position.z, 2)
   if (!trafficLights) {
     const root = new THREE.Group(), poles = new THREE.InstancedMesh(new THREE.BoxGeometry(0.16, 4.6, 0.16), new THREE.MeshStandardMaterial({color:0x28313a,roughness:0.7}), 100)
     const lamps = new THREE.InstancedMesh(new THREE.SphereGeometry(0.25,8,6), new THREE.MeshBasicMaterial({color:0xffffff}), 100)
-    root.add(poles,lamps); trafficLights={root,poles,lamps,matrix:new THREE.Matrix4(),color:new THREE.Color()}
+    root.add(poles,lamps); trafficLights={root,poles,lamps,matrix:new THREE.Matrix4(),color:new THREE.Color(),sig:''}
   }
   const L=trafficLights; if(L.root.parent!==objGroup)objGroup.add(L.root)
+  const cx = camera.position.x, cz = camera.position.z, cellSig = Math.round(cx / 12) + ':' + Math.round(cz / 12)
+  if (L.cellSig !== cellSig) { L.cellSig = cellSig; trafficNear(cx, cz, 2) }
+  let dsAnim = false
+  if (dsState?.all.size) {
+    const tNow = drawNow(), lim = (DS_SIG.fallS + 0.2) * 1000
+    for (const v of dsState.all.values()) if (Number.isFinite(v.t) && tNow - v.t < lim) { dsAnim = true; break }
+  }
+  const sig = dsAnim ? '' : cellSig + '|' + Math.floor(trafficClock() / 2) + '|' + (dsState?.all.size || 0) + '|' + trafficState.nodes.size
+  if (sig && L.sig === sig) return
+  L.sig = sig
   let count=0
   for(const n of trafficState.nodes.values()) {
-    if(count>=98 || !trafficSignalled(n) || Math.hypot(n.x-camera.position.x,n.z-camera.position.z)>220)continue
+    if(count>=98 || !trafficSignalled(n) || Math.hypot(n.x-cx,n.z-cz)>220)continue
     for(const [axis,s] of [['x',1],['z',-1]]) {
       const x=n.x+s*9,z=n.z+s*9,colour=trafficSignal(n.x,n.z,axis)
       L.poles.setMatrixAt(count,L.matrix.makeTranslation(x,2.3,z));L.lamps.setMatrixAt(count,L.matrix.makeTranslation(x,4.5,z))
@@ -21425,8 +21449,8 @@ function trafficDrawSignals() {
       dsSignalLook(L,count,n,s);count++
     }
   }
-  for(const m of [L.poles,L.lamps]) {m.count=count;m.instanceMatrix.needsUpdate=true;m.computeBoundingSphere()}
-  if(L.lamps.instanceColor)L.lamps.instanceColor.needsUpdate=true
+  for(const m of [L.poles,L.lamps]) {m.count=count;m.visible=count>0;if(count){m.instanceMatrix.needsUpdate=true;m.instanceMatrix.clearUpdateRanges?.();m.instanceMatrix.addUpdateRange?.(0,count*16);m.computeBoundingSphere()}}
+  if(count&&L.lamps.instanceColor){L.lamps.instanceColor.needsUpdate=true;L.lamps.instanceColor.clearUpdateRanges?.();L.lamps.instanceColor.addUpdateRange?.(0,count*3)}
 }
 const TRAFFIC_SEAT = { h: 0.56, r: 0.3, seatTop: 0.155 }
 function trafficSeatFit(v, K) {
@@ -21440,40 +21464,57 @@ function trafficSeatFit(v, K) {
   }
   seatPose(v.fit.a, v.fit.R)
 }
-function trafficDraw(list) {
+function trafficDrawOne(id, hasDriver, ex, byId, list, t, M) {
+  trafficKnown.add(id)
+  const o = byId ? byId.get(id) : list.find(v => v.id === id); if (!o) return
+  const age = ex ? Math.max(0, t - ex[0]) : -1, exiting = age >= 0 && age < 8
+  if (!hasDriver && !exiting) return
+  let x, y, z, yaw, V = null
+  if (exiting) {
+    const d = Math.min(7, age * 2.5), ray = staticRay(ex[1], 0.8, ex[2], ex[3], 0, ex[4], d + 0.5), step = Math.max(0, Math.min(d, ray - 0.5))
+    x = ex[1] + ex[3] * step; y = 0.86; z = ex[2] + ex[4] * step; yaw = Math.atan2(-ex[3], -ex[4])
+  } else {
+    V = vehicleOf(OBJECTS[o.k]); if (!V) return
+    trafficSeatObj.x = o.x; trafficSeatObj.y = o.y; trafficSeatObj.z = o.z; trafficSeatObj.q = o.q; trafficSeatObj.at0 = hullAt(OBJECTS[o.k])
+    const p = seatAt(trafficSeatObj, V.seats[0]); x = p[0]; y = p[1] + 0.1032; z = p[2]
+    const f = rotq(o.q, trafficFwd); yaw = Math.atan2(-f[0], -f[2])
+  }
+  const dx = x - camera.position.x, dy = y - camera.position.y, dz = z - camera.position.z
+  if (dx * dx + dy * dy + dz * dz > 65 * 65) return
+  let v = trafficViews.get(id)
+  if (!v) {
+    const root = new THREE.Group(), inst = cloneSkinned(M.proto); fitToCapsule(inst, 1.72, M.height, M.footY, M.yaw || 0)
+    rigLods(inst).forEach((m,i) => { if(m) { m.visible=i===2; m.castShadow=false; m.frustumCulled=false } }); root.add(inst); objGroup.add(root)
+    v={root,inst,mixer:new THREE.AnimationMixer(inst),clip:'',seatedName:'',restY:inst.position.y,pelvis:inst.getObjectByName('pelvis'),hip:new THREE.Vector3()}; trafficViews.set(id,v)
+  }
+  if (v.root.parent !== objGroup) objGroup.add(v.root)
+  const clip = exiting ? 'run' : 'drive'
+  if (!exiting && v.clip === 'drive' && v.seatedName === V.name) {
+    v.root.position.set(x, y, z); v.root.rotation.y = yaw
+  } else {
+    if (v.clip !== clip) { v.mixer.stopAllAction(); const c = M.anims.find(c => c.name === clip); if (c) v.mixer.clipAction(c).play(); v.clip = clip }
+    if (v.fit) restoreSeatPose(v.fit.R)
+    v.inst.position.y = v.restY; v.mixer.setTime(exiting ? Math.max(0, age) : 0); v.root.position.set(x, y, z); v.root.rotation.y = yaw
+    if (!exiting && v.pelvis) { v.root.updateMatrixWorld(true); v.pelvis.getWorldPosition(v.hip); v.inst.position.y += y - v.hip.y }
+    if (!exiting) { trafficSeatFit(v, OBJECTS[o.k]); v.seatedName = V.name } else v.seatedName = ''
+  }
+  v.root.visible = true; trafficActive.add(id)
+}
+function trafficDraw(list, byId = null) {
   if (!objGroup) return
-  const rows = isHost ? trafficRows() : [...trafficRemote.values()], active = new Set(), t = drawNow() / 1000, M = MODELS.trafficDriver
+  const t = drawNow() / 1000, M = MODELS.trafficDriver
   trafficDrawSignals()
   if (!M.proto) return
-  for (const r of rows) {
-    const o = list.find(v => v.id === r[0]); if (!o) continue
-    const age = r.length === 7 ? Math.max(0, t - r[2]) : -1, exiting = age >= 0 && age < 8
-    if (!r[1] && !exiting) continue
-    let x, y, z, yaw
-    if (exiting) {
-      const d = Math.min(7, age * 2.5), ray = staticRay(r[3], 0.8, r[4], r[5], 0, r[6], d + 0.5), step = Math.max(0, Math.min(d, ray - 0.5))
-      x = r[3] + r[5] * step; y = 0.86; z = r[4] + r[6] * step; yaw = Math.atan2(-r[5], -r[6])
-    } else {
-      const V = vehicleOf(OBJECTS[o.k]); if (!V) continue
-      const p = seatAt({ ...o, at0: hullAt(OBJECTS[o.k]) }, V.seats[0]); [x,y,z] = p; y += 0.1032; const f = rotq(o.q,[0,0,-1]); yaw = Math.atan2(-f[0],-f[2])
+  trafficActive.clear(); trafficKnown.clear()
+  if (isHost) {
+    if (trafficState) {
+      for (const o of trafficState.cars.values()) trafficDrawOne(o.id, !!o.traffic?.driver, o.trafficExit, byId, list, t, M)
+      if (trafficState.hw?.cars) for (const o of trafficState.hw.cars.values()) trafficDrawOne(o.id, !!o.traffic?.driver, o.trafficExit, byId, list, t, M)
     }
-    if (Math.hypot(x-camera.position.x,y-camera.position.y,z-camera.position.z)>65) continue
-    let v = trafficViews.get(r[0])
-    if (!v) {
-      const root = new THREE.Group(), inst = cloneSkinned(M.proto); fitToCapsule(inst, 1.72, M.height, M.footY, M.yaw || 0)
-      rigLods(inst).forEach((m,i) => { if(m) { m.visible=i===2; m.castShadow=false; m.frustumCulled=false } }); root.add(inst); objGroup.add(root)
-      v={root,inst,mixer:new THREE.AnimationMixer(inst),clip:'',restY:inst.position.y,pelvis:inst.getObjectByName('pelvis'),hip:new THREE.Vector3()}; trafficViews.set(r[0],v)
-    }
-    if (v.root.parent !== objGroup) objGroup.add(v.root)
-    const clip = exiting ? 'run' : 'drive'
-    if(v.clip!==clip) { v.mixer.stopAllAction(); const c=M.anims.find(c=>c.name===clip); if(c) v.mixer.clipAction(c).play(); v.clip=clip }
-    if (v.fit) restoreSeatPose(v.fit.R)
-    v.inst.position.y=v.restY; v.mixer.setTime(exiting ? Math.max(0,age) : 0); v.root.position.set(x,y,z); v.root.rotation.y=yaw
-    if(!exiting && v.pelvis) {v.root.updateMatrixWorld(true);v.pelvis.getWorldPosition(v.hip);v.inst.position.y+=y-v.hip.y}
-    if (!exiting) trafficSeatFit(v, OBJECTS[o.k])
-    v.root.visible=true; active.add(r[0])
+  } else {
+    for (const r of trafficRemote.values()) trafficDrawOne(r[0], !!r[1], r.length === 7 ? [r[2], r[3], r[4], r[5], r[6]] : null, byId, list, t, M)
   }
-  for (const [id,v] of trafficViews) if(!active.has(id)) { v.root.visible=false; if(!rows.some(r=>r[0]===id)) {v.mixer.stopAllAction();v.root.removeFromParent();trafficViews.delete(id)} }
+  for (const [id, v] of trafficViews) if (!trafficActive.has(id)) { v.root.visible = false; if (!trafficKnown.has(id)) { v.mixer.stopAllAction(); v.root.removeFromParent(); trafficViews.delete(id) } }
 }
 GAME.traffic = { driveTo: trafficDriveTo, pursue: (vehicle,target,options={}) => trafficDriveTo(vehicle,target,{...options,follow:true}), cancel: id => { const o=objs.find(o=>o.id===id); if(o)trafficDetach(o,false) },
   signalAt: trafficSignal, crossingOpen: trafficCrossing, get state(){return trafficState}, budget: TRAFFIC,
@@ -23464,7 +23505,7 @@ const rigsLater = []
 const ownModel = () => { try { return GAME.participant(0, myCid).model || 'man' } catch (e) { failN[11]++; return 'man' } }
 function loadModels() {
   deriveRows()
-  setTimeout(() => { const own = modelDiag.ownDone || Promise.resolve(); Promise.race([own, new Promise(r => setTimeout(r, 3000))]).then(() => { for (const [n, M] of rigsLater.splice(0)) rigLoad(n, M) }) }, 0)
+  setTimeout(() => { const own = modelDiag.ownDone || Promise.resolve(); Promise.race([own, new Promise(r => setTimeout(r, 3000))]).then(() => { for (const [n, M] of rigsLater.splice(0)) rigLoad(n, M); if (typeof mcLoad === 'function') mcLoad() }) }, 0)
   for (const name of Object.keys(MODELS)) {
     const M = MODELS[name]
     if (M.kind === 'built') continue
@@ -26578,11 +26619,13 @@ function cullView(cam) {
   if (LV.faust) try { faustSewFrame(cam) } catch (e) { frameFailed('sewers', e) }
   if (!culling) return
   const { v, s, b } = cullT, lit = renderer.shadowMap.enabled && sunLight.castShadow
-  const hide = (o, x, test = x.isBox3 ? 'intersectsBox' : 'intersectsSphere') => { if (!v[test](x) && !(lit && s[test](x))) { o.visible = false; culled.push(o) } }
+  const hide = (o, x, sh = true, test = x.isBox3 ? 'intersectsBox' : 'intersectsSphere') => { if (!v[test](x) && !(lit && sh && s[test](x))) { o.visible = false; culled.push(o) } }
   for (const g of worldGroup.children) if (g.userData.cell && g.visible) hide(g, g.userData.box ||= new THREE.Box3().setFromObject(g).expandByScalar(2))
   for (const m of objPool) if (m.visible) { const { k, paint } = m.userData
     hide(m, b.set(m.position, reaches.get(k) ?? reaches.set(k, new THREE.Box3().setFromObject(propModel('object', k, true, paint)).getBoundingSphere(b).radius
-      + b.center.distanceTo(new THREE.Vector3(...hullAt(OBJECTS[k])))).get(k))) }
+      + b.center.distanceTo(new THREE.Vector3(...hullAt(OBJECTS[k])))).get(k)), m.userData.sh !== false) }
+  for (const tv of trafficViews.values()) if (tv.root.visible) hide(tv.root, b.set(tv.root.position, 1.6), false)
+  periodInstFlush()
 }
 function followSun() {
   if (!sunLight || !camera || ARENA <= 96 || !LV.scenery?.length) return
@@ -30012,10 +30055,26 @@ function periodMerge(parts) {
   return out
 }
 function periodFadeHook(shader, material) {
-  const attribute = material.userData.periodAttribute
+  const attribute = material.userData.periodAttribute, atlas = material.userData.periodAtlas
   if (attribute) {
-    shader.vertexShader = 'attribute vec2 periodFadeRange; varying vec2 vPeriodFadeRange;\n' + shader.vertexShader
+    shader.vertexShader = (atlas ? 'attribute vec2 periodTile; uniform vec2 uPeriodAtlas;\n' : '') + 'attribute vec2 periodFadeRange; varying vec2 vPeriodFadeRange;\n' + shader.vertexShader
     shader.vertexShader = shader.vertexShader.replace('#include <begin_vertex>', '#include <begin_vertex>\nvPeriodFadeRange = periodFadeRange;')
+    if (atlas) {
+      shader.uniforms.uPeriodAtlas = { value: atlas }
+      shader.vertexShader = shader.vertexShader.replace('#include <uv_vertex>', `#include <uv_vertex>
+      #ifdef USE_MAP
+        vMapUv = (periodTile + vMapUv) * uPeriodAtlas;
+      #endif
+      #ifdef USE_EMISSIVEMAP
+        vEmissiveMapUv = (periodTile + vEmissiveMapUv) * uPeriodAtlas;
+      #endif
+      #ifdef USE_ROUGHNESSMAP
+        vRoughnessMapUv = (periodTile + vRoughnessMapUv) * uPeriodAtlas;
+      #endif
+      #ifdef USE_METALNESSMAP
+        vMetalnessMapUv = (periodTile + vMetalnessMapUv) * uPeriodAtlas;
+      #endif`)
+    }
   } else shader.uniforms.periodFadeRange = material.userData.periodFade ||= { value: [0, 1] }
   shader.fragmentShader = (attribute ? 'varying vec2 vPeriodFadeRange;\n' : 'uniform vec2 periodFadeRange;\n') + shader.fragmentShader
   shader.fragmentShader = shader.fragmentShader.replace('#include <alphatest_fragment>', `#include <alphatest_fragment>
@@ -30032,7 +30091,7 @@ function periodFadeHook(shader, material) {
 }
 class PeriodCarMaterial extends THREE.MeshStandardMaterial {
   onBeforeCompile(shader) { faustLampHook(shader, 'pbr'); periodFadeHook(shader, this) }
-  customProgramCacheKey() { return 'period-car-pbr-2-' + Number(!!this.userData.periodAttribute) }
+  customProgramCacheKey() { return 'period-car-pbr-2-' + Number(!!this.userData.periodAttribute) + '-' + Number(!!this.userData.periodAtlas) }
 }
 class PeriodCarDepthMaterial extends THREE.MeshDepthMaterial {
   constructor() { super({ depthPacking: THREE.RGBADepthPacking }) }
@@ -30146,12 +30205,120 @@ function periodSetup(gltf) {
     m.instanceMatrix.setUsage(THREE.DynamicDrawUsage); m.castShadow = m.receiveShadow = true; m.count = 0; m.visible = false; m.userData.n = 0; periodDepth(m)
     F.wheels[kind + lod] = m
   }
+  periodInstInit(F)
   F.ready = true
-  if (typeof objGroup !== 'undefined' && objGroup) for (const m of Object.values(F.wheels)) if (m.parent !== objGroup) objGroup.add(m)
+  if (typeof objGroup !== 'undefined' && objGroup) {
+    for (const m of Object.values(F.wheels)) if (m.parent !== objGroup) objGroup.add(m)
+    for (const m of F.inst?.meshes.values() || []) if (m.parent !== objGroup) objGroup.add(m)
+  }
   if (renderer?.compileAsync && scene) {
     const probe = new THREE.Group(), body = new THREE.Mesh(geo.sedan_lod2, base); body.castShadow = body.receiveShadow = true; periodDepth(body); probe.add(body)
-    background.run('period warm', function* () { yield* warmSceneSteps(activeLook || 'plain', [probe, ...Object.values(F.wheels), carWarmProbe()]) }, { gpu: true })
+    const instProbe = F.inst ? [...F.inst.meshes.values()].slice(0, 1) : []
+    background.run('period warm', function* () { yield* warmSceneSteps(activeLook || 'plain', [probe, ...instProbe, ...Object.values(F.wheels), carWarmProbe()]) }, { gpu: true })
       .catch(e => frameFailed('vehicle preparation', e))
+  }
+}
+const PERIOD_INST_CAP = 224, periodStates = new Map(), periodCullV = new THREE.Vector3(), periodCullSph = new THREE.Sphere()
+function periodInstInit(F) {
+  if (typeof document === 'undefined' || !F.base?.map?.image || !F.base?.roughnessMap?.image) return
+  const schemes = new Map([['', null]])
+  for (const V of VEHICLES) for (const v of VEHICLE_STYLES[V.name] || []) for (const p of [...(v.paints || []), ...(v.taxiPaints || [])]) if (p && !schemes.has(p.join(','))) schemes.set(p.join(','), p)
+  const list = [...schemes.entries()], slots = list.length * 2, R = 16, cols = Math.max(1, Math.ceil(slots / R))
+  const src = F.base.map, orm = F.base.roughnessMap, em = F.base.emissiveMap
+  const w = src.image.width, h = src.image.height, cell = w / 8
+  const mkCv = (cw, ch) => { const c = document.createElement('canvas'); c.width = cw * cols; c.height = ch * R; return c }
+  const cv = mkCv(w, h), co = mkCv(w, h), ce = em?.image ? mkCv(em.image.width, em.image.height) : null
+  const g = cv.getContext('2d'), go = co.getContext('2d', { willReadFrequently: true }), ge = ce?.getContext('2d')
+  const tiles = new Map()
+  list.forEach(([key, p], s) => {
+    for (let dark = 0; dark < 2; dark++) {
+      const idx = s * 2 + dark, col = Math.floor(idx / R), row = idx % R, x = col * w, y = row * h
+      g.drawImage(src.image, x, y)
+      if (p) p.forEach((c, k) => { g.fillStyle = css(c); g.fillRect(x + k * cell, y, cell, cell) })
+      go.drawImage(orm.image, x, y)
+      if (dark) {
+        for (const [a, b, c] of PARKED_LENS.cells) { g.fillStyle = css(c); g.fillRect(x + a * cell, y + b * cell, cell, cell) }
+        for (const [a, b] of PARKED_LENS.cells) { const px = go.getImageData(x + a * cell, y + b * cell, cell, cell); for (let k = 0; k < px.data.length; k += 4) px.data[k + 1] = Math.round(PARKED_LENS.rough * 255); go.putImageData(px, x + a * cell, y + b * cell) }
+      }
+      if (ge) {
+        const ew = em.image.width, eh = em.image.height
+        if (dark) { ge.fillStyle = '#000'; ge.fillRect(col * ew, row * eh, ew, eh) }
+        else ge.drawImage(em.image, col * ew, row * eh)
+      }
+      tiles.set(key + (dark ? ':1' : ':0'), [col, src.flipY ? R - 1 - row : row])
+    }
+  })
+  const mkTex = (c, t) => { const x = new THREE.CanvasTexture(c); x.colorSpace = t.colorSpace; x.flipY = t.flipY; x.wrapS = x.wrapT = THREE.ClampToEdgeWrapping; x.magFilter = x.minFilter = THREE.NearestFilter; x.generateMipmaps = false; return x }
+  const mat = F.base.clone()
+  mat.map = mkTex(cv, src); mat.roughnessMap = mat.metalnessMap = mkTex(co, orm)
+  if (ce) mat.emissiveMap = mkTex(ce, em)
+  mat.emissiveIntensity = PERIOD.lamp; mat.name = 'vehicle-period'
+  mat.userData.vehicleLamps = true; mat.userData.periodAttribute = true; mat.userData.periodAtlas = new THREE.Vector2(1 / cols, 1 / R)
+  const meshes = new Map(), seen = new Set()
+  for (const V of VEHICLES) for (const v of VEHICLE_STYLES[V.name] || []) for (const taxi of v.taxi ? [false, true] : [false]) {
+    const style = taxi ? 'taxi' : v.style, sk = style + ':' + v.wheels + ':' + V.name
+    if (seen.has(sk) || !F.geo[style + '_lod0']) continue
+    seen.add(sk)
+    const P = { style, wheels: v.wheels, shape: V.name }
+    for (let lod = 0; lod < 3; lod++) {
+      const baseGeo = periodWhole(P, lod), ig = new THREE.BufferGeometry()
+      for (const k of ['position', 'normal', 'uv']) ig.setAttribute(k, baseGeo.attributes[k])
+      ig.setIndex(baseGeo.index); ig.boundingBox = baseGeo.boundingBox; ig.boundingSphere = baseGeo.boundingSphere
+      ig.setAttribute('periodFadeRange', new THREE.InstancedBufferAttribute(new Float32Array(PERIOD_INST_CAP * 2), 2).setUsage(THREE.DynamicDrawUsage))
+      ig.setAttribute('periodTile', new THREE.InstancedBufferAttribute(new Float32Array(PERIOD_INST_CAP * 2), 2).setUsage(THREE.DynamicDrawUsage))
+      const im = new THREE.InstancedMesh(ig, mat, PERIOD_INST_CAP)
+      im.instanceMatrix.setUsage(THREE.DynamicDrawUsage); im.castShadow = false; im.receiveShadow = true; im.frustumCulled = false; im.count = 0; im.visible = false; im.userData.n = 0
+      meshes.set(sk + ':' + lod, im)
+    }
+  }
+  F.inst = { mat, tiles, meshes, queue: [], n: 0 }
+}
+function periodInstPush(F, P, o, H, r, dark, coverage, state, d) {
+  const I = F.inst, tile = I.tiles.get((P.paint ? P.paint.join(',') : '') + (dark ? ':1' : ':0'))
+  if (!tile) return false
+  const L = periodLods(), a = periodBlend(state, 'body0', d, L[0]), b = Math.max(a, periodBlend(state, 'body1', d, L[1]))
+  const r1 = coverage * a, r2 = coverage * b, r3 = coverage
+  const sk = P.style + ':' + P.wheels + ':' + P.shape
+  if (!I.meshes.has(sk + ':2')) return false
+  let q = I.queue[I.n]
+  if (!q) I.queue[I.n] = q = { sk: '', x: 0, y: 0, z: 0, qx: 0, qy: 0, qz: 0, qw: 1, hx: 0, hy: 0, hz: 0, r: 4, tx: 0, ty: 0, r1: 0, r2: 0, r3: 0 }
+  I.n++
+  q.sk = sk; q.x = o.x; q.y = o.y; q.z = o.z; q.qx = o.q[0]; q.qy = o.q[1]; q.qz = o.q[2]; q.qw = o.q[3]
+  q.hx = H.at[0]; q.hy = H.at[1]; q.hz = H.at[2]; q.r = r; q.tx = tile[0]; q.ty = tile[1]; q.r1 = r1; q.r2 = r2; q.r3 = r3
+  return true
+}
+function periodInstFlush() {
+  const F = periodFleet, I = F?.inst
+  if (!I || !objGroup) return
+  for (const m of I.meshes.values()) { if (m.parent !== objGroup) objGroup.add(m); m.userData.n = 0 }
+  const T = objTmp || (objTmp = [new THREE.Matrix4(), new THREE.Vector3(), new THREE.Quaternion(), new THREE.Vector3(1, 1, 1), new THREE.Vector3()])
+  const frus = culling ? cullT.v : null
+  for (let i = 0; i < I.n; i++) {
+    const c = I.queue[i]
+    if (frus && !frus.intersectsSphere(periodCullSph.set(periodCullV.set(c.x, c.y, c.z), c.r))) continue
+    T[2].set(c.qx, c.qy, c.qz, c.qw)
+    T[4].set(-c.hx, -c.hy, -c.hz).applyQuaternion(T[2])
+    T[1].set(c.x + T[4].x, c.y + T[4].y, c.z + T[4].z)
+    T[0].compose(T[1], T[2], T[3])
+    for (let lod = 0; lod < 3; lod++) {
+      const lo = lod === 0 ? 0 : lod === 1 ? c.r1 : c.r2, hi = lod === 0 ? c.r1 : lod === 1 ? c.r2 : c.r3
+      if (hi <= lo) continue
+      const m = I.meshes.get(c.sk + ':' + lod)
+      if (!m || m.userData.n >= PERIOD_INST_CAP) continue
+      const n = m.userData.n++
+      m.setMatrixAt(n, T[0])
+      m.geometry.attributes.periodFadeRange.setXY(n, lo, hi)
+      m.geometry.attributes.periodTile.setXY(n, c.tx, c.ty)
+    }
+  }
+  for (const m of I.meshes.values()) {
+    m.count = m.userData.n; m.visible = m.count > 0
+    if (m.count) {
+      m.instanceMatrix.needsUpdate = true; m.instanceMatrix.clearUpdateRanges?.(); m.instanceMatrix.addUpdateRange?.(0, m.count * 16)
+      const f = m.geometry.attributes.periodFadeRange, tl = m.geometry.attributes.periodTile
+      f.clearUpdateRanges(); f.addUpdateRange(0, m.count * 2); f.needsUpdate = true
+      tl.clearUpdateRanges(); tl.addUpdateRange(0, m.count * 2); tl.needsUpdate = true
+    }
   }
 }
 function periodPaint(paint) {
@@ -30352,6 +30519,7 @@ function carAsk(src, D, done) {
 }
 function carDress(look, o) {
   const D = carPartOf(o), v = D ? D.v : 0, seen = look.userData.dmgSeen, was = seen || { v: 0, m: 0, n: 0 }
+  if (v === 0 && look.userData.dmgClean) return
   look.traverse(n => {
     if (!n.isMesh || !n.visible || n.userData.dmgV === v) return
     const src = n.userData.carShared || (n.userData.carShared = n.geometry)
@@ -30368,6 +30536,7 @@ function carDress(look, o) {
     if (!carAsk(src, D, w => put(w && carWoundGeometry(src, w)))) put(carWound(src, D.m, D.l))
   })
   if (was.v !== v) look.userData.dmgSeen = { v, m: D?.m || 0, n: D?.l.length || 0 }
+  look.userData.dmgClean = v === 0
 }
 function carGlassFx(look, o, D, was) {
   const l = D.l, i = l.length - CAR_DMG.rec, gone = D.m & ~was.m
@@ -30498,29 +30667,56 @@ function lensChar(o) {
   const hh = (o.h || 1.8) / 2
   return clamp((Math.hypot(r.x - o.x, r.y - clamp(r.y, o.y - hh, o.y + hh), r.z - o.z) - 0.55) / 0.65, 0, 1)
 }
-function drawObjects(list, wheelsAt = () => null) {
+const objCounts = [], objListedSet = new Set(), objLimbSeen = new Set(), objHeldSet = new Set()
+function drawObjects(list, wheelsAt = () => null, byId = null) {
   if (!objGroup) return
   const T = objTmp || (objTmp = [new THREE.Matrix4(), new THREE.Vector3(), new THREE.Quaternion(), new THREE.Vector3(1, 1, 1), new THREE.Vector3()])
-  const n = OBJECTS.map(() => 0)
+  while (objCounts.length < OBJECTS.length) objCounts.push(0)
+  objCounts.fill(0)
   for (const m of objPool) m.visible = false
-  wheelN = 0
-  const listed = new Set(list.map(o => o.id ?? o)), limbSeen = new Set(), selfC = selfChar(), mineId = selfC && (seatOf(selfC)?.[0]?.id ?? selfC.ride?.[0])
-  for (const key of objOf.keys()) if (!listed.has(key)) objOf.delete(key)
-  const held = new Set(objOf.values())
-  for (const o of list) try {
+  wheelN = 0; parkedLiveN = 0
+  if (periodFleet?.inst) periodFleet.inst.n = 0
+  objListedSet.clear(); objLimbSeen.clear(); objHeldSet.clear()
+  for (let i = 0; i < list.length; i++) objListedSet.add(list[i].id ?? list[i])
+  const selfC = selfChar(), mineId = selfC && (seatOf(selfC)?.[0]?.id ?? selfC.ride?.[0])
+  for (const key of objOf.keys()) if (!objListedSet.has(key)) { objOf.delete(key); periodStates.delete(key) }
+  for (const v of objOf.values()) objHeldSet.add(v)
+  const camPos = camera?.position, F = periodFleet
+  for (let li = 0; li < list.length; li++) { const o = list[li]; try {
     const K = OBJECTS[o.k]
     if (K && K.shape === 'hull') {
       if (K.ownLook?.(o, wheelsAt)) continue
-      const H = hullOf(K), m = H && hullView(o.id ?? o, held, () => Object.assign(new THREE.Group(), { matrixAutoUpdate: false }))
+      const H = hullOf(K)
+      if (!H) continue
+      const key = o.id ?? o, P = periodLook(K, o), W = K.drive && VEHICLE_SHAPES[K.model || K.name]?.wheels
+      if (W && P && !P.wreck && F?.inst && K.glow === undefined && (o.heldBy ?? objHeld.get(o.id)) !== myId && !carPartOf(o)) {
+        const d = camPos ? Math.hypot(o.x - camPos.x, o.y - camPos.y, o.z - camPos.z) : 0
+        let state = periodStates.get(key)
+        if (!state) periodStates.set(key, state = objOf.get(key)?.userData?.periodState || {})
+        const posed = wheelsAt(o), keep = o.id === mineId ? 0 : 24
+        const rolling = !!posed && periodWheelFits(P, W.at.length, keep)
+        const roll = rolling ? periodBlend(state, 'rolling', d, WHEELS_NEAR / (1 + PERIOD.fade * 0.5 + PERIOD.hysteresis)) : 0
+        if (roll <= 0 && d > PARKED.shadow) {
+          const lensF = lensFade(o)
+          if (lensF >= 0.999) {
+            const dark = parkedDark(o), coverage = dark ? parkedLiveFadeAt(o.x, o.z, d, state) : 1
+            if (dark) parkedLiveNote(o.x, o.z, coverage)
+            if (coverage <= 0 || periodInstPush(F, P, o, H, objR(K) + 1.8, dark, coverage, state, d)) continue
+          }
+        }
+      }
+      const m = hullView(key, objHeldSet, () => Object.assign(new THREE.Group(), { matrixAutoUpdate: false }))
       if (!m) continue
       if (m.parent !== objGroup) objGroup.add(m)
-      const paint = K.drive ? variantColor(K, o.seed, o.id) : K.doorOf ? carDoorPaint(o) : undefined, P = periodLook(K, o), dress = P ? P.key : K.doorOf ? carDoorKey(o) : ''
+      const paint = K.drive ? variantColor(K, o.seed, o.id) : K.doorOf ? carDoorPaint(o) : undefined, dress = P ? P.key : K.doorOf ? carDoorKey(o) : ''
       if (m.userData.k !== o.k || m.userData.paint !== paint || m.userData.dress !== dress) {
         const mats = new Set()
         m.traverse(n => { if (n.material) mats.add(n.material); if (n.customDepthMaterial?.userData.periodDepth) mats.add(n.customDepthMaterial) })
         mats.forEach(x => x.dispose())
         m.traverse(n => { if (n.geometry?.userData.carOwn) n.geometry.dispose() })
-        m.clear(); m.userData = { k: o.k, paint, dress, P }; m.matrixWorldNeedsUpdate = true
+        let st = periodStates.get(key) || m.userData?.periodState || {}
+        periodStates.set(key, st)
+        m.clear(); m.userData = { k: o.k, paint, dress, P, periodState: st }; m.matrixWorldNeedsUpdate = true
         for (const whole of K.drive ? [false, true] : [true]) {
           const look = (K.doorOf && carDoorLook(o) || (P ? periodModel(P, whole) : propModel('object', o.k, whole, paint))).clone()
           ownMaterials(look)
@@ -30533,8 +30729,10 @@ function drawObjects(list, wheelsAt = () => null) {
       const p = m.position, q = m.quaternion
       if (p.x !== o.x || p.y !== o.y || p.z !== o.z || q.x !== o.q[0] || q.y !== o.q[1] || q.z !== o.q[2] || q.w !== o.q[3]) { p.set(o.x, o.y, o.z); q.set(...o.q); m.updateMatrix() }
       m.userData.oid = o.id
-      const W = K.drive && VEHICLE_SHAPES[K.model || K.name]?.wheels, Q = m.userData.P, d = Q && camera ? camera.position.distanceTo(p) : 0
-      const state = m.userData.periodState ||= {}, dark = W && Q && parkedDark(o), coverage = dark ? parkedLiveFade(m, d, state) : 1
+      const Q = m.userData.P, d = Q && camPos ? camPos.distanceTo(p) : 0
+      let state = m.userData.periodState
+      if (!state) { state = periodStates.get(key) || {}; m.userData.periodState = state; periodStates.set(key, state) }
+      const dark = W && Q && parkedDark(o), coverage = dark ? parkedLiveFade(m, d, state) : 1
       let roll = 0
       const lensF = Q ? lensFade(o) : 1
       if (W) {
@@ -30551,16 +30749,18 @@ function drawObjects(list, wheelsAt = () => null) {
       if (carDentable(o)) for (const v of m.children) if (v.visible) carDress(v, o)
       continue
     }
-    if (K && K.limb && (limbViewFrame(o, K, limbSeen) || K.limb.bare)) continue
-    if (!(n[o.k] < OBJ_MAX)) continue
+    if (K && K.limb && (limbViewFrame(o, K, objLimbSeen) || K.limb.bare)) continue
+    if (!(objCounts[o.k] < OBJ_MAX)) continue
     if (!objMesh[o.k]) objGroup.add(objMesh[o.k] = objLook(OBJECTS[o.k]))
-    objMesh[o.k].setMatrixAt(n[o.k]++, T[0].compose(T[1].set(o.x, o.y, o.z), T[2].set(...o.q), T[3]))
-  } catch (e) { drawFault('object ' + o.k, e) }
-  drawSafe('limbs', () => { limbViewsEnd(limbSeen); coverMarks(list) })
+    objMesh[o.k].setMatrixAt(objCounts[o.k]++, T[0].compose(T[1].set(o.x, o.y, o.z), T[2].set(...o.q), T[3]))
+  } catch (e) { drawFault('object ' + o.k, e) } }
+  drawSafe('limbs', () => { limbViewsEnd(objLimbSeen); coverMarks(list) })
   objMesh.forEach((m, k) => {
-    if (m && (m.count = n[k])) { m.instanceMatrix.needsUpdate = true; m.computeBoundingSphere() }
+    if (!m) return
+    m.count = objCounts[k]; m.visible = m.count > 0
+    if (m.count) { m.instanceMatrix.needsUpdate = true; m.instanceMatrix.clearUpdateRanges?.(); m.instanceMatrix.addUpdateRange?.(0, m.count * 16); m.computeBoundingSphere() }
   })
-  drawSafe('traffic', () => trafficDraw(list))
+  drawSafe('traffic', () => trafficDraw(list, byId))
   drawSafe('squad bars', () => squadBarsDraw(list))
   drawSafe('period wheels', () => periodWheelsFrame())
   if (wheelBucket) {
@@ -33838,7 +34038,11 @@ function* soundPrefetch() {
   for (const S of Object.values(VOICES)) for (const L of Object.values(S)) for (const f of L.files || []) for (const n of [].concat(f ?? [])) names.add(n)
   for (const n of names) {
     if (soundBytes.has(n) || soundBuf.has(n) || soundBad.has(n) || soundWait.has(n)) continue
-    try { soundBytes.set(n, yield soundFetch(n)); soundReady(n) } catch (e) { soundBad.add(n); console.warn('sound file ' + n + ': ' + (e?.message || e)) }
+    try {
+      while (soundWait.size >= 2) yield 'frame'
+      soundBytes.set(n, yield soundFetch(n)); soundReady(n)
+      yield 'frame'
+    } catch (e) { soundBad.add(n); console.warn('sound file ' + n + ': ' + (e?.message || e)) }
   }
 }
 function soundReady(name) {
@@ -34048,13 +34252,19 @@ function carHum(o, t) {
   })
   return h
 }
+const carSndMixOut = { w: [0, 0, 0, 0], r: [1, 1, 1, 1] }, carSndWant = [], carSndSeen = new Set(), carSndKeep = new Set()
 function carEngineMix(u) {
-  const C = CAR_SND, P = C.lo * (C.hi / C.lo) ** (u ** 0.85), w = C.f0.map(f => Math.max(0, 1 - Math.abs(Math.log(P / f)) / C.span)), n = w.reduce((a, b) => a + b, 0) || 1
-  return { w: w.map(x => Math.sqrt(x / n)), r: C.f0.map(f => clamp(P / f, 0.67, 1.5)) }
+  const C = CAR_SND, P = C.lo * (C.hi / C.lo) ** (u ** 0.85), f0 = C.f0, w = carSndMixOut.w, r = carSndMixOut.r
+  let n = 0
+  for (let i = 0; i < f0.length; i++) { const v = Math.max(0, 1 - Math.abs(Math.log(P / f0[i])) / C.span); w[i] = v; n += v }
+  n = n || 1
+  for (let i = 0; i < f0.length; i++) { w[i] = Math.sqrt(w[i] / n); r[i] = clamp(P / f0[i], 0.67, 1.5) }
+  return carSndMixOut
 }
 function carSounds(list, dt) {
   if (!actx || !(dt > 0)) return
-  const t = actx.currentTime, live = sfxLive(), want = [], k = Math.min(1, dt / 0.1), kf = Math.min(1, dt / 0.04), ms = now(), seen = new Set()
+  const t = actx.currentTime, live = sfxLive(), want = carSndWant, k = Math.min(1, dt / 0.1), kf = Math.min(1, dt / 0.04), ms = now(), seen = carSndSeen
+  want.length = 0; seen.clear()
   for (const o of list) {
     const V = vehicleOf(o.K || OBJECTS[o.k])
     if (!V || !(V.engine > 0) || V.sail || V.fly || o.held) continue
@@ -34084,7 +34294,7 @@ function carSounds(list, dt) {
   }
   for (const id of carSnd.keys()) if (!seen.has(id)) carSnd.delete(id)
   want.sort((a, b) => a[0] - b[0]); want.length = Math.min(want.length, CAR_SND.max)
-  const keep = new Set(want.map(w => w[1].id))
+  const keep = carSndKeep; keep.clear(); for (let i = 0; i < want.length; i++) keep.add(want[i][1].id)
   for (const [id, h] of carHums) if (!keep.has(id) || !live) { carHumStop(h, t); carHums.delete(id) }
   for (const [d, o, sp] of want) {
     let h = carHums.get(o.id)
@@ -34391,20 +34601,22 @@ function sfxFrame(me, others, t, objects = []) {
     sfxOthersNext = sfxOthers
     sfxOthers = next
 
-    const objs2 = new Map(), dt = (t - s.t) / 1000
-    for (const o of objects) {
-      const held = !!o.held || o.heldBy !== undefined
-      const p = sfxObjs.get(o.id), q = { held, x: o.x, y: o.y, z: o.z, let: undefined }
-      if (!fresh && p && o.K.carry) {
+    const dt = (t - s.t) / 1000, stamp = (s.objGen = (s.objGen | 0) + 1)
+    for (let i = 0; i < objects.length; i++) {
+      const o = objects[i], held = !!o.held || o.heldBy !== undefined
+      let p = sfxObjs.get(o.id)
+      if (!p) { sfxObjs.set(o.id, { held, x: o.x, y: o.y, z: o.z, let: undefined, g: stamp }); continue }
+      let letAt = undefined
+      if (!fresh && o.K.carry) {
         if (held && !p.held) sfxPlay('pickup', o, 'world', 1, 0, 0, o.K.name)
-        q.let = !held && p.held ? t : p.let
-        if (q.let !== undefined && !held && Math.hypot(o.x - p.x, o.y - p.y, o.z - p.z) > o.K.carry.throw / 2 * dt) {
-          sfxPlay('throw', o, 'world', 1, 0, 0, o.K.name); q.let = undefined
-        } else if (t - q.let > 300) q.let = undefined
+        letAt = !held && p.held ? t : p.let
+        if (letAt !== undefined && !held && Math.hypot(o.x - p.x, o.y - p.y, o.z - p.z) > o.K.carry.throw / 2 * dt) {
+          sfxPlay('throw', o, 'world', 1, 0, 0, o.K.name); letAt = undefined
+        } else if (t - letAt > 300) letAt = undefined
       }
-      objs2.set(o.id, q)
+      p.held = held; p.x = o.x; p.y = o.y; p.z = o.z; p.let = letAt; p.g = stamp
     }
-    sfxObjs = objs2
+    if ((stamp & 31) === 0) for (const [id, p] of sfxObjs) if (p.g !== stamp) sfxObjs.delete(id)
 
     s.me = me; s.t = t; s.dead = me.dead; s.cid = me.cid; s.hp = me.hp
     s.kills = me.kills; s.hit = hitSeenAt; s.pow = me.pow; s.powT = me.powT
@@ -34455,11 +34667,24 @@ const radioBlob = (url, type) => {
     .then(b => URL.createObjectURL(new Blob([b], { type }))))
   return radioBlobs.get(url)
 }
+let radioSig = ''
+const radioSeatOut = [0, false, -1]
 function radioSeat() {
-  if (isHost) { const o = objs.find(o => o.V && o.riders.includes(myId)); return o && [o.id, o.riders[0] === myId, o.radio] }
-  for (const [k, p] of objSeats) if (p === myId) return [k >> 3, !(k & 7), radioOf.get(k >> 3) ?? RADIO_START]
+  if (isHost) {
+    const sc = selfChar(), s = sc && seatOf(sc), o = s?.[0]
+    if (!o?.V) return undefined
+    radioSeatOut[0] = o.id; radioSeatOut[1] = s[1] === 0; radioSeatOut[2] = o.radio
+    return radioSeatOut
+  }
+  for (const [k, p] of objSeats) if (p === myId) { radioSeatOut[0] = k >> 3; radioSeatOut[1] = !(k & 7); radioSeatOut[2] = radioOf.get(k >> 3) ?? RADIO_START; return radioSeatOut }
 }
-function radioTick() {
+function radioTickFast() {
+  const s = settings.radio && radioSeat()
+  const sig = (s ? s[0] + ':' + (s[1] ? 1 : 0) + ':' + s[2] : '-') + '|' + phase + '|' + (sfxWanted() ? 1 : 0) + '|' + settings.station + '|' + settings.volume + '|' + radio.on + '|' + radio.k + '|' + radio.fail
+  if (sig === radioSig) return
+  radioSig = sig; radioTick()
+}
+function radioTick() { radioSig = ''
   const d = settings.radio && radioSeat()
   if (d && d[1] && radio.car !== d[0] && d[2] !== settings.station) radioTune(d[0], settings.station)
   radio.car = d && d[1] ? d[0] : undefined
@@ -36887,7 +37112,13 @@ function objectsAt(t) {
   return out
 }
 
-const objectsDrawn = (others = []) => (objDrawn.clear(), isHost ? objs.map(drawnObj) : objectsAt(renderT).map(o => {
+const hostDrawnList = []
+function hostObjectsDrawn() {
+  hostDrawnList.length = objs.length
+  for (let i = 0; i < objs.length; i++) hostDrawnList[i] = drawnObj(objs[i])
+  return hostDrawnList
+}
+const objectsDrawn = (others = []) => (objDrawn.clear(), isHost ? hostObjectsDrawn() : objectsAt(renderT).map(o => {
   const by = objHeld.get(o.id), c = by !== undefined && others.find(p => p.id === by), C = c && GAME.rows.of(c.cid), e = objEase.get(o.id)
   const ph = C && partsDrawHand(o, c, C)
   if (C && (o.K.carry || ph)) {
@@ -36906,28 +37137,39 @@ const objectsDrawn = (others = []) => (objDrawn.clear(), isHost ? objs.map(drawn
   return e
 })))
 
-let holdEase = new Map()
-const nlerp = (a, b, w) => { const s = a[0] * b[0] + a[1] * b[1] + a[2] * b[2] + a[3] * b[3] < 0 ? -w : w, q = a.map((v, i) => v * (1 - w) + b[i] * s)
-  return q.map(v => v / Math.hypot(...q)) }
+let holdEase = new Map(), holdEaseGen = 0
+function nlerpTo(out, a, b, w) {
+  const k = 1 - w, s = a[0] * b[0] + a[1] * b[1] + a[2] * b[2] + a[3] * b[3] < 0 ? -w : w
+  const x = a[0] * k + b[0] * s, y = a[1] * k + b[1] * s, z = a[2] * k + b[2] * s, qw = a[3] * k + b[3] * s
+  const inv = 1 / (Math.hypot(x, y, z, qw) || 1)
+  out[0] = x * inv; out[1] = y * inv; out[2] = z * inv; out[3] = qw * inv
+  return out
+}
+const nlerp = (a, b, w) => nlerpTo([0, 0, 0, 1], a, b, w)
 function easeHolds(list, t) {
-  const next = new Map(), out = list.map(o => {
-    const held = !!o.held || o.heldBy !== undefined, e = holdEase.get(o.id)
-    if (e?.off === null && e.held === held && e.x === o.x && e.y === o.y && e.z === o.z && e.q === o.q &&
-      e.by === (held ? o.heldBy ?? objHeld.get(o.id) : e.by)) { next.set(o.id, e); return o }
+  const gen = ++holdEaseGen
+  for (let i = 0; i < list.length; i++) {
+    const o = list[i], held = !!o.held || o.heldBy !== undefined, by = held ? o.heldBy ?? objHeld.get(o.id) : undefined
+    let e = holdEase.get(o.id)
+    if (e && e.off === null && e.held === held && e.x === o.x && e.y === o.y && e.z === o.z && e.q[0] === o.q[0] && e.q[1] === o.q[1] && e.q[2] === o.q[2] && e.q[3] === o.q[3] && e.by === (held ? by : e.by)) {
+      e.g = gen; continue
+    }
     let d = o
     if (e && !o.K.carry) {
-      if (e.held !== held) { const f = [e.x - o.x, e.y - o.y, e.z - o.z], n = Math.hypot(...f); if (n < 4) Object.assign(e, { off: f, q0: e.q, at: t, ms: Math.min(300, Math.max(150, n * 110)) }) }
+      if (e.held !== held) { const fx = e.x - o.x, fy = e.y - o.y, fz = e.z - o.z, n = Math.hypot(fx, fy, fz); if (n < 4) { e.off = [fx, fy, fz]; e.q0 = e.q.slice(); e.at = t; e.ms = Math.min(300, Math.max(150, n * 110)) } }
       const w = e.off ? Math.min(1, (t - e.at) / e.ms) : 1, p1 = Math.min(1, 2 * w), p2 = Math.max(0, 2 * w - 1), up = e.off?.[1] < 0
       const kv = 1 - (up ? p1 : p2), across = up ? p2 : p1, kh = 1 - across
-      if (w < 1) d = { ...o, x: o.x + e.off[0] * kh, y: o.y + e.off[1] * kv + 0.15 * Math.sin(Math.PI * across), z: o.z + e.off[2] * kh,
-        q: nlerp(e.q0, o.q, across), liftBy: !held && p1 < 1 ? e.by : undefined }
-      else e.off = null
+      if (w < 1) {
+        d = { ...o, x: o.x + e.off[0] * kh, y: o.y + e.off[1] * kv + 0.15 * Math.sin(Math.PI * across), z: o.z + e.off[2] * kh,
+          q: nlerp(e.q0, o.q, across), liftBy: !held && p1 < 1 ? e.by : undefined }
+        list[i] = d
+      } else e.off = null
     }
-    next.set(o.id, Object.assign(e || {}, { held, x: d.x, y: d.y, z: d.z, q: d.q, by: held ? o.heldBy ?? objHeld.get(o.id) : e?.by }))
-    return d
-  })
-  holdEase = next
-  return out
+    if (!e) holdEase.set(o.id, e = { off: null, held, x: d.x, y: d.y, z: d.z, q: [d.q[0], d.q[1], d.q[2], d.q[3]], q0: null, at: 0, ms: 0, by: held ? by : undefined, g: gen })
+    else { e.held = held; e.x = d.x; e.y = d.y; e.z = d.z; e.q[0] = d.q[0]; e.q[1] = d.q[1]; e.q[2] = d.q[2]; e.q[3] = d.q[3]; if (held) e.by = by; e.g = gen }
+  }
+  if ((gen & 31) === 0) for (const [id, e] of holdEase) if (e.g !== gen) holdEase.delete(id)
+  return list
 }
 
 const roomCode = () => {
@@ -43112,6 +43354,74 @@ function slForget(st) {
   for (const [k, c] of st.cells) if (t - c.used > 30000 && !c.agents.some(ag => st.byId.has(ag.id) || slHold.has(ag.id))) st.cells.delete(k)
 }
 const slNow = () => isHost ? tickAt || now() : renderT
+const slHostWho = [], slHostCars = [], slHostFeet = [], slHostWarmKeys = new Set(), slHostFullKeys = new Set()
+const slHostGrid = { map: new Map(), pool: [], n: 0, buckets: [], bn: 0, cells: [], seenCell: new Set() }
+function slHostGridAdd(G, st, ag, T, warmOk, slowRider) {
+  let e = G.pool[G.n]
+  if (!e) G.pool[G.n] = e = { ag: null, pose: SL_POSE(), recN: 0, warmOk: true, slowRider: false }
+  const pose = slPose(ag, T, e.pose)
+  if (pose.hidden) return
+  G.n++
+  e.ag = ag; e.recN = st.byId.get(ag.id)?.length || 0; e.warmOk = warmOk; e.slowRider = slowRider
+  const bx = Math.floor(pose.x / 8), bz = Math.floor(pose.z / 8), key = (bx + 8192) * 16384 + (bz + 8192)
+  let b = G.map.get(key)
+  if (!b) { b = G.buckets[G.bn++] || (G.buckets[G.bn - 1] = []); b.length = 0; G.map.set(key, b) }
+  b.push(e)
+}
+function slHostGridBuild(st, T, nowMs, uMinX, uMinZ, uMaxX, uMaxZ, warmKeys, fullKeys) {
+  const G = slHostGrid
+  G.map.clear(); G.n = 0; G.bn = 0; G.cells.length = 0; G.seenCell.clear()
+  if (!(uMinX <= uMaxX)) return G
+  for (const k of warmKeys) {
+    const i = k >> 6, j = k & 63, key = i + ' ' + j, c = st.cells.get(key)
+    if (c) { c.used = nowMs; if (!G.seenCell.has(c)) { G.seenCell.add(c); G.cells.push(c, true) } }
+    else (st.warmQ ||= new Map()).set(key, [i, j])
+  }
+  for (const k of fullKeys) {
+    const i = k >> 6, j = k & 63, wasWarm = st.cells.has(i + ' ' + j), c = slCell(i, j)
+    if (!G.seenCell.has(c)) { G.seenCell.add(c); G.cells.push(c, wasWarm) }
+  }
+  const subs = slSubCellsIn(uMinX - 25, uMinZ - 25, uMaxX + 25, uMaxZ + 25, [])
+  for (let si = 0; si < subs.length; si++) { const c = subs[si]; if (!G.seenCell.has(c)) { G.seenCell.add(c); G.cells.push(c, true) } }
+  for (let ci = 0; ci < G.cells.length; ci += 2) {
+    const cell = G.cells[ci], warmOk = G.cells[ci + 1], isSub = !!cell.sub, ags = cell.agents
+    for (let ai = 0; ai < ags.length; ai++) {
+      const ag = ags[ai], b = ag.box
+      if (b && (b[0] > uMaxX || b[2] < uMinX || b[1] > uMaxZ || b[3] < uMinZ) && !st.byId.has(ag.id)) continue
+      slHostGridAdd(G, st, ag, T, warmOk, isSub && ag.kind === SL_K.cyclist)
+    }
+  }
+  const cx = (uMinX + uMaxX) / 2, cz = (uMinZ + uMaxZ) / 2, cr = Math.max(uMaxX - cx, uMaxZ - cz)
+  const lines = slLinesNear(cx, cz, cr)
+  for (let li = 0; li < lines.length; li++) {
+    const L = lines[li], riders = L.riders
+    for (let ri = 0; ri < riders.length; ri++) { const ag = riders[ri]; ag.line = L; slHostGridAdd(G, st, ag, T, true, true) }
+  }
+  const rgs = slRideGroups()
+  for (let gi = 0; gi < rgs.length; gi++) {
+    const Rg = rgs[gi], P = carrierPose(Rg.carrier, T)
+    const mod = Rg.agents.some(ag => st.byId.has(ag.id))
+    if (!mod && (P.x < uMinX - Rg.span || P.x > uMaxX + Rg.span || P.z < uMinZ - Rg.span || P.z > uMaxZ + Rg.span)) continue
+    for (let ai = 0; ai < Rg.agents.length; ai++) slHostGridAdd(G, st, Rg.agents[ai], T, true, false)
+  }
+  for (const r of st.exits.values()) slHostGridAdd(G, st, r.ag, T, true, false)
+  return G
+}
+function slHostGridQuery(G, st, x, z, R, T, mode, fn) {
+  const bx0 = Math.floor((x - R) / 8), bx1 = Math.floor((x + R) / 8), bz0 = Math.floor((z - R) / 8), bz1 = Math.floor((z + R) / 8)
+  for (let bx = bx0; bx <= bx1; bx++) for (let bz = bz0; bz <= bz1; bz++) {
+    const b = G.map.get((bx + 8192) * 16384 + (bz + 8192))
+    if (!b) continue
+    for (let i = 0; i < b.length; i++) {
+      const e = b[i]
+      if (mode === 1 && !e.warmOk || mode === 2 && !e.slowRider) continue
+      const ag = e.ag, curN = st.byId.get(ag.id)?.length || 0
+      let p = e.pose
+      if (curN !== e.recN) { e.recN = curN; p = slPose(ag, T, e.pose); if (p.hidden) continue }
+      if (Math.abs(p.x - x) < R && Math.abs(p.z - z) < R) fn(ag, p)
+    }
+  }
+}
 function slHostTick() {
   const st = slState; if (!st || !isHost) return
   let lp = performance.now()
@@ -43151,17 +43461,53 @@ function slHostTick() {
     slFlocksNear(c.x, c.z, STREET.pigeonR, f => slScatter(f, c.x, c.z, T))
   }
   lap('sl birds')
-  const who = [...players.values()].filter(c => !c.bot || !(c.dead > 0))
-  for (const o of objs) {
+  const who = slHostWho; who.length = 0
+  for (const c of players.values()) if (!c.bot || !(c.dead > 0)) who.push(c)
+  const cars = slHostCars; cars.length = 0
+  let uMinX = Infinity, uMinZ = Infinity, uMaxX = -Infinity, uMaxZ = -Infinity
+  const S = st.S, A0 = S * 48, pad = 25, nowMs = performance.now()
+  const warmKeys = slHostWarmKeys, fullKeys = slHostFullKeys; warmKeys.clear(); fullKeys.clear()
+  for (let oi = 0; oi < objs.length; oi++) {
+    const o = objs[oi]
     if (!o.V || !o.body) continue
-    const v = o.body.getLinearVelocity(), vx = v.x(), vz = v.z(), sp = Math.hypot(vx, vz)
-    if (!who.some(c => Math.abs(c.x - o.x) < 120 && Math.abs(c.z - o.z) < 120)) continue
+    let nearWho = false
+    for (let wi = 0; wi < who.length; wi++) if (Math.abs(who[wi].x - o.x) < 120 && Math.abs(who[wi].z - o.z) < 120) { nearWho = true; break }
+    if (!nearWho) continue
+    const v = o.body.getLinearVelocity(), vx = v.x(), vz = v.z(), sp = Math.hypot(vx, vz), hl = (o.V.l || 4.8) / 2 + 0.3, R = hl + 2
+    cars.push(o, vx, vz, sp, hl, R)
+    if (o.x - R < uMinX) uMinX = o.x - R; if (o.x + R > uMaxX) uMaxX = o.x + R
+    if (o.z - R < uMinZ) uMinZ = o.z - R; if (o.z + R > uMaxZ) uMaxZ = o.z + R
+    const i0 = Math.max(0, Math.floor((o.x - R - pad + A0) / 96)), i1 = Math.min(S - 1, Math.floor((o.x + R + pad + A0) / 96))
+    const j0 = Math.max(0, Math.floor((o.z - R - pad + A0) / 96)), j1 = Math.min(S - 1, Math.floor((o.z + R + pad + A0) / 96))
+    for (let i = i0; i <= i1; i++) for (let j = j0; j <= j1; j++) warmKeys.add(i * 64 + j)
+  }
+  const feetList = slHostFeet; feetList.length = 0
+  for (let wi = 0; wi < who.length; wi++) {
+    const c = who[wi]
+    if (c.dead > 0) { c.slAt = null; continue }
+    const prev = c.slAt, feet = c.y - (c.h || 0.5) - (c.r || 0.4); c.slAt = [c.x, c.z, T, c.warp || 0, feet]
+    if (!prev || prev[3] !== (c.warp || 0) || Math.abs(feet - (prev[4] ?? feet)) > 2.2 || c.dead > 0 || seatOf(c) || !(T > prev[2]) || T - prev[2] > 400) continue
+    const dt = (T - prev[2]) / 1000, mx = c.x - prev[0], mz = c.z - prev[1], L = Math.hypot(mx, mz), sp = L / dt
+    if (sp > 55 || sp < 3.0 && Math.abs(feet) > 1.2) continue
+    const slow = sp < 3.0, qx = (c.x + prev[0]) / 2, qz = (c.z + prev[1]) / 2, R = L / 2 + 2.5
+    feetList.push({ c, prev, feet, dt, mx, mz, slow, qx, qz, R })
+    if (qx - R < uMinX) uMinX = qx - R; if (qx + R > uMaxX) uMaxX = qx + R
+    if (qz - R < uMinZ) uMinZ = qz - R; if (qz + R > uMaxZ) uMaxZ = qz + R
+    if (!slow) {
+      const i0 = Math.max(0, Math.floor((qx - R - pad + A0) / 96)), i1 = Math.min(S - 1, Math.floor((qx + R + pad + A0) / 96))
+      const j0 = Math.max(0, Math.floor((qz - R - pad + A0) / 96)), j1 = Math.min(S - 1, Math.floor((qz + R + pad + A0) / 96))
+      for (let i = i0; i <= i1; i++) for (let j = j0; j <= j1; j++) fullKeys.add(i * 64 + j)
+    }
+  }
+  const grid = slHostGridBuild(st, T, nowMs, uMinX, uMinZ, uMaxX, uMaxZ, warmKeys, fullKeys)
+  for (let ci = 0; ci < cars.length; ci += 6) {
+    const o = cars[ci], vx = cars[ci + 1], vz = cars[ci + 2], sp = cars[ci + 3], hl = cars[ci + 4], R = cars[ci + 5]
     const still = sp < 0.3
     if (sp >= 1.5) slFlocksNear(o.x, o.z, STREET.carR, f => slScatter(f, o.x, o.z, T))
     let fx = vx / sp, fz = vz / sp
-    if (still) { const f = rotq(o.q, [0, 0, -1]), n = Math.hypot(f[0], f[2]) || 1; fx = f[0] / n; fz = f[2] / n }
-    const hl = (o.V.l || 4.8) / 2 + 0.3, hw = (o.V.w || 1.9) / 2 + 0.3
-    slAround(o.x, o.z, hl + 2, T, (ag, p) => {
+    if (still) { const f = rotq(o.q, trafficFwd), n = Math.hypot(f[0], f[2]) || 1; fx = f[0] / n; fz = f[2] / n }
+    const hw = (o.V.w || 1.9) / 2 + 0.3
+    slHostGridQuery(grid, st, o.x, o.z, R, T, 1, (ag, p) => {
       const pq = slPramOnly(ag, p, T)
       if (pq) { const px = pq.x - o.x, pz = pq.z - o.z; if (sp >= 1.5 && Math.abs(px * fx + pz * fz) <= hl + 0.45 && Math.abs(px * -fz + pz * fx) <= hw + 0.35) slPramStrike(ag, p, players.get(o.riders?.[0]), T); return }
       if (p.down || ag.kind === SL_K.exit && p.rec?.t > T - 500 || Math.abs((p.y || 0) + 0.9 - o.y) > (o.V.h || 1.6) / 2 + 1.4) return
@@ -43193,32 +43539,26 @@ function slHostTick() {
         return slKnock(ag, p, Ls > 0 ? -fz * side : fx, Ls > 0 ? fx * side : fz, sp * 0.45, null, T, fl)
       }
       slKnock(ag, p, fx * A + -fz * side * Ls, fz * A + fx * side * Ls, sp * 0.45, players.get(o.riders?.[0]), T, d, undefined, undefined, 12 * (sp - 2), -1, 2)
-    }, null, true)
+    })
   }
   lap('sl cars')
-  for (const c of who) {
-    if (c.dead > 0) { c.slAt = null; continue }
-    const prev = c.slAt, feet = c.y - (c.h || 0.5) - (c.r || 0.4); c.slAt = [c.x, c.z, T, c.warp || 0, feet]
-    if (!prev || prev[3] !== (c.warp || 0) || Math.abs(feet - (prev[4] ?? feet)) > 2.2 || c.dead > 0 || seatOf(c) || !(T > prev[2]) || T - prev[2] > 400) continue
-    const dt = (T - prev[2]) / 1000, mx = c.x - prev[0], mz = c.z - prev[1], L = Math.hypot(mx, mz), sp = L / dt
-    if (sp > 55 || sp < 3.0 && Math.abs(feet) > 1.2) continue
-    const slow = sp < 3.0, riders = (x, z, R, T, fn) => { for (const Ln of slLinesNear(x, z, R)) for (const ag of Ln.riders) {
-      ag.line = Ln; slPose(ag, T, slAroundPose); if (!slAroundPose.hidden && Math.abs(slAroundPose.x - x) < R && Math.abs(slAroundPose.z - z) < R) fn(ag, slAroundPose, null) }
-      for (const cell of slSubCellsIn(x - R, z - R, x + R, z + R, [])) for (const ag of cell.agents) if (ag.kind === SL_K.cyclist) {
-        slPose(ag, T, slAroundPose); if (!slAroundPose.hidden && Math.abs(slAroundPose.x - x) < R && Math.abs(slAroundPose.z - z) < R) fn(ag, slAroundPose, cell) } }
-    ;(slow ? riders : slAround)((c.x + prev[0]) / 2, (c.z + prev[1]) / 2, L / 2 + 2.5, T, (ag, p) => {
+  for (let fi = 0; fi < feetList.length; fi++) {
+    const { c, prev, feet, dt, mx, mz, slow, qx, qz, R } = feetList[fi]
+    slHostGridQuery(grid, st, qx, qz, R, T, slow ? 2 : 0, (ag, p) => {
       if (p.down || Math.abs(feet - (p.y || 0)) > 1.3 || ag.kind === SL_K.exit && p.rec?.t > T - 500) return
+      let px = p.x, pz = p.z
       const nn = slow && ag.kind === SL_K.cyclist ? slState.nudge?.get(ag.id) : null
-      if (nn && slState.frame - nn.f <= 2) { p.x += nn.x; p.z += nn.z }
+      if (nn && slState.frame - nn.f <= 2) { px += nn.x; pz += nn.z }
       const cv = p.cv, dx0 = cv ? cv[0] * dt : 0, dz0 = cv ? cv[2] * dt : 0, sx = prev[0] + dx0, sz = prev[1] + dz0, rx = mx - dx0, rz = mz - dz0, rL2 = rx * rx + rz * rz
-      const gap = (qx, qz) => { const u = rL2 > 1e-6 ? clamp(((qx - sx) * rx + (qz - sz) * rz) / rL2, 0, 1) : 0; return Math.hypot(sx + rx * u - qx, sz + rz * u - qz) }
-      let hit = gap(p.x, p.z) < (c.r || 0.45) + (ag.kind === SL_K.cyclist ? 0.4 : 0.32)
-      if (ag.kind === SL_K.pram && !slPramGone(ag, T)) hit ||= gap(p.x + Math.sin(p.yaw) * STREET.pramBack, p.z + Math.cos(p.yaw) * STREET.pramBack) < (c.r || 0.45) + 0.5
+      const gap = (gx, gz) => { const u = rL2 > 1e-6 ? clamp(((gx - sx) * rx + (gz - sz) * rz) / rL2, 0, 1) : 0; return Math.hypot(sx + rx * u - gx, sz + rz * u - gz) }
+      let hit = gap(px, pz) < (c.r || 0.45) + (ag.kind === SL_K.cyclist ? 0.4 : 0.32)
+      if (ag.kind === SL_K.pram && !slPramGone(ag, T)) hit ||= gap(px + Math.sin(p.yaw) * STREET.pramBack, pz + Math.cos(p.yaw) * STREET.pramBack) < (c.r || 0.45) + 0.5
       if (!hit) return
       const cxv = rx / dt, czv = rz / dt, vx = cxv - Math.sin(p.yaw) * (p.v || 0), vz = czv - Math.cos(p.yaw) * (p.v || 0), rel = Math.hypot(vx, vz)
       if (rel < 3.0 || Math.hypot(cxv, czv) > 28) return
-      const sgn = Math.hypot(cxv, czv) >= (p.v || 0) ? 1 : -1, fx = sgn * vx / rel, fz = sgn * vz / rel, side = (p.x - c.x) * -fz + (p.z - c.z) * fx >= 0 ? 1 : -1
-      slKnock(ag, p, fx * 0.4 + -fz * side, fz * 0.4 + fx * side, rel * 0.3, c, T, Math.max(1.3, slFling(rel)), undefined, undefined, Math.min(15, 2 * (rel - 2)), -1, 1, true)
+      const sgn = Math.hypot(cxv, czv) >= (p.v || 0) ? 1 : -1, fx = sgn * vx / rel, fz = sgn * vz / rel, side = (px - c.x) * -fz + (pz - c.z) * fx >= 0 ? 1 : -1
+      const pHit = px === p.x && pz === p.z ? p : Object.assign(slAroundPose, p, { x: px, z: pz })
+      slKnock(ag, pHit, fx * 0.4 + -fz * side, fz * 0.4 + fx * side, rel * 0.3, c, T, Math.max(1.3, slFling(rel)), undefined, undefined, Math.min(15, 2 * (rel - 2)), -1, 1, true)
     })
   }
   lap('sl feet')
@@ -43691,12 +44031,14 @@ function slFadeSet(ag, T, p, d) {
   p.fw = 0
   const L = STREET.qualityLod[settings.quality] || STREET.lod
   if (d >= L[0] || SL_HARD.has(p.clip)) return
+  if (!p.rec && ag._fc === p.clip && T >= ag._ft && T - ag._ft < SL_FADE && !(T - (ag._fhi || -1e9) < SL_FADE)) { ag._ft = T; return }
+  ag._fc = p.clip; ag._ft = T
   if (slPose(ag, T - SL_FADE, slPoseF).clip === p.clip) return
   let lo = T - SL_FADE, hi = T
   for (let n = 0; n < 5; n++) { const m = (lo + hi) / 2; if (slPose(ag, m, slPoseF).clip === p.clip) hi = m; else lo = m }
   slPose(ag, lo, slPoseF)
   if (slPoseF.hidden || slPoseF.clip === p.clip) return
-  p.fclip = slPoseF.clip; p.fct = slPoseF.ct; p.fw = Math.min(1, (T - hi) / SL_FADE)
+  ag._fhi = hi; p.fclip = slPoseF.clip; p.fct = slPoseF.ct; p.fw = Math.min(1, (T - hi) / SL_FADE)
 }
 function slFrameFade(kitm, p, out, i) {
   const A = kitm.clips.get(p.fclip), B = kitm.clips.get(p.clip); if (!A || !B || !Number.isFinite(p.fct) || !Number.isFinite(p.ct)) return false
@@ -44095,7 +44437,7 @@ function slFrame(t, dt, obl) {
   if (st.lineup) slDrawLineup(kit, st.lineup, T, cx, cz)
   slDrawSky(kit, T, cx, cz)
   kit.leash.geometry.setDrawRange(0, ln * 8); kit.leash.geometry.attributes.position.needsUpdate = true
-  for (const c of kit.root.children) if (c.isInstancedMesh) { c.visible = c.count > 0; c.instanceMatrix.needsUpdate = true; if (c.instanceColor) { c.instanceColor.needsUpdate = true; c.instanceColor.clearUpdateRanges?.(); c.instanceColor.addUpdateRange?.(0, c.count * 3) }
+  for (const c of kit.root.children) if (c.isInstancedMesh) { c.visible = c.count > 0; if (!c.count) continue; c.instanceMatrix.needsUpdate = true; if (c.instanceColor) { c.instanceColor.needsUpdate = true; c.instanceColor.clearUpdateRanges?.(); c.instanceColor.addUpdateRange?.(0, c.count * 3) }
     if (c.userData.frame) { c.userData.frame.needsUpdate = true; c.userData.frame.clearUpdateRanges?.(); c.userData.frame.addUpdateRange?.(0, c.count * 4) }
     if (c.instanceMatrix.clearUpdateRanges) { c.instanceMatrix.clearUpdateRanges(); c.instanceMatrix.addUpdateRange(0, c.count * 16) } }
   slForget(st)
@@ -51631,14 +51973,14 @@ function railTiers(S, name) {
   if (!full) return null
   return [full, P[name + '_lod1'] || full, P[name + '_box'] ||= railBoxPart(full)]
 }
-function railMeshes(S, tiers, count, shadow = true) {
-  const mk = (g, m, k) => { if (!g) return null; const x = new THREE.InstancedMesh(g, m, count); x.count = 0; x.castShadow = shadow && k === 0 && m === S.view.mat; x.receiveShadow = m === S.view.mat; x.frustumCulled = false; S.view.group.add(x); return x }
+function railMeshes(S, tiers, count, shadow = true, cull = false) {
+  const mk = (g, m, k) => { if (!g) return null; const x = new THREE.InstancedMesh(g, m, count); x.count = 0; x.visible = false; x.castShadow = shadow && k === 0 && m === S.view.mat; x.receiveShadow = m === S.view.mat; x.frustumCulled = cull; S.view.group.add(x); return x }
   return tiers.map((t, k) => t ? [mk(t.opaque, S.view.mat, k), mk(t.glass, S.view.glass, k)] : [])
 }
 function railSet(S, name, list, tiers, shadow = true) {
   const parts = railTiers(S, name)
   if (!parts || !list.length) return null
-  const set = { name, list, tiers, meshes: railMeshes(S, parts, list.length, shadow) }
+  const set = { name, list, tiers, meshes: railMeshes(S, parts, list.length, shadow, true) }
   S.view.sets.push(set)
   return set
 }
@@ -51714,10 +52056,16 @@ function railTrainSets(S) {
     const t = railTiers(S, name)
     if (!t) return null
     const M = railMeshes(S, t.map(p => p && { opaque: p.opaque, glass: null }), n)
-    t.forEach((p, k) => { if (p?.glass && k < 2) railPaneGlass(p.glass, name === 'car_end').forEach((g, j) => {
-      if (!g) return
-      const m = new THREE.InstancedMesh(g, S.view.glass, n); m.count = 0; m.frustumCulled = false; m.userData.railPane = j < 6 ? j : undefined; m.userData.n = 0
-      S.view.group.add(m); M[k].push(m) }) })
+    t.forEach((p, k) => {
+      if (!p?.glass || k >= 2) return
+      const mw = new THREE.InstancedMesh(p.glass, S.view.glass, n); mw.count = 0; mw.visible = false; mw.frustumCulled = false; mw.userData.railWholeGlass = true; mw.userData.n = 0
+      S.view.group.add(mw); M[k].push(mw)
+      railPaneGlass(p.glass, name === 'car_end').forEach((g, j) => {
+        if (!g) return
+        const m = new THREE.InstancedMesh(g, S.view.glass, n); m.count = 0; m.visible = false; m.frustumCulled = false; m.userData.railPane = j < 6 ? j : undefined; m.userData.railSplitGlass = true; m.userData.n = 0
+        S.view.group.add(m); M[k].push(m)
+      })
+    })
     return M
   }
   if (!S.view.parts.plate) { const g = railGeo(), C = RAIL_VIEW.colors
@@ -51729,7 +52077,7 @@ function railTrainSets(S) {
     S.view.parts.plate = { opaque: g.geometry(), glass: null } }
   S.view.trains = { end: car('car_end'), mid: car('car_mid'), door: mk('door', n * 8), plate: (t => t ? railMeshes(S, t, n * 2, false) : null)(railTiers(S, 'plate')) }
 }
-const railCam = new THREE.Vector3(), railTmp = new THREE.Matrix4(), railLeaf = new THREE.Matrix4()
+const railCam = new THREE.Vector3(), railTmp = new THREE.Matrix4(), railLeaf = new THREE.Matrix4(), railCarP = {}
 function railFrame() {
   const S = railState
   if (!S?.view || !camera) return
@@ -51744,7 +52092,11 @@ function railFrame() {
         for (const m of set.meshes[k]) if (m) m.setMatrixAt(n[k], it.m)
         n[k]++
       }
-      set.meshes.forEach((pair, k) => pair.forEach(m => { if (m) { m.count = n[k]; m.instanceMatrix.needsUpdate = true } }))
+      set.meshes.forEach((pair, k) => pair.forEach(m => {
+        if (!m) return
+        m.count = n[k]; m.visible = m.count > 0
+        if (m.count) { m.instanceMatrix.needsUpdate = true; m.instanceMatrix.clearUpdateRanges?.(); m.instanceMatrix.addUpdateRange?.(0, m.count * 16); m.computeBoundingSphere() }
+      }))
     }
     const half = V.region * 0.71
     for (const r of S.view.regions) { const R = r.userData.railRegion, far = (R.kind === 'fine' ? V.fine : V.plain) + half
@@ -51752,13 +52104,17 @@ function railFrame() {
   }
   const T = S.view.trains
   if (!T.end) return
-  const t = isHost ? drawnT() : renderT, K = RAIL.car, counts = { end: [0, 0, 0], mid: [0, 0, 0], door: [0, 0, 0], plate: [0, 0, 0] }, p = {}
+  const t = isHost ? drawnT() : renderT, K = RAIL.car, counts = { end: [0, 0, 0], mid: [0, 0, 0], door: [0, 0, 0], plate: [0, 0, 0] }, p = railCarP, hasBroken = S.glass.size > 0
   for (const kind of ['end', 'mid']) for (const lod of T[kind] || []) for (const m of lod) if (m?.userData.n !== undefined) m.userData.n = 0
   for (const c of S.cars) {
     railCar(c.route, c.k, c.j, t, p)
     const e = d2(p.x, p.z), lod = railTier(V.tiers.car, e); if (lod < 0) continue
-    const kind = p.end ? 'end' : 'mid', s = p.end < 0 ? -1 : 1, M = railM(p.x, p.y, p.z, p.dx * s, p.dz * s)
-    for (const m of T[kind]?.[lod] || []) if (m) { const j = m.userData.railPane; if (m.userData.n === undefined) m.setMatrixAt(counts[kind][lod], M); else if (j === undefined || !railGlassOut(c, j)) m.setMatrixAt(m.userData.n++, M) }
+    const kind = p.end ? 'end' : 'mid', s = p.end < 0 ? -1 : 1, M = railM(p.x, p.y, p.z, p.dx * s, p.dz * s), broken = hasBroken && S.glass.has(c.key)
+    for (const m of T[kind]?.[lod] || []) if (m) {
+      if (m.userData.n === undefined) m.setMatrixAt(counts[kind][lod], M)
+      else if (m.userData.railWholeGlass) { if (!broken) m.setMatrixAt(m.userData.n++, M) }
+      else if (broken) { const j = m.userData.railPane; if (j === undefined || !railGlassOut(c, j)) m.setMatrixAt(m.userData.n++, M) }
+    }
     counts[kind][lod]++
     if (!T.door || railTier(V.tiers.door, e) !== 0) continue
     const open = railOpenSide(S, p), slide = 0.72 * p.open
@@ -51779,7 +52135,12 @@ function railFrame() {
       }
     }
   }
-  for (const kind of ['end', 'mid', 'door', 'plate']) (T[kind] || []).forEach((pair, lod) => pair.forEach(m => { if (m) { m.count = m.userData.n ?? counts[kind][lod]; m.instanceMatrix.needsUpdate = true } }))
+  for (const kind of ['end', 'mid', 'door', 'plate']) (T[kind] || []).forEach((pair, lod) => pair.forEach(m => {
+    if (!m) return
+    const n = m.userData.n ?? counts[kind][lod]
+    m.count = n; m.visible = n > 0
+    if (n) { m.instanceMatrix.needsUpdate = true; m.instanceMatrix.clearUpdateRanges?.(); m.instanceMatrix.addUpdateRange?.(0, n * 16) }
+  }))
 }
 GAME.monorail = { plan: (seed, S) => faustRail(seed, S), car: railCar, get state() { return railState }, carrier: (route, k, j) => railState?.cars.find(c => c.route.id === route && c.k === k && c.j === j)?.key ?? null }
 
@@ -51815,18 +52176,27 @@ const drawNow = () => isHost ? (tickAt ? drawnT() : now()) : renderT || now()
 const drawnChain = (c, id) => { const cur = chainPack(c); if (!cur || drawAlpha >= 1) return cur
   const q = prevChain.get(id); if (!q || Math.hypot(cur[4] - q[4], cur[5] - q[5], cur[6] - q[6]) >= 3) return cur
   const m = chainBetween(q[0] === cur[0] ? q : [cur[0], ...q.slice(1)], cur, drawAlpha); return m && chainRead(m) ? m : cur }
-function drawnPose(e) {
+const drawnPoseTmp = [0, 0, 0], drawnObjWrap = new WeakMap(), prevQuatTmp = [0, 0, 0, 1]
+function drawnPoseTo(e, out) {
   const p = drawAlpha < 1 && prevPose.get(e)
   if (!p || p[7] !== (e.warp || 0) || p[0] === e.x && p[1] === e.y && p[2] === e.z || (e.x - p[0]) ** 2 + (e.y - p[1]) ** 2 + (e.z - p[2]) ** 2 > 25) return null
   const k = 1 - drawAlpha
-  return [e.x + (p[0] - e.x) * k, e.y + (p[1] - e.y) * k, e.z + (p[2] - e.z) * k]
+  out[0] = e.x + (p[0] - e.x) * k; out[1] = e.y + (p[1] - e.y) * k; out[2] = e.z + (p[2] - e.z) * k
+  return out
 }
+function drawnPose(e) { return drawnPoseTo(e, [0, 0, 0]) }
 function drawnObj(o) {
   const jb = jackBoneAt(o)
-  if (jb) { const d = { ...o, x: jb[0], y: jb[1] - 0.35, z: jb[2] }; objDrawn.set(o, d); return d }
-  const P = drawnPose(o)
+  if (jb) {
+    let d = drawnObjWrap.get(o); if (!d) { d = { ...o, _q: [0, 0, 0, 1] }; drawnObjWrap.set(o, d) } else Object.assign(d, o)
+    d.x = jb[0]; d.y = jb[1] - 0.35; d.z = jb[2]; objDrawn.set(o, d); return d
+  }
+  const P = drawnPoseTo(o, drawnPoseTmp)
   if (!P) return o
-  const d = { ...o, x: P[0], y: P[1], z: P[2], q: nlerp(prevPose.get(o).slice(3, 7), o.q, drawAlpha), of: o }
+  let d = drawnObjWrap.get(o)
+  if (!d) { d = { ...o, _q: [0, 0, 0, 1] }; drawnObjWrap.set(o, d) } else Object.assign(d, o)
+  const pp = prevPose.get(o); prevQuatTmp[0] = pp[3]; prevQuatTmp[1] = pp[4]; prevQuatTmp[2] = pp[5]; prevQuatTmp[3] = pp[6]
+  d.x = P[0]; d.y = P[1]; d.z = P[2]; d.q = nlerpTo(d._q, prevQuatTmp, o.q, drawAlpha); d.of = o
   objDrawn.set(o, d)
   return d
 }
@@ -52996,7 +53366,20 @@ function underwaterFrame(dt) {
   if (scene.background?.isColor) scene.background.lerp(c, S.k)
   if (S.k > 0.3) underSilt(dt, S.k)
 }
-const hpSeen = new Map()
+const hpSeen = new Map(), drawOtherPool = new Map(), drawHostOthers = [], drawOblById = new Map(), drawLiveIds = new Set(), drawAimBodies = [], drawAimPool = []
+function drawCheckStruck(p, id, me, others, t) {
+  const a = avatars.get(id), was = hpSeen.get(id)
+  if (a?.mesh && was !== undefined && p.hp < was - 2.5 && !(p.dead > 0)) {
+    const fresh = t - (a.struckAt ?? -Infinity) <= 80
+    a.struckAt = t
+    let src = null, sd = KNOCK.near
+    if (me !== p && !(me.dead > 0)) { const d = Math.hypot(me.x - p.x, me.z - p.z); if (d < sd) { sd = d; src = me } }
+    for (let i = 0; i < others.length; i++) { const o = others[i]; if (o !== p && !(o.dead > 0)) { const d = Math.hypot(o.x - p.x, o.z - p.z); if (d < sd) { sd = d; src = o } } }
+    if (!fresh) a.struckFrom = src ? [src.x, src.z] : null
+    knockSet(a, src, was - p.hp, t)
+  }
+  hpSeen.set(id, p.hp)
+}
 function draw(dt, t) {
   let me, others, pkl
   shotSkip = null
@@ -53006,10 +53389,21 @@ function draw(dt, t) {
   if (isHost) {
     me = players.get(0)
     if (!me) { frameFailed('draw', new Error('the host has no player 0')); return }
-    others = [...players].filter(([id]) => id !== 0)
-      .map(([id, c]) => ({ id, ...(P => P ? { x: P[0], y: P[1], z: P[2], sim: c } : { x: c.x, y: c.y, z: c.z })(drawnPose(c)), yaw: c.yaw, wy: c.wy, vx: c.vx, vz: c.vz, dead: c.dead,
-                           cid: looksCid(c), disg: c.disguised ? 1 : 0, smk: c.smk || 0, prot: c.prot, anim: animOf(c), cap: c.cap | 0, web: c.web, move: c.winIn ? 5 : c.mantle || c.mantleFall ? 4 : smashDiving(c) ? 3 : c.leap ? 2 : c.springT > SPRING_TAP ? 1 : 0, chainNet: drawnChain(c, id), hayAge: c.hayAge || 0, springT: c.springT || 0, grab: partsPack(c), act: partsAct(c), gm: c.gm | 0,
-                           gun: c.gun, pitch: c.pitch, hp: c.hp, kills: c.kills | 0, mark: c.mark, markT: c.markT, vy: c.vy, jl: c.jLock, kdT: c.kdT || 0, stagT: c.stagT || 0 }))
+    drawHostOthers.length = 0
+    for (const [id, c] of players) {
+      if (id === 0) continue
+      let v = drawOtherPool.get(id)
+      if (!v) drawOtherPool.set(id, v = { id })
+      const P = drawnPoseTo(c, drawnPoseTmp)
+      v.id = id; v.x = P ? P[0] : c.x; v.y = P ? P[1] : c.y; v.z = P ? P[2] : c.z; v.sim = P ? c : undefined
+      v.yaw = c.yaw; v.wy = c.wy; v.vx = c.vx; v.vz = c.vz; v.dead = c.dead
+      v.cid = looksCid(c); v.disg = c.disguised ? 1 : 0; v.smk = c.smk || 0; v.prot = c.prot; v.anim = animOf(c); v.cap = c.cap | 0; v.web = c.web
+      v.move = c.winIn ? 5 : c.mantle || c.mantleFall ? 4 : smashDiving(c) ? 3 : c.leap ? 2 : c.springT > SPRING_TAP ? 1 : 0
+      v.chainNet = drawnChain(c, id); v.hayAge = c.hayAge || 0; v.springT = c.springT || 0; v.grab = partsPack(c); v.act = partsAct(c); v.gm = c.gm | 0
+      v.gun = c.gun; v.pitch = c.pitch; v.hp = c.hp; v.kills = c.kills | 0; v.mark = c.mark; v.markT = c.markT; v.vy = c.vy; v.jl = c.jLock; v.kdT = c.kdT || 0; v.stagT = c.stagT || 0; v.ceil = false
+      drawHostOthers.push(v)
+    }
+    others = drawHostOthers
     pkl = GAME.view.pickups()
   } else {
     me = predicted
@@ -53026,20 +53420,14 @@ function draw(dt, t) {
     pkl = snapPk
   }
 
-  for (const p of [me, ...others]) { const id = p === me ? myId : p.id, a = avatars.get(id), was = hpSeen.get(id)
-    if (a?.mesh && was !== undefined && p.hp < was - 2.5 && !(p.dead > 0)) {
-      const fresh = t - (a.struckAt ?? -Infinity) <= 80
-      a.struckAt = t
-      let src = null, sd = KNOCK.near
-      for (const o of [me, ...others]) if (o !== p && !(o.dead > 0)) { const d = Math.hypot(o.x - p.x, o.z - p.z); if (d < sd) { sd = d; src = o } }
-      if (!fresh) a.struckFrom = src ? [src.x, src.z] : null
-      knockSet(a, src, was - p.hp, t)
-    }
-    hpSeen.set(id, p.hp) }
+  drawCheckStruck(me, myId, me, others, t)
+  for (let i = 0; i < others.length; i++) drawCheckStruck(others[i], others[i].id, me, others, t)
   background.sec('others')
   const obl = easeHolds(objectsDrawn(others), t), holdOf = (id, p) => partsHoldOf(id, p) || (sits.has(id) ? 'sit' : lifts.has(id) ? 'lift' : p.web > 0 ? 'swing' : (diving(p) ? 'dive' : flightOf(p, avatars.get(id)?.hold)))
+  drawOblById.clear()
+  for (let i = 0; i < obl.length; i++) drawOblById.set(obl[i].id, obl[i])
   lifts.clear(); sits.clear(); carries.clear()
-  partsDrawPrep(me, others, new Map(obl.map(o => [o.id, o])))
+  partsDrawPrep(me, others, drawOblById)
   for (const o of obl) (o.K.carry ? carries : lifts).add(o.heldBy ?? objHeld.get(o.id) ?? o.liftBy)
   for (const [s, p] of objSeats) sits.set(p, [s >> 3, s & 7])
   if (isHost) for (const o of objs) o.riders?.forEach((p, i) => { if (p !== undefined) sits.set(p, [o.id, i]) })
@@ -53071,7 +53459,7 @@ function draw(dt, t) {
 
   background.sec('players')
   cullFrom(camera)
-  const live = new Set([myId])
+  const live = drawLiveIds; live.clear(); live.add(myId)
   background.acc(null)
   for (const o of others) try {
     live.add(o.id)
@@ -53125,21 +53513,21 @@ function draw(dt, t) {
 
   drawSafe('pickups', () => drawPickups(pkl, t))
   background.sec('held')
-  drawSafe('objects', () => drawObjects(obl, d => wheelsOf(d, isHost ? now() : renderT, camera.position)))
+  drawSafe('objects', () => drawObjects(obl, d => wheelsOf(d, isHost ? now() : renderT, camera.position), drawOblById))
   drawSafe('club swings', clubSwingFrame)
   try { carSounds(obl, dt) } catch (e) { sfxFaults++ }
   try { worldHums(obl, dt) } catch (e) { sfxFaults++ }
   try { parkedStandFrame() } catch (e) { frameFailed('parked stand-ins', e) }
   background.sec('objects')
   drawSafe('spawn face', () => spawnFace(me))
-  drawSafe('audio', () => { GAME.audio.frame(me, others, t, obl); GAME.audio.radio() })
+  drawSafe('audio', () => { GAME.audio.frame(me, others, t, obl); radioTickFast() })
 
   background.sec('audio')
   const cam = drawSafe('camera', () => updateCamera(meD, input, camera, firstPerson)) || { dist: 0, hideSelf: false, fade: 1 }
   drawSafe('radar', () => GAME.view.radar(meD, others, t))
   const held = cam.ray && obl.find(o => !o.K.carry && (o.heldBy ?? objHeld.get(o.id)) === myId)
   heldF += ((held ? heldFade(cam.ray, me, held) : 1) - heldF) * timeShare(dt, TICK / 0.15)
-  const lensObj = new Map(obl.map(o => [o.id, o]))
+  const lensObj = drawOblById
   for (const m of objPool) if (m.visible) ghost(m, 0, (held && m.userData.oid === held.id ? heldF : 1) * (OBJECTS[m.userData.k].glow === undefined ? 1 : GLOW_OP) * (m.userData.P || !lensObj.has(m.userData.oid) ? 1 : lensFade(lensObj.get(m.userData.oid))))
   shake(camera, t)
   const placed = camPlace.n > 0
@@ -53162,9 +53550,26 @@ function draw(dt, t) {
   if (view && !(me.dead > 0)) {
     const tv0 = realNow()
     shotSkip = sits.get(myId)?.[0] ?? null
-    const bodies = isHost ? [...players.values()].filter(c => c.grabBy !== myId).map(c => (P => P ? { ...c, x: P[0], y: P[1], z: P[2] } : c)(c === me ? null : drawnPose(c)))
-      : others.filter(o => (shotSkip === null || sits.get(o.id)?.[0] !== shotSkip) && o.grab !== myId + 1).map(o => { const C = GAME.participant(o.id, o.cid)
-                          return { x: o.x, y: o.y, z: o.z, r: C.r, h: C.h, dead: o.dead, prot: o.prot } })
+    const bodies = drawAimBodies; bodies.length = 0
+    if (isHost) {
+      let ap = 0
+      for (const c of players.values()) {
+        if (c.grabBy === myId) continue
+        const P = c === me ? null : drawnPoseTo(c, drawnPoseTmp)
+        if (!P) { bodies.push(c); continue }
+        let b = drawAimPool[ap]; if (!b) drawAimPool[ap] = b = { ...c }; else Object.assign(b, c)
+        ap++; b.x = P[0]; b.y = P[1]; b.z = P[2]; bodies.push(b)
+      }
+    } else {
+      let ap = 0
+      for (let i = 0; i < others.length; i++) {
+        const o = others[i]
+        if ((shotSkip !== null && sits.get(o.id)?.[0] === shotSkip) || o.grab === myId + 1) continue
+        const C = GAME.participant(o.id, o.cid)
+        let b = drawAimPool[ap]; if (!b) drawAimPool[ap] = b = { x: 0, y: 0, z: 0, r: 0, h: 0, dead: 0, prot: 0 }; ap++
+        b.x = o.x; b.y = o.y; b.z = o.z; b.r = C.r; b.h = C.h; b.dead = o.dead; b.prot = o.prot; bodies.push(b)
+      }
+    }
     background.simAdd('aim prep', realNow() - tv0)
     const d = reticleAt(me, view, bodies, obl, CAM.far)
     if (cam.ray) input.d = d
@@ -54079,10 +54484,17 @@ function mcFrame(me, others) {
 let mcProto = null, mcLoading = false
 const mcViews = new Map()
 function mcLoad() {
-  if (mcLoading || serving) return
+  if (mcLoading || serving || renderHeadless) return
   mcLoading = true
   rigLoader()
-  rigFetch(MCAR.file).then(g => { mcProto = mcParts(g.scene) }).catch(e => console.warn('his car failed, keeping its plain look:', e && e.message))
+  rigFetch(MCAR.file).then(g => {
+    mcProto = mcParts(g.scene)
+    if (renderer?.compileAsync && scene) {
+      const a = mcView(false).root, b = mcView(true).root
+      for (const r of [a, b]) { r.name = 'maniak-car-probe'; r.traverse(n => { if (n.isMesh) n.visible = true }) }
+      background.run('maniak-car warm', function* () { yield* warmSceneSteps(activeLook || 'plain', [a, b]) }, { gpu: true }).catch(() => {})
+    }
+  }).catch(e => console.warn('his car failed, keeping its plain look:', e && e.message))
 }
 function mcParts(scene) {
   const get = n => scene.getObjectByName(n), mesh = n => { const o = get(n); return o?.isMesh ? o : o?.children.find(c => c.isMesh) }
