@@ -20456,8 +20456,8 @@ function rayCapsule(ox, oy, oz, dx, dy, dz, c) {
   return dist <= c.r ? s : Infinity
 }
 
-const CAM = { back: 4.3, up: 0.3, aim: 40, pad: 0.28, far: 320,
-              fadeNear: 1.9, fadeFar: 2.8, bodyFade: [0.5, 0.9] }
+const CAM = { back: 4.3, up: 0.3, aim: 40, pad: 0.16, far: 320,
+              fadeNear: 1.9, fadeFar: 2.8, bodyFade: [0.35, 0.65] }
 const PITCH_MAX = 1.54
 
 function heldR(c) {
@@ -20474,15 +20474,72 @@ function heldFade(r, me, o) {
   return Math.min(near, hides(me.x, me.y + me.h * 0.55, me.z) || hides(...r.aim) ? 0.3 : 1)
 }
 const landDepth = () => clamp(0.06 * Math.abs(selfChar()?.fallVy || 8.9) / 8.9, 0.03, 0.14)
-const CAM_EASE = 0.1
-const followCam = { at: NaN, t: NaN, x: NaN, z: NaN }, vehFollow = { at: NaN, t: NaN, x: NaN, z: NaN }
-function camEase(follow, limit, px, pz) {
+const CAM_EASE = 0.3, CAM_HOLD = 240, CAM_OUT_RATE = 4, CAM_RELIEF_TAU = 0.14, CAM_RELIEF_RATE = 2.4
+const CAM_RELIEF_OFFS = [[0.22, 0], [-0.22, 0], [0, -0.08]]
+const followCam = { at: NaN, t: NaN, x: NaN, z: NaN, holdAt: 0, sr: 0, sy: 0 }, vehFollow = { at: NaN, t: NaN, x: NaN, z: NaN, holdAt: 0, sr: 0, sy: 0 }
+function camEase(follow, limit, px, pz, len = CAM.back) {
   const tf = frameT || now(), fresh = !Number.isFinite(follow.at) || !Number.isFinite(follow.t) || tf < follow.at || Math.hypot(px - follow.x, pz - follow.z) > 5
+  const dt = fresh ? 0 : clamp((tf - follow.at) / 1000, 1 / 240, 0.1)
   let t = limit
-  if (!fresh && limit > follow.t) t = follow.t + (limit - follow.t) * -Math.expm1(-clamp((tf - follow.at) / 1000, 1 / 240, 0.1) / CAM_EASE)
+  if (fresh) {
+    follow.holdAt = 0
+  } else if (limit > follow.t) {
+    if (follow.holdAt && tf - follow.holdAt < CAM_HOLD) {
+      t = follow.t
+    } else {
+      const rate = Math.max(CAM_OUT_RATE, len * 0.95)
+      const step = Math.min((limit - follow.t) * -Math.expm1(-dt / CAM_EASE), rate * dt)
+      t = follow.t + step
+    }
+  } else if (limit < follow.t - 0.02) {
+    follow.holdAt = tf
+  }
   if (!Number.isFinite(t)) t = limit
   Object.assign(follow, { at: tf, t, x: px, z: pz })
   return t
+}
+function camSee(ax, ay, az, bx, by, bz) {
+  const dx = bx - ax, dy = by - ay, dz = bz - az, d = Math.hypot(dx, dy, dz)
+  return d <= 1e-3 || castRay(ax, ay, az, dx / d, dy / d, dz / d, d) >= 1 - 1e-3
+}
+function camRelief(follow, px, py, pz, eyeY, floor, yaw, ux, uy, uz, len, centerLim) {
+  const tf = frameT || now(), fresh = !Number.isFinite(follow.at) || tf < follow.at || Math.hypot(px - follow.x, pz - follow.z) > 5
+  const dt = fresh ? 0 : clamp((tf - follow.at) / 1000, 1 / 240, 0.1)
+  const rtX = Math.cos(yaw), rtZ = -Math.sin(yaw)
+  let wantR = 0, wantY = 0
+  if (centerLim < len * 0.72) {
+    let best = centerLim
+    for (let i = 0; i < CAM_RELIEF_OFFS.length; i++) {
+      const [sr, sy] = CAM_RELIEF_OFFS[i], hop = Math.hypot(sr, sy)
+      if (camBlock(px, py, pz, rtX * sr / hop, sy / hop, rtZ * sr / hop, hop + CAM.pad) < hop - 0.01) continue
+      const ex2 = px + rtX * sr, ey2 = py + sy, ez2 = pz + rtZ * sr
+      const lim2 = camBlock(ex2, ey2, ez2, ux, uy, uz, len)
+      const cx2 = ex2 + ux * lim2, cy2 = Math.max(floor + 0.35, ey2 + uy * lim2), cz2 = ez2 + uz * lim2
+      if (!camSee(px, eyeY, pz, cx2, cy2, cz2) || !camSee(px, py, pz, cx2, cy2, cz2)) continue
+      const bias = Math.abs(sr - (follow.sr || 0)) + Math.abs(sy - (follow.sy || 0)) < 0.15 ? 0.18 : 0
+      if (lim2 + bias > best + 0.32) { best = lim2; wantR = sr; wantY = sy }
+    }
+  }
+  let sr = fresh ? wantR : (follow.sr || 0), sy = fresh ? wantY : (follow.sy || 0)
+  if (!fresh) {
+    const k = -Math.expm1(-dt / CAM_RELIEF_TAU), cap = CAM_RELIEF_RATE * dt
+    sr += clamp((wantR - sr) * k, -cap, cap)
+    sy += clamp((wantY - sy) * k, -cap, cap)
+  }
+  const hop = Math.hypot(sr, sy)
+  if (hop > 1e-3) {
+    const clear = camBlock(px, py, pz, rtX * sr / hop, sy / hop, rtZ * sr / hop, hop + CAM.pad)
+    if (clear < hop) { const s = Math.max(0, clear) / hop; sr *= s; sy *= s }
+  }
+  const ex = px + rtX * sr, ey = py + sy, ez = pz + rtZ * sr
+  const lim = Math.hypot(sr, sy) > 1e-3 ? camBlock(ex, ey, ez, ux, uy, uz, len) : centerLim
+  const cx = ex + ux * lim, cy = Math.max(floor + 0.35, ey + uy * lim), cz = ez + uz * lim
+  if (Math.hypot(sr, sy) > 1e-3 && (!camSee(px, eyeY, pz, cx, cy, cz) || !camSee(px, py, pz, cx, cy, cz))) {
+    follow.sr = 0; follow.sy = 0
+    return [px, py, pz, centerLim]
+  }
+  follow.sr = sr; follow.sy = sy
+  return [ex, ey, ez, lim]
 }
 function camRay(me, yaw, pitch, R = heldR(me), follow = null) {
   const [dx, dy, dz] = aimDir(yaw, pitch), eyeY = eyeOf(me)
@@ -20492,13 +20549,20 @@ function camRay(me, yaw, pitch, R = heldR(me), follow = null) {
   const oy = Math.min((-dy * CAM.back + top + CAM.up - py) * k, R && pitch > 0 ? top - 0.3 - py : Infinity)
   const oz = (-dz * CAM.back + Math.cos(yaw) * e) * k
   const len = Math.hypot(ox, oy, oz) || 1, ux = ox / len, uy = oy / len, uz = oz / len
-  const limit = camBlock(px, py, pz, ux, uy, uz, len)
-  const t = follow ? camEase(follow, limit, px, pz) : limit
-  const x = px + ux * t, z = pz + uz * t, cy = Math.max(floor + 0.35, py + uy * t)
+  const centerLim = camBlock(px, py, pz, ux, uy, uz, len)
+  let ex = px, ey = py, ez = pz, limit = centerLim
+  if (follow) [ex, ey, ez, limit] = camRelief(follow, px, py, pz, eyeY, floor, yaw, ux, uy, uz, len, centerLim)
+  let t = follow ? camEase(follow, limit, px, pz, len) : limit
+  let x = ex + ux * t, z = ez + uz * t, cy = Math.max(floor + 0.35, ey + uy * t)
+  if (follow && (follow.sr || follow.sy) && (!camSee(px, eyeY, pz, x, cy, z) || !camSee(px, py, pz, x, cy, z))) {
+    follow.sr = 0; follow.sy = 0
+    t = Math.min(t, centerLim); follow.t = t
+    x = px + ux * t; z = pz + uz * t; cy = Math.max(floor + 0.35, py + uy * t)
+  }
   const target = [me.x + dx * CAM.aim, eyeY + dy * CAM.aim, me.z + dz * CAM.aim]
   const ax = target[0] - x, ay = target[1] - cy, az = target[2] - z, n = Math.hypot(ax, ay, az) || 1
   const fx = ax / n, fy = ay / n, fz = az / n
-  return { x, y: cy, z, dx: fx, dy: fy, dz: fz, t, aim: target, near: Math.max(0, (me.x - x) * fx + (eyeY - cy) * fy + (me.z - z) * fz) }
+  return { x, y: cy, z, dx: fx, dy: fy, dz: fz, t, d: Math.hypot(x - me.x, cy - eyeY, z - me.z), aim: target, near: Math.max(0, (me.x - x) * fx + (eyeY - cy) * fy + (me.z - z) * fz) }
 }
 
 let camBall = null, camCb = null
@@ -20568,7 +20632,7 @@ function vehicleCamera(o, me, inp, cam, firstPerson) {
   const back = chase.camB
   const len = Math.hypot(back, up), el0 = Math.atan2(up, back), el = clamp(el0 - inp.pitch, CAR_CAM.low, 1.3)
   const ox = -sx * len * Math.cos(el), oy = len * Math.sin(el), oz = -sz * len * Math.cos(el)
-  const t = camEase(vehFollow, camBlock(x0, py, z0, ox / len, oy / len, oz / len, len), x0, z0)
+  const t = camEase(vehFollow, camBlock(x0, py, z0, ox / len, oy / len, oz / len, len), x0, z0, len)
   let cx = x0 + ox / len * t, cy = py + oy / len * t, cz = z0 + oz / len * t
   const s = clamp((inp.pitch - (el0 - CAR_CAM.low)) / (PITCH_MAX - (el0 - CAR_CAM.low)), 0, 1)
   if (s > 0) {
@@ -20666,7 +20730,8 @@ function cameraFrame(me, inp, cam, firstPerson) {
   e.r = e.from + (e.to - e.from) * Math.min(1, (now() - e.at) / 150)
   const r = camRay(me, inp.yaw, inp.pitch, e.r, followCam)
   if ([r.x, r.y, r.z, ...r.aim].every(Number.isFinite)) { cam.position.set(r.x, r.y, r.z); cam.lookAt(...r.aim) } else followCam.at = NaN
-  return { dist: r.t, hideSelf: false, fade: THREE.MathUtils.smoothstep(r.t, ...CAM.bodyFade), ray: r }
+  const d3 = r.d ?? r.t
+  return { dist: d3, hideSelf: false, fade: THREE.MathUtils.smoothstep(d3, ...CAM.bodyFade), ray: r }
 }
 
 function reticleAt(me, r, bodies, objects, reach) {
