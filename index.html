@@ -28057,6 +28057,7 @@ function rigAnimate(a, want, dt, t) {
   restoreSeatPose(R)
   restoreReachPose(R)
   restoreSnap(R)
+  restoreDownPose(R)
   const launch = rigLaunch(a, t), lunge = rigLunge(a, t), P = a.mesh.position
   if (a.drawOff && P.x === a.drawOff[2] && P.y === a.drawOff[3] && P.z === a.drawOff[4]) { P.x -= a.drawOff[0]; P.y -= a.drawOff[5]; P.z -= a.drawOff[1] }
   let ox = 0, oy = 0, oz = 0
@@ -28230,7 +28231,10 @@ function rigAnimate(a, want, dt, t) {
   rigGait(a, R, M, dt, airborne)
   rigReach(a, R, t)
   if (down) a.snapPend = false; else rigSnap(a, R)
-  if (R.lod < 2 && a.dying < 0 && !down && !airborne && !a.swimming && !SOLE.holds.has(hold) && !(a.chainState?.[0] >= 3) && bodyOf(a.spec.model) === 'maniak') rigSoleFloor(a, R, a.mesh.position.y - a.spec.h - a.spec.r, dt)
+  const rigFloor = a.mesh.position.y - a.spec.h - a.spec.r, downFloor = R.lod < 2 && a.dying < 0 && down && !airborne && !a.swimming && !SOLE.holds.has(hold)
+  if (R.lod < 2 && a.dying < 0 && !SOLE.holds.has(hold) && (downFloor || R.downLift > 1e-4)) rigDownFloor(a, R, rigFloor, dt, downFloor)
+  else R.downLift = 0
+  if (R.lod < 2 && a.dying < 0 && !down && !airborne && !a.swimming && !SOLE.holds.has(hold) && !(a.chainState?.[0] >= 3) && bodyOf(a.spec.model) === 'maniak') rigSoleFloor(a, R, rigFloor, dt)
   else R.soleLift = 0
   if (a.dealId !== undefined) dealRig(a, R, dt, t)
   rigCape(a, R, dt)
@@ -28260,6 +28264,110 @@ function rigSoles(R) {
   }
   out.sort((a, b) => a.bone.id - b.bone.id)
   return out
+}
+const DOWN_ARM = /^(upperarm|lowerarm|hand|thumb|index|middle|ring|pinky).*_([lr])$/
+const DOWN_DIRS = Array.from({ length: 42 }, (_, i) => { const y = 1 - 2 * (i + 0.5) / 42, r = Math.sqrt(1 - y * y), a = i * 2.399963; return [Math.cos(a) * r, y, Math.sin(a) * r] })
+const downPicks = new WeakMap()
+const downAt = new THREE.Vector3(), downSum = new THREE.Vector3(), downM = new THREE.Matrix4()
+const downSh = new THREE.Vector3(), downLo = new THREE.Vector3(), downAx = new THREE.Vector3(), downPq = new THREE.Quaternion(), downDq = new THREE.Quaternion()
+function restoreDownPose(R) {
+  if (!R.downArms) return
+  for (const [b, q] of R.downArms) b.quaternion.copy(q)
+  R.downArms = null
+}
+function rigDownPick(g, bones, cape) {
+  let s = downPicks.get(g)
+  if (s) return s
+  const P = g.attributes.position, I = g.attributes.skinIndex, W = g.attributes.skinWeight, n = P.count, drawn = new Uint8Array(n)
+  for (const i of tris(g)) drawn[i] = 1
+  const D = DOWN_DIRS.length, top = new Float64Array(bones * D).fill(-Infinity), at = new Int32Array(bones * D).fill(-1)
+  for (let i = 0; i < n; i++) {
+    if (!drawn[i]) continue
+    let c = 0, bw = -1, isCape = false
+    for (let k = 0; k < 4; k++) {
+      const w = W.getComponent(i, k), b = I.getComponent(i, k)
+      if (w > 0 && cape.has(b)) isCape = true
+      if (w > bw) { bw = w; c = k }
+    }
+    if (isCape) continue
+    const b = I.getComponent(i, c) * D, x = P.getX(i), y = P.getY(i), z = P.getZ(i)
+    for (let d = 0; d < D; d++) { const u = DOWN_DIRS[d], e = u[0] * x + u[1] * y + u[2] * z; if (e > top[b + d]) { top[b + d] = e; at[b + d] = i } }
+  }
+  s = Int32Array.from(new Set(at.filter(i => i >= 0)))
+  downPicks.set(g, s)
+  return s
+}
+function rigDownProbes(R) {
+  if (R.downProbes) return R.downProbes
+  const m = R.lods[0] || R.inst.getObjectByProperty('isSkinnedMesh', true)
+  if (!m?.isSkinnedMesh) return (R.downProbes = [])
+  const S = m.skeleton, G = m.geometry.attributes, cape = new Set((R.M.cape || []).map(n => S.bones.findIndex(b => b.name === n)))
+  const out = [], v = new THREE.Vector3()
+  for (const i of rigDownPick(m.geometry, S.bones.length, cape)) {
+    let bestB = 0, bestW = 0
+    for (let n = 0; n < 4; n++) { const k = G.skinWeight.getComponent(i, n), b = G.skinIndex.getComponent(i, n); if (k > bestW) { bestW = k; bestB = b } }
+    v.fromBufferAttribute(G.position, i).applyMatrix4(m.bindMatrix)
+    const w = []
+    for (let n = 0; n < 4; n++) {
+      const k = G.skinWeight.getComponent(i, n), b = G.skinIndex.getComponent(i, n)
+      if (k > 0) w.push([k, S.bones[b], v.clone().applyMatrix4(S.boneInverses[b])])
+    }
+    const am = DOWN_ARM.exec(S.bones[bestB]?.name || '')
+    out.push({ m, w, arm: am ? am[2] : null })
+  }
+  return (R.downProbes = out)
+}
+function rigDownScan(P, armSide = null) {
+  let low = Infinity, lowPt = null, m = null
+  for (const p of P) {
+    if (armSide === false ? p.arm : armSide !== null && p.arm !== armSide) continue
+    if (p.m !== m) { m = p.m; downM.multiplyMatrices(m.matrixWorld, m.bindMatrixInverse) }
+    downSum.set(0, 0, 0)
+    for (const [k, b, q] of p.w) downSum.addScaledVector(downAt.copy(q).applyMatrix4(b.matrixWorld), k)
+    downSum.applyMatrix4(downM)
+    if (downSum.y < low) { low = downSum.y; if (armSide) (lowPt ||= new THREE.Vector3()).copy(downSum) }
+  }
+  return { low, lowPt }
+}
+function rigDownFloor(a, R, floor, dt, active) {
+  const P = rigDownProbes(R)
+  if (!P.length) return
+  R.inst.updateMatrixWorld(true)
+  let want = 0
+  if (active) {
+    const { low } = rigDownScan(P, false)
+    if (low < Infinity) want = Math.max(0, floor + 0.012 - low)
+  }
+  const prev = R.downLift || 0
+  const lift = want >= prev ? prev + (want - prev) * Math.min(1, dt * 40) : Math.max(want, prev - 1.6 * dt)
+  R.downLift = lift > 1e-4 ? lift : 0
+  if (R.downLift > 0) { R.inst.position.y += R.downLift; R.inst.updateMatrixWorld(true) }
+  if (active) {
+    let saved = null
+    for (const s of ['l', 'r']) {
+      const up = R.bones.get('upperarm_' + s)
+      if (!up) continue
+      for (let pass = 0; pass < 2; pass++) {
+        const { low, lowPt } = rigDownScan(P, s)
+        if (!(low < floor + 0.012) || !lowPt) break
+        up.getWorldPosition(downSh)
+        downLo.subVectors(lowPt, downSh)
+        const r = Math.hypot(downLo.x, downLo.z)
+        if (r < 0.05) break
+        const ang = Math.min(0.65, Math.atan2(floor + 0.016 - low, r))
+        if (ang <= 1e-3) break
+        if (!pass) (saved ||= []).push([up, up.quaternion.clone()])
+        downAx.set(-downLo.z / r, 0, downLo.x / r)
+        up.parent.getWorldQuaternion(downPq)
+        downDq.setFromAxisAngle(downAx.applyQuaternion(downPq.invert()), ang)
+        up.quaternion.premultiply(downDq)
+        R.inst.updateMatrixWorld(true)
+      }
+    }
+    if (saved) R.downArms = saved
+    const rem = rigDownScan(P, null).low
+    if (rem < floor + 0.010) { const d = floor + 0.010 - rem; R.inst.position.y += d; R.downLift += d; R.inst.updateMatrixWorld(true) }
+  }
 }
 function rigSoleFloor(a, R, floor, dt) {
   const S = rigSoles(R), m = R.lods[0]
@@ -28438,6 +28546,7 @@ function rigState(a) {
     lean: r3((G?.pitch || 0) * deg), bank: r3((G?.roll || 0) * deg), sit: r3(G?.sit || 0),
     pitch: r3(Math.atan2(-dx * Math.sin(yaw) - dz * Math.cos(yaw), dy) * deg), roll: r3(Math.atan2(-dx * Math.cos(yaw) + dz * Math.sin(yaw), dy) * deg),
     pelvis: r3(pel.y - floor), head: r3(head.y - floor),
+    low: (() => { a.mesh.updateMatrixWorld(true); const P = rigDownProbes(R), y = P.length ? rigDownScan(P, null).low : Infinity; return y < Infinity ? r3(y - floor) : null })(), downLift: r3(R.downLift || 0),
     feet: Object.fromEntries(['l', 'r'].map(s => [s, { y: r3((at('ball_' + s)?.y ?? floor) - floor), planted: !!G?.feet[s].on, hold: r3(G?.feet[s].k || 0) }])) }
 }
 function rigHopLand(a, R, air = 405) {
@@ -28870,6 +28979,7 @@ function capeAxis(R, k, right) {
   const L = R.capeL[k].copy(X.L).applyQuaternion(capeR), w = Math.max(CAPE_HIPS[k] ?? 0, CAPE_RUN_HIPS * (R.capeRun || 0)), sense = L.dot(right) < 0 ? -1 : 1
   if (k === 1) R.capeTw = Math.atan2((right.z * L.x - right.x * L.z) * sense, (right.x * L.x + right.z * L.z) * sense)
   if (w) L.multiplyScalar(sense).lerp(right, w).normalize().multiplyScalar(sense)
+  if (R.capeDown && (L.x * L.x + L.z * L.z > 0.04)) { L.y *= 0.2; L.normalize() }
   if (!k) R.capeB.copy(X.B).applyQuaternion(capeR)
   return L
 }
@@ -28913,7 +29023,7 @@ function capeGuard(R, S) {
   for (const A of [R.capeCs, R.capeCv, R.capeCt, R.capeGwv, R.capeGd, R.capeCd]) A?.fill(0)
   for (const A of [R.capeGw, R.capeGt, R.capeSide]) A?.fill(1)
   R.capeLo?.fill(-Infinity); R.capeHi?.fill(Infinity)
-  R.capeOff = R.capeSw = R.capeSwV = R.capePh = R.capeFl = R.capeTw = 0; R.capeWallAt = -1e9
+  R.capeOff = R.capeSw = R.capeSwV = R.capePh = R.capeFl = R.capeTw = 0; R.capeSit = 1; R.capeWallAt = -1e9
   capePose(R, 0); if (S) capeSkinPts(S)
   R.capeCalm = (R.capeClock || 0) + 0.3
   R.capeResets = (R.capeResets || 0) + 1
@@ -28924,7 +29034,8 @@ function rigCape(a, R, dt) {
   const vNow = Math.max(0, (a.v || 0) + weatherPush(a)), vWas = R.capeV ?? vNow
   R.capeV = vWas + (vNow - vWas) * (1 - Math.exp(-Math.min(dt, 0.25) / (vNow > vWas ? 0.1 : 0.25)))
   const M = R.M, v = R.capeV, h = Math.min(dt, 0.05), bend = M.capeBend || [1, 0.55, 0.75]
-  const seated = a.hold === 'sit', dying = a.dying >= 0, prone = dying || R.name === 'knockback' || R.name === 'getup', swimming = !!a.swimming
+  const seated = a.hold === 'sit', dying = a.dying >= 0, down = !dying && (R.name === 'knockback' || R.name === 'getup'), prone = dying || down, swimming = !!a.swimming
+  R.capeDown = down
   const lift = seated || prone || swimming ? 0 : Math.min(a.chainState?.[0] >= 3 ? 0.35 : a.moveState ? 0.6 : M.capeMax, v * M.capeK)
   const ease = (x0, x1) => { const t = Math.min(1, Math.max(0, (v - x0) / (x1 - x0))); return t * t * (3 - 2 * t) }
   const run = seated || prone || swimming ? 0 : ease(5, 9), ripple = run
@@ -28947,8 +29058,13 @@ function rigCape(a, R, dt) {
   R.capePh = (R.capePh || 0) + h * (7 + (CAPE_RUN_RATE - 7) * run)
   a.mesh.updateMatrixWorld(true)
   const ground0 = a.mesh.position.y - a.spec.h - a.spec.r, S0 = capeRig(R)
-  capeLying = !!S0 && !seated && !R.wasAir && prone && capeP.setFromMatrixPosition(R.bones.get('pelvis').matrixWorld).y - ground0 < CAPE_LYING
-  capeGround = !!S0 && !seated && !R.wasAir && (capeLying || prone)
+  const pelW = capeP.setFromMatrixPosition(R.bones.get('pelvis').matrixWorld).y, shW = R.bones.get('spine_03') ? capeBk2.setFromMatrixPosition(R.bones.get('spine_03').matrixWorld).y : pelW + 0.4
+  const downSit = down ? clamp((shW - pelW - 0.09) / 0.14, 0, 1) : 1
+  R.capeSit = (R.capeSit ?? 1) + (downSit - (R.capeSit ?? 1)) * Math.min(1, h * 18)
+  if (Math.abs(1 - R.capeSit) < 1e-4 && !down) R.capeSit = 1
+  capeLying = !!S0 && !seated && !R.wasAir && dying && pelW - ground0 < CAPE_LYING
+  capeGround = !!S0 && !seated && !R.wasAir && dying
+  if (down) { lo.fill(-Infinity); hi.fill(Infinity) }
   if (R.capeLay && !capeLying) { R.capeLo?.fill(-Infinity); R.capeHi?.fill(Infinity) }
   R.capeLay = capeLying
   if (capeGround) {
@@ -28966,7 +29082,8 @@ function rigCape(a, R, dt) {
   if (vault) capeBk.setFromMatrixPosition(R.bones.get('pelvis').matrixWorld).sub(capeBk2.setFromMatrixPosition(R.cape[0].parent.matrixWorld)).normalize()
   R.cape.forEach((b, k) => {
     if (!S) R.capeG[k] = 1
-    b.scale.y = k === 0 && a.moveState === 1 ? 1 - 0.3 * (a.moveCharge || 0) : 1
+    const sitS = R.capeSit ?? 1
+    b.scale.y = sitS < 0.999 ? (k === 0 ? 0.40 + 0.60 * sitS * sitS : 0.65 + 0.35 * sitS * sitS) : k === 0 && a.moveState === 1 ? 1 - 0.3 * (a.moveCharge || 0) : 1
     const L = capeAxis(R, k, rigF), D = capeY.copy(M.capeAx[k].D).applyQuaternion(capeR.setFromRotationMatrix(capeM.extractRotation(b.parent.matrixWorld)))
     rigU.set(L.x * L.y, L.y * L.y - 1, L.z * L.y).normalize()
     const plumb = -Math.atan2(rigV.crossVectors(D, rigU).dot(L), D.dot(rigU))
@@ -28978,7 +29095,8 @@ function rigCape(a, R, dt) {
       if (vault && R.capeVs < CAPE_VAULT_FRESH + 0.5 * h) lo[0] = -Infinity
     }
     const share = (bend[k] ?? 1) + ((CAPE_RUN_BEND[k] ?? 1) - (bend[k] ?? 1)) * run, amp = (0.04 + 0.03 * k) + ((CAPE_RUN_RIPPLE[k] ?? 0.1) - (0.04 + 0.03 * k)) * run
-    const want = prone ? 0 : lift * share + Math.sin(R.capePh - k * 1.1 + a.cid) * amp * ripple + plumb * (k ? 1 : 0.85)
+    const hy0 = down ? capeP.setFromMatrixPosition(b.matrixWorld).y - ground0 : 1, sit = R.capeSit ?? 1, uSit = clamp((sit - 0.18) / 0.35, 0, 1), wantUp = Math.min([1.35, 1.05, 0.95][k], Math.max(k ? -0.16 : 0.22, plumb + Math.max(k ? 0.04 : 0.22, R.wasAir ? 0.2 : Math.acos(clamp((hy0 - 0.035) / [0.38, 0.40, 0.42][k], 0.04, 1)))))
+    const want = dying ? 0 : down ? [-0.16, -0.10, -0.06][k] * (1 - uSit) + wantUp * uSit : lift * share + Math.sin(R.capePh - k * 1.1 + a.cid) * amp * ripple + plumb * (k ? 1 : 0.85)
     wants[k] = want
     if (swimming) {
       if (!k) R.capeSwP = (R.capeSwP ?? 0) + (Math.min(1, Math.max(0, (0.75 - Math.abs(capeP.setFromMatrixPosition(R.bones.get('spine_03').matrixWorld).y - capeBk2.setFromMatrixPosition(R.bones.get('pelvis').matrixWorld).y) / Math.max(capeP.distanceTo(capeBk2), 0.01)) / 0.35)) - (R.capeSwP ?? 0)) * Math.min(1, h * 6)
@@ -28988,16 +29106,16 @@ function rigCape(a, R, dt) {
     }
     const sf = Math.max(run, !dying && R.capeClock - (R.capeWallAt ?? -1e9) < CAPE_WALL_HOLD ? 1 : 0)
     const wantS = sf && lo[k] > -Infinity && !dying ? want + (Math.max(want, lo[k] - CAPE_SOFT_IN) - want) * sf : want
-    const sk = vault && k ? CAPE_VAULT_STIFF : 1
-    R.capeW[k] += ((wantS - R.capeT[k]) * 40 * sk - R.capeW[k] * 9 * Math.sqrt(sk)) * h; R.capeW[k] = Math.max(-CAPE_W_MAX, Math.min(CAPE_W_MAX, R.capeW[k])); R.capeT[k] += R.capeW[k] * h
+    if (down) { R.capeW[k] = 0; R.capeT[k] += (want - R.capeT[k]) * (1 - Math.exp(-h * 14)) } else { const sk = vault && k ? CAPE_VAULT_STIFF : 1; R.capeW[k] += ((wantS - R.capeT[k]) * 40 * sk - R.capeW[k] * 9 * Math.sqrt(sk)) * h; R.capeW[k] = Math.max(-CAPE_W_MAX, Math.min(CAPE_W_MAX, R.capeW[k])); R.capeT[k] += R.capeW[k] * h }
     if (R.capeT[k] < lo[k]) { R.capeT[k] = lo[k]; R.capeW[k] = Math.max(R.capeW[k], 0) }
     if (R.capeT[k] > hi[k]) { R.capeT[k] = hi[k]; R.capeW[k] = Math.min(R.capeW[k], 0) }
+    if (down) { const s0 = clamp(sit / 0.18, 0, 1), loD = (R.capeLoD ||= [0, 0, 0])[k] = [-0.26, -0.18, -0.12][k] * (1 - uSit) + Math.min([1.15, 0.85, 0.75][k], Math.max(k ? -0.18 : 0.22, plumb + (k ? -0.04 : 0.18))) * uSit, hiD = [-0.04, -0.02, 0][k] * (1 - s0) + Math.min([1.22, 0.95, 0.80][k], Math.max(loD, plumb + [1.20, 1.32, 1.35][k])) * s0; if (R.capeT[k] < loD) R.capeT[k] = loD; else if (R.capeT[k] > hiD) R.capeT[k] = hiD }
     if (seated && R.capeT[k] > CAPE_SEAT) { R.capeT[k] = CAPE_SEAT; R.capeW[k] = Math.min(R.capeW[k], 0) }
     capePose(R, k, k)
   })
   if (!solve) { capeGuard(R, S); return }
   const skin = M.capeSkin ?? 0.025, floor = seated ? capeP.setFromMatrixPosition(R.bones.get('pelvis').matrixWorld).y - 0.12 : R.wasAir ? null : a.mesh.position.y - a.spec.h - a.spec.r
-  const ground = capeLying && floor !== null
+  const ground = (capeLying || down) && floor !== null
   if (R.frame % 16 === 0) R.capeTop = true
   capeSkinPts(S); capeCaps(S)
   let walls = false
@@ -29019,7 +29137,7 @@ function rigCape(a, R, dt) {
     for (let k = 0; k < R.cape.length; k++) {
       const E = R.cape[k].matrixWorld.elements, hx = E[12], hy = E[13], hz = E[14], L = capeAxis(R, k, rigF)
       capeNear(S, R, k, skin)
-      if (capeLying) S.near[k].length = 0
+      if (capeLying || down && R.capeSit < 0.25) S.near[k].length = 0
       if (!pass && !capeLying && !swimming) {
         let gather = 1
         for (const i of S.of[k]) {
@@ -29105,7 +29223,7 @@ function rigCape(a, R, dt) {
         if (shift !== null && Math.abs(shift - Cs[k]) > 1e-5) { Cs[k] = shift; capePose(R, k); capeSkinPts(S); moved = true }
         if (Math.abs(g - R.capeG[k]) > 0.002) { R.capeG[k] = g; capePose(R, k); capeSkinPts(S); moved = true }
       }
-      if (!k && !pass && capeLying) {
+      if (!k && !pass && (capeLying || down && R.capeSit < 0.7)) {
         const next = Math.max(0, R.capeOff - 0.3 * hs)
         if (next !== R.capeOff) { R.capeOff = next; capePose(R, 0); capeSkinPts(S) }
       } else if (!k && !pass) {
@@ -29124,17 +29242,25 @@ function rigCape(a, R, dt) {
       }
       H[0] = hx; H[1] = hy; H[2] = hz
       if (!k && capeLying) continue
-      const T = R.capeT[k], down = floor === null ? 0 : -T - 1.2, up = (seated ? CAPE_SEAT : CAPE_MAX[k]) - T, top = !k && R.capeTop
+      let hiK = CAPE_MAX[k]
+      if (down) {
+        const sit = R.capeSit ?? 1, s0 = clamp(sit / 0.18, 0, 1), Dk = capeY.copy(M.capeAx[k].D).applyQuaternion(capeR.setFromRotationMatrix(capeM.extractRotation(R.cape[k].parent.matrixWorld)))
+        rigU.set(L.x * L.y, L.y * L.y - 1, L.z * L.y).normalize()
+        const pk = -Math.atan2(rigV.crossVectors(Dk, rigU).dot(L), Dk.dot(rigU)), loK = R.capeLoD?.[k] ?? -0.26
+        hiK = [-0.04, -0.02, 0][k] * (1 - s0) + Math.min([1.22, 0.95, 0.80][k], Math.max(loK, pk + [1.20, 1.32, 1.35][k])) * s0
+        if (R.capeT[k] > hiK) { R.capeT[k] = hiK; capePose(R, k); capeSkinPts(S) }
+      }
+      const T = R.capeT[k], downB = floor === null ? 0 : (down ? Math.min(0, (R.capeLoD?.[k] ?? -0.26) - T) : -T - 1.2), up = (seated ? CAPE_SEAT : down ? Math.max(0, hiK - T) : CAPE_MAX[k] - T), top = !k && R.capeTop
       const w = Math.min(capeWorst(S, k, H, 0, skin, floor, top, L), floor === null ? Infinity : capeFloor)
       if (w < -CAPE_IN) {
-        let lift = capeLift(R, S, k, H, L, skin, floor, down, up, ground, dying)
+        let lift = capeLift(R, S, k, H, L, skin, floor, downB, up, ground, dying)
         if (dying || ground) lift = Math.max(-CAPE_FOLD * hs, Math.min(CAPE_FOLD * hs, lift))
         else if ((run || walls || vault) && lift > 0) {
-          const sf = Math.max(run, walls || vault ? 1 : 0), stuck = capeStuck, need = capeSearch(S, k, H, L, skin - CAPE_SOFT * sf, floor, 0, down, up, top, false, false)
+          const sf = Math.max(run, walls || vault ? 1 : 0), stuck = capeStuck, need = capeSearch(S, k, H, L, skin - CAPE_SOFT * sf, floor, 0, downB, up, top, false, false)
           capeStuck = stuck
           lift = Math.max(need, lift * (1 - (1 - CAPE_SOFT_F) * sf))
         }
-        const lm = vault ? CAPE_LIFT_MAX : CAPE_LIFT_MIN + (CAPE_LIFT_MAX - CAPE_LIFT_MIN) * run
+        const lm = down ? Math.min(0.6, CAPE_FOLD * hs) : vault ? CAPE_LIFT_MAX : CAPE_LIFT_MIN + (CAPE_LIFT_MAX - CAPE_LIFT_MIN) * run
         lift = Math.max(-lm, Math.min(lm, lift))
         if (lift) {
           R.capeT[k] += lift
@@ -29143,7 +29269,7 @@ function rigCape(a, R, dt) {
           capePose(R, k); capeSkinPts(S); moved = true
         }
       } else if (w > CAPE_OUT) {
-        if (T <= lo[k] + 1e-9 && wants[k] < T) { const e = capeEase(S, k, H, L, skin, floor, top, Math.max(down, wants[k] - T)); lo[k] = e === null ? -Infinity : T + e }
+        if (T <= lo[k] + 1e-9 && wants[k] < T) { const e = capeEase(S, k, H, L, skin, floor, top, Math.max(downB, wants[k] - T)); lo[k] = e === null ? -Infinity : T + e }
         if (T >= hi[k] - 1e-9 && wants[k] > T) { const e = capeEase(S, k, H, L, skin, floor, top, Math.min(up, wants[k] - T)); hi[k] = e === null ? Infinity : T + e }
       }
     }
