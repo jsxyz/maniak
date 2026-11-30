@@ -10756,7 +10756,8 @@ function faustStream(points, viewPoint) {
   const altitude = viewPoint[2] ?? camera?.position.y ?? 0, detail = altitude > 420 ? 0 : altitude > 120 ? 1 : FAUST.detail
   const signature = points.map(p => cell(p[0]) + ':' + cell(p[1])).join('|') + '/' + cell(viewPoint[0]) + ':' + cell(viewPoint[1]) + '/' + renderHeadless + '/' + detail
   if (F.selection?.signature !== signature) {
-    const core = faustRange(points, FAUST.physics), nearby = faustRange(points, 2), keep = faustRange(points, FAUST.retain)
+    const spawnPts = isHost ? [...players.values()].flatMap(c => c.dead > 0 && c.spawnPick ? [[c.spawnPick[0], c.spawnPick[2]]] : []) : []
+    const core = faustRange(points, FAUST.physics), nearby = faustRange(points, 2), keep = faustRange(spawnPts.length ? [...points, ...spawnPts] : points, FAUST.retain)
     const drawn = renderHeadless || !worldGroup ? new Set() : faustRange([viewPoint], detail)
     const wanted = [...new Set([...nearby, ...drawn])].map(key => faustGet(...key.split(' ').map(Number)))
     wanted.sort((a, b) => {
@@ -10789,7 +10790,7 @@ function faustStream(points, viewPoint) {
 function faustTick() {
   if (!faustState) faustReset()
   const t = performance.now(), me = isHost ? players.get(0) : predicted
-  const participants = isHost ? [...players.values()] : [predicted].filter(Boolean)
+  const participants = isHost ? [...players.values()].filter(c => !c.bot || !c.deadSettled) : [predicted].filter(Boolean)
   const movers = objs.filter(o => o.body && (o.body.isActive() || o.riders?.some(id => id !== undefined)))
   const points = [...participants, ...movers].map(c => [c.x, c.z])
   if (!points.length) points.push([0, 144])
@@ -15779,12 +15780,24 @@ function attachBody(c) {
 
 }
 
+function sleepDeadBody(c) {
+  if (!c.body || c.out) return
+  if (A.getPointer(c.body.getBroadphaseHandle())) world.removeRigidBody(c.body)
+  c.out = true
+}
+function wakeDeadBody(c) {
+  c.deadInit = false; c.deadSettled = false; c.deadGroundN = 0; c.deadCk = null; c.deadSamp = null; c.deadPoseKept = false
+  if (!c.body || !c.out) return
+  c.out = false
+  if (!seatOf(c) && c.grabBy === undefined && !A.getPointer(c.body.getBroadphaseHandle())) world.addRigidBody(c.body, ...COLLIDE.capsule)
+}
 function detachBody(c) {
+  c.deadInit = false; c.deadSettled = false; c.deadGroundN = 0; c.deadCk = null; c.deadSamp = null; c.deadPoseKept = false
   moveReset(c)
-  if (!c.body) return
+  if (!c.body) { c.out = false; return }
   untie(c)
   dropBody(c)
-  c.body = null; c.shape = null; c.ms = null
+  c.out = false; c.body = null; c.shape = null; c.ms = null
 }
 
 const bagHas = (c, g) => g < 32 && !!(c.bag & (1 << g))
@@ -15822,7 +15835,7 @@ function applyChar(c, charId) {
 }
 
 function syncFromBody(c) {
-  if (!c.body) return
+  if (!c.body || c.out) return
   c.body.getMotionState().getWorldTransform(scratchTr)
   const o = scratchTr.getOrigin(), v = c.body.getLinearVelocity()
   c.x = o.x(); c.y = o.y(); c.z = o.z()
@@ -15842,6 +15855,7 @@ function teleportBody(body, x, y, z, q, v, w) {
 }
 
 function setCharPos(c, x, y, z) {
+  wakeDeadBody(c)
   moveReset(c)
   c.x = x; c.y = y; c.z = z
   c.warp = (c.warp || 0) + 1
@@ -15853,7 +15867,14 @@ function setCharPos(c, x, y, z) {
 }
 
 function restoreChar(c, x, y, z, vx, vy, vz, fuel) {
+  if (!(c.dead > 0)) wakeDeadBody(c)
   if (!c.body) attachBody(c)
+  if (c.out) {
+    c.x = x; c.y = y; c.z = z
+    c.vx = vx; c.vy = vy; c.vz = vz
+    if (fuel !== undefined) c.fuel = fuel
+    return
+  }
   if (c.ackTurn) [c.wallRun, c.yaw, c.ceil, c.wy] = c.ackTurn
   teleportBody(c.body, x, y, z, turnOf(c), [vx, vy, vz])
   if (A.getPointer(c.body.getBroadphaseHandle())) world.updateSingleAabb(c.body)
@@ -16856,15 +16877,82 @@ function deadWater(c) {
   forceVec.setValue(0, -GRAV, 0); c.body.applyCentralForce(forceVec); c.body.activate()
   return true
 }
+function deadIntent(c, dt) {
+  if (c.deadSettled) {
+    if (c.deadCk) {
+      const k = carriers.get(c.deadCk[0])
+      if (k?.chunks) { const w = carrierWorld(carrierPose(k, carrierT), c.deadCk[1], c.deadCk[2], c.deadCk[3]); c.x = w[0]; c.y = w[1]; c.z = w[2] }
+      else { wakeDeadBody(c); c.deadInit = true }
+    }
+    if (c.deadSettled) {
+      if (c.prot > 0) c.prot -= dt
+      const team = GAME.death.down(c, dt)
+      c.dead -= dt
+      if (c.dead <= 0) { if (c.spawnOk || spawnWarm(c)) GAME.death.up(c, team); else c.dead = TICK }
+      else if (!c.spawnOk) spawnWarm(c)
+      apLap('ai dead')
+      return
+    }
+  }
+  if (!c.body) { attachBody(c); apLap('ai attach') }
+  if (!c.deadInit) {
+    c.deadInit = true; c.deadGroundN = 0
+    c.jEdge = c.jWas = c.jUsed = false; c.dove = false
+    if (c.dashing || c.dashOn) {
+      const bh = c.body.getBroadphaseHandle(), m = A.getPointer(bh) && bh.get_m_collisionFilterMask(), nm = m | G_CAPSULE | G_OBJ
+      if (A.getPointer(bh) && nm !== m) { const g = bh.get_m_collisionFilterGroup(); world.removeRigidBody(c.body); world.addRigidBody(c.body, g, nm) }
+      c.dashing = 0; c.dashOn = false; c.dashHit = null; c.dashRun = 0
+    }
+    if (c.wallRun) turnBody(c, false, c.yaw, c.x, c.y - c.h, c.z)
+    if (c.volleys?.size) c.volleys.clear()
+    c.stagW = c.steadyT = 0
+    moveReset(c)
+  }
+  if (c.prot > 0) c.prot -= dt
+  const team = GAME.death.down(c, dt)
+  c.dead -= dt
+  const wet = deadWater(c)
+  if (!wet) {
+    groundCheck(c); c.air = !c.grounded
+    if (c.punted) partsFlightV(c, c.vx, c.vy, c.vz)
+    if (c.punted) c.deadGroundN = 0
+    else if (c.knT > 0) {
+      c.deadGroundN = 0
+      const k = c.knT / KNOCK_S, v = c.body.getLinearVelocity()
+      velVec.setValue(c.knx * k, v.y(), c.knz * k); c.body.setLinearVelocity(velVec); c.knT -= dt
+    } else if (!c.grounded && c.grabBy === undefined && !seatOf(c) && c.y > VOID_Y) {
+      c.deadGroundN = 0
+      const v = c.body.getLinearVelocity()
+      velVec.setValue(0, Math.min(0, v.y()), 0); c.body.setLinearVelocity(velVec); c.body.activate()
+    } else {
+      c.body.setLinearVelocity(zeroVec); c.vx = c.vy = c.vz = 0
+      if (c.poolLate) { c.poolLate = false; GORE.emit(1, c.x, c.y - c.h - c.r + 0.1, c.z, 0, 1, 0, clamp((c.r || 0.4) / 0.4, 0.6, 2)) }
+      if (c.grabBy === undefined && !seatOf(c) && (c.y <= VOID_Y || castRay(c.x, c.y - c.h - c.r + 0.08, c.z, 0, -1, 0, 0.22, RAY_GROUP) < 1) && ++c.deadGroundN >= 2) {
+        const hit = carriers.size && c.y > VOID_Y ? carrierAt(c.x, c.y, c.z) : null
+        c.deadCk = hit ? [hit.c.id, ...carrierLocal(hit.p, c.x, c.y, c.z)] : null
+        sleepDeadBody(c); c.deadSettled = true
+      }
+    }
+  } else {
+    c.deadGroundN = 0
+    if (!(c.knT > 0) && c.poolLate) { c.poolLate = false; GORE.emit(1, c.x, c.y - c.h - c.r + 0.1, c.z, 0, 1, 0, clamp((c.r || 0.4) / 0.4, 0.6, 2)) }
+    if (c.knT > 0) c.knT -= dt
+  }
+  if (c.dead <= 0) { if (c.spawnOk || spawnWarm(c)) GAME.death.up(c, team); else c.dead = TICK }
+  else if (!c.spawnOk) spawnWarm(c)
+  apLap('ai dead')
+}
 function applyIntent(c, inp, dt) {
+  apT = realNow()
+  if (c.dead > 0) return deadIntent(c, dt)
+  if (c.deadInit || c.out) wakeDeadBody(c)
   if (airPilots.size && airHeld(c)) inp = { ...inp, f: 0, r: 0, j: false, sprint: false, descend: false }
   if (c.parts?.jack) inp = { ...inp, f: c.parts.jack.go ? 1 : 0, r: 0, j: false, sprint: false, descend: false, ...c.parts.jack.yaw !== undefined && { yaw: c.parts.jack.yaw } }
-  apT = realNow()
   if (!c.body) { attachBody(c); apLap('ai attach') }
   c.jEdge = !!inp.j && !c.jWas; c.jWas = !!inp.j; if (!inp.j) c.jUsed = false
-  c.dashing = inp.alt && !(c.dead > 0) && !seatOf(c) && primaryOf(c)?.kind === 'dash' ? primaryId(c) : 0
+  c.dashing = inp.alt && !seatOf(c) && primaryOf(c)?.kind === 'dash' ? primaryId(c) : 0
   if (inp.alt) c.dashRun = 0
-  else if (c.dashOn && (c.dashRun = (c.dashRun || 0) + 1) <= DASH_RUN && !(c.dead > 0) && !seatOf(c) && primaryOf(c)?.kind === 'dash' && insideObject(c)) c.dashing = primaryId(c)
+  else if (c.dashOn && (c.dashRun = (c.dashRun || 0) + 1) <= DASH_RUN && !seatOf(c) && primaryOf(c)?.kind === 'dash' && insideObject(c)) c.dashing = primaryId(c)
   if (c.dashing || c.dashOn) { const bh = c.body.getBroadphaseHandle(), m = A.getPointer(bh) && bh.get_m_collisionFilterMask(), inside = !c.dashing && insideObject(c)
     const nm = c.dashing ? m & ~(G_CAPSULE | G_OBJ) : m | G_CAPSULE | (inside ? 0 : G_OBJ)
     if (A.getPointer(bh) && nm !== m) { const g = bh.get_m_collisionFilterGroup(); world.removeRigidBody(c.body); world.addRigidBody(c.body, g, nm) }
@@ -16873,22 +16961,6 @@ function applyIntent(c, inp, dt) {
 
   if (c.prot > 0) c.prot -= dt
   poiseTick(c, dt)
-  if (c.dead > 0) {
-    if (c.wallRun) turnBody(c, false, c.yaw, c.x, c.y - c.h, c.z)
-    const team = GAME.death.down(c, dt)
-    c.dead -= dt
-    moveReset(c)
-    if (c.knT > 0 && !deadWater(c)) { const k = c.knT / KNOCK_S, v = c.body.getLinearVelocity(); velVec.setValue(c.knx * k, v.y(), c.knz * k); c.body.setLinearVelocity(velVec); c.knT -= dt }
-    else {
-      if (!deadWater(c)) c.body.setLinearVelocity(zeroVec)
-      if (c.poolLate) { c.poolLate = false; GORE.emit(1, c.x, c.y - c.h - c.r + 0.1, c.z, 0, 1, 0, clamp((c.r || 0.4) / 0.4, 0.6, 2)) }
-    }
-    c.dove = false
-    if (c.dead <= 0) { if (c.spawnOk || spawnWarm(c)) GAME.death.up(c, team); else c.dead = TICK }
-    else if (!c.spawnOk) spawnWarm(c)
-    apLap('ai dead')
-    return
-  }
   if (partsHeldIntent(c, inp, dt)) { apLap('ai held'); return }
   groundCheck(c)
   c.air = !c.grounded
@@ -17151,13 +17223,15 @@ let spawnAvoid = []
 
 function pickSpawn(c) {
   let best = SPAWNS[0], bestScore = -Infinity
+  const F = LV.faust && faustState
   for (const s of SPAWNS) {
     let near = 1e6
     for (const o of spawnAvoid) {
       if (o === c || o.dead > 0) continue
       near = Math.min(near, Math.hypot(s[0] - o.x, s[2] - o.z))
     }
-    const score = Math.min(near, 60) + Math.random() * 5
+    const warm = F && F.chunks.get(faustKey(Math.floor((s[0] + ARENA) / 96), Math.floor((s[2] + ARENA) / 96)))?.physics ? 6 : 0
+    const score = Math.min(near, 60) + warm + Math.random() * 5
     if (score > bestScore) { bestScore = score; best = s }
   }
   return best
@@ -17208,21 +17282,34 @@ let spawnWarmMs = 0
 function spawnWarm(c) {
   if (!LV.faust || !isHost || !world || c.bot?.enforcer || c.bot?.deal || c.bot?.haunt || (c.bot && c.owner === undefined && !c.bot.squad && c.bot.rare)) return c.spawnOk = true
   const s = c.spawnPick ||= crewSpawn(c) || pickSpawn(c)
-  if (last !== spawnWarmAt) { spawnWarmAt = last; spawnWarmMs = 0 }
   if (!faustState) faustReset()
+  const F = faustState, keys = c.spawnKeys ||= [...faustRange([[s[0], s[2]]], FAUST.physics)]
+  let cold = null
+  for (const key of keys) if (!F.chunks.get(key)?.physics) { cold = key; break }
+  if (!cold) { c.spawnKeys = null; return c.spawnOk = true }
   c.spawnWait = (c.spawnWait | 0) + 1
-  if (c.spawnWait > SPAWN_WARM.ticks) return c.spawnOk = true
-  for (const key of faustRange([[s[0], s[2]]], FAUST.physics)) {
-    if (spawnWarmMs > SPAWN_WARM.ms) return false
-    const t0 = realNow(), f = faustGet(...key.split(' ').map(Number))
-    if (!f.physics) { faustPhysics(f); spawnWarmMs += realNow() - t0; return false }
-    spawnWarmMs += realNow() - t0
+  if (c.spawnWait > SPAWN_WARM.ticks) { c.spawnKeys = null; return c.spawnOk = true }
+  if (!renderHeadless) {
+    background.run('spawn:' + c.id, function* () {
+      for (const key of keys) {
+        if (!F.chunks.has(key)) { faustGet(...key.split(' ').map(Number)); yield }
+        const f = F.chunks.get(key)
+        if (f && !f.physics) { faustPhysics(f); yield }
+      }
+    }, { priority: 0.4, valid: () => isHost && faustState === F && !!world && players.get(c.id) === c && c.dead > 0 && !c.spawnOk }).catch(e => frameFailed('city', e))
+    return false
   }
-  return c.spawnOk = true
+  if (last !== spawnWarmAt) { spawnWarmAt = last; spawnWarmMs = 0 }
+  if (spawnWarmMs > SPAWN_WARM.ms) return false
+  const t0 = realNow(), [ci, cj] = cold.split(' ').map(Number)
+  if (!F.chunks.has(cold)) faustGet(ci, cj)
+  else faustPhysics(F.chunks.get(cold))
+  spawnWarmMs += realNow() - t0
+  return false
 }
 function respawn(c) {
   const s = c.spawnPick || (c.bot?.enforcer || c.bot?.deal || c.bot?.haunt) && ENFORCER_AT || crewSpawn(c) || pickSpawn(c)
-  c.spawnPick = null; c.spawnWait = 0; c.spawnOk = false
+  c.spawnPick = null; c.spawnKeys = null; c.spawnWait = 0; c.spawnOk = false
   if (LV.grow) growNear([[s[0], s[2]]], true)
   c.prot = SPAWN_PROT
   setCharPos(c, s[0], spawnY(c, s), s[2])
@@ -17961,7 +18048,7 @@ function meleeTurns(all, dt) {
   const round = new Map()
   for (const b of all) {
     const ai = b.ai
-    if (!b.bot || !ai) continue
+    if (!b.bot || !ai || b.dead > 0) { if (ai && b.dead > 0) ai.turn = ai.waitTurn = false; continue }
     ai.turnT = Math.max(0, (ai.turnT || 0) - dt); ai.restT = Math.max(0, (ai.restT || 0) - dt)
     const t = !(b.dead > 0) && !seatOf(b) && GUNS[b.gun]?.melee && players.get(ai.tgt)
     const d = t && !(t.dead > 0) ? Math.hypot(t.x - b.x, t.z - b.z) : Infinity
@@ -18738,7 +18825,7 @@ function growTick() {
 }
 function parkFar() {
   const cell = v => Math.floor((v + ARENA) / 96), at = []
-  for (const c of [...players.values(), predicted, ...objs]) if (c?.body && (!c.K || c.body.isActive())) at.push(cell(c.x), cell(c.z))
+  for (const c of [...players.values(), predicted, ...objs]) if (c?.body && !c.out && (!c.K || c.body.isActive())) at.push(cell(c.x), cell(c.z))
   const sig = statics.length + ' ' + at.join()
   if (sig === awaySig) return
   awaySig = sig
@@ -19377,7 +19464,8 @@ function sit(c, o, i) {
   const jack = isHost ? hijackOf(c, o, i) : 0
   if (isHost && o.traffic) trafficDetach(o)
   o.riders[i] = c.id; c.seat = [o, i]
-  world.removeRigidBody(c.body)
+  if (!c.out) world.removeRigidBody(c.body)
+  c.out = false
   setParked(o, false)
   if (jack) { o.jackedBy = c.id; heatCrime(c, 'hijack', o.x, o.z, 1, jack === 2) }
 }
@@ -19386,6 +19474,7 @@ function leave(c, o, i) {
   const p = [ex, ey - d + c.h + c.r + 0.02, ez], v = o.body.getLinearVelocity()
   o.riders[i] = undefined
   if (!i) o.V.wheels.at.forEach((w, k) => { o.car.applyEngineForce(0, k); o.car.setBrake(o.K.mass * drive(o.V, 'bail') * TICK / o.V.wheels.at.length, k) })
+  c.out = false
   c.body.clearForces()
   world.addRigidBody(c.body, ...COLLIDE.capsule)
   c.warp = (c.warp || 0) + 1
@@ -19446,7 +19535,7 @@ function wallSlide(c, mx, mz, dt) {
   return [mx, mz]
 }
 function touching(list) {
-  const D = world.getDispatcher(), at = new Map([...objs, ...list].filter(x => x.body).map(x => [A.getPointer(x.body), x])), out = []
+  const D = world.getDispatcher(), at = new Map([...objs, ...list.filter(x => !(x.dead > 0))].filter(x => x.body && !x.out).map(x => [A.getPointer(x.body), x])), out = []
   for (let i = D.getNumManifolds(); i--;) {
     const m = D.getManifoldByIndexInternal(i), a = at.get(A.getPointer(m.getBody0())), b = at.get(A.getPointer(m.getBody1()))
     let k = m.getNumContacts()
@@ -19488,11 +19577,14 @@ let apT = 0
 const apLap = n => { const t = realNow(); background.simAdd(n, t - apT); apT = t }
 function preTick(list, inputFor, dt) {
   let a = 0, b = 0
-  for (const c of list) { const t0 = realNow(); syncFromBody(c); const t1 = realNow(); applyIntent(c, inputFor(c), dt); const t2 = realNow(); a += t1 - t0; b += t2 - t1 }
+  for (const c of list) {
+    if (c.deadSettled) { const t1 = realNow(); applyIntent(c, IDLE_INPUT, dt); b += realNow() - t1; continue }
+    const t0 = realNow(); syncFromBody(c); const t1 = realNow(); applyIntent(c, inputFor(c), dt); const t2 = realNow(); a += t1 - t0; b += t2 - t1
+  }
   background.simAdd('pre sync', a); background.simAdd('pre intent', b)
 }
 function postTick(list) {
-  for (const c of list) syncFromBody(c)
+  for (const c of list) if (!c.deadSettled) syncFromBody(c)
 }
 const present = list => { let n = 0; for (const c of list) if (players.get(c.id) === c) list[n++] = c; list.length = n }
 function tickChars(list, inputFor, dt, P, t) {
@@ -19503,7 +19595,7 @@ function tickChars(list, inputFor, dt, P, t) {
   preTick(list, inputFor, dt)
   s = simLap('pre', s)
   if (P) present(list)
-  for (const c of list) { carryStep(c, inputFor(c), dt); driveStep(c, inputFor(c)) }
+  for (const c of list) if (!c.deadSettled) { carryStep(c, inputFor(c), dt); driveStep(c, inputFor(c)) }
   s = simLap('carry', s)
   waterTick(list, inputFor, dt)
   s = simLap('water', s)
@@ -19624,7 +19716,7 @@ function capBody(b) {
 function capSpeeds() {
   const T = mcClock()
   for (const c of players.values()) {
-    if (!c.body || seatOf(c) || c.ride) { speedSeen.delete(c.id); continue }
+    if (!c.body || c.out || c.deadSettled || seatOf(c) || c.ride) { speedSeen.delete(c.id); continue }
     const v = c.body.getLinearVelocity(), h = Math.hypot(v.x(), v.z()), lim = SPEED_CAP.run + speedCarrier(c), last = speedSeen.get(c.id)
     if (launchTrace.on && !launchTrace.frozen) {
       launchTrace.rows.push(speedRow(c, v, T))
@@ -21277,7 +21369,7 @@ function clearHistory() { hist = []; lastRewindMs = 0 }
 
 function recordHistory(t, all) {
   const rec = []
-  for (const c of all) rec.push([c.id, c.x, c.y, c.z, c.dead, c.prot, axisOf(c)])
+  for (const c of all) if (!(c.dead > 0)) rec.push([c.id, c.x, c.y, c.z, c.dead, c.prot, axisOf(c)])
   hist.push({ t, rec })
   while (hist.length > 1 && t - hist[1].t >= HIST_MS) hist.shift()
 }
@@ -38013,6 +38105,18 @@ const HOST_PHASES = {
     for (const fn of hostHooks.preIntent) fn(t)
     const { dt, cur } = t
   for (const [id, c] of players) {
+    if (c.dead > 0) {
+      if (c.smk > 0) c.smk = c.smkHp = 0
+      if (c.disCool > 0) c.disCool -= dt
+      if (c.chgT > 0) c.chgT -= dt
+      if (c.charge || c.altCharge || c.hayT || c.hayAge || c.hayReady) { c.charge = c.altCharge = c.hayT = c.hayAge = 0; c.hayReady = false }
+      if (c.cool > 0) c.cool = Math.max(0, c.cool - dt)
+      if (c.spCool > 0) c.spCool = Math.max(0, c.spCool - dt)
+      if (c.shiftCool > 0) c.shiftCool = Math.max(0, c.shiftCool - dt)
+      if (c.powT > 0 && (c.powT -= dt) <= 0) c.powT = c.pow = 0
+      if (c.markT > 0 && (c.markT -= dt) <= 0) c.markT = c.mark = 0
+      continue
+    }
     const inp = cur.get(id) || IDLE_INPUT
     if (id !== 0) c.pitch = inp.pitch || 0
     coatPipeStep(c, inp, dt)
@@ -38057,7 +38161,7 @@ const HOST_PHASES = {
     if (id === 0 && fx.some(marksHit)) sawHit()
   }
   for (const [id, f, ms] of zipLines.splice(0)) { emit(id, [f]); f.push(ms) }
-  for(const [id,c] of players)for(const v of c.blockKills?.splice(0)||[])credit(id,c)(v,blockAttack())
+  for (const [id, c] of players) if (c.blockKills?.length) for (const v of c.blockKills.splice(0)) credit(id, c)(v, blockAttack())
   windLaps(all, c => cur.get(c.id) || IDLE_INPUT)
   stepTornado(dt, all, (v, byId) => {
     const by = players.get(byId)
@@ -38079,6 +38183,7 @@ const HOST_PHASES = {
     emit(id, volley(id, () => seatedShot(c, viewT, () => fireHitscan(c, all, credit(id, c), viewT, true))))
   }
   for (const [id, c] of players) {
+    if (c.dead > 0) { c.punchHold = null; continue }
     const inp = cur.get(id) || IDLE_INPUT
     if (!inp.fire && !c.punchHold || c.threw || !seatShot(c, GUNS[c.gun]) || GUNS[c.gun].dive && (c.air || c.slam)) { c.punchHold = null; continue }
     const rt = inp.fire ? inp.rt : c.punchHold?.rt, H = punchTurning(c, all)
@@ -38087,6 +38192,7 @@ const HOST_PHASES = {
     emit(id, volley(id, () => seatedShot(c, viewT, () => fireHitscan(c, all, credit(id, c), viewT))))
   }
   for (const [id, c] of players) {
+    if (c.dead > 0) { c.slam = 0; continue }
     const inp = cur.get(id) || IDLE_INPUT
     const slam = c.slam
     c.slam = 0
@@ -38106,6 +38212,7 @@ const HOST_PHASES = {
     emit(id, fx)
   }
   for (const [id, c] of players) {
+    if (c.dead > 0) { c.burstLeft = 0; continue }
     if (!stepBurst(c, dt)) continue
     const inp = cur.get(id) || IDLE_INPUT
     const viewT = id === 0 || c.bot ? undefined : inp.rt
@@ -42897,7 +43004,7 @@ function slHostTick() {
     slFlocksNear(c.x, c.z, STREET.pigeonR, f => slScatter(f, c.x, c.z, T))
   }
   lap('sl birds')
-  const who = [...players.values()]
+  const who = [...players.values()].filter(c => !c.bot || !(c.dead > 0))
   for (const o of objs) {
     if (!o.V || !o.body) continue
     const v = o.body.getLinearVelocity(), vx = v.x(), vz = v.z(), sp = Math.hypot(vx, vz)
@@ -42943,6 +43050,7 @@ function slHostTick() {
   }
   lap('sl cars')
   for (const c of who) {
+    if (c.dead > 0) { c.slAt = null; continue }
     const prev = c.slAt, feet = c.y - (c.h || 0.5) - (c.r || 0.4); c.slAt = [c.x, c.z, T, c.warp || 0, feet]
     if (!prev || prev[3] !== (c.warp || 0) || Math.abs(feet - (prev[4] ?? feet)) > 2.2 || c.dead > 0 || seatOf(c) || !(T > prev[2]) || T - prev[2] > 400) continue
     const dt = (T - prev[2]) / 1000, mx = c.x - prev[0], mz = c.z - prev[1], L = Math.hypot(mx, mz), sp = L / dt
@@ -42999,7 +43107,7 @@ const slRoadFuture = SL_POSE()
 const slRoadPose = SL_POSE()
 function slRoadJob(st, T) {
   const humans = [...players.values()].filter(c => !c.bot), pts = []
-  for (const c of players.values()) if (!c.bot || !humans.some(h => Math.abs(h.x - c.x) < 160 && Math.abs(h.z - c.z) < 160)) pts.push([c.x, c.z])
+  for (const c of players.values()) if (!c.bot || !(c.dead > 0) && !humans.some(h => Math.abs(h.x - c.x) < 160 && Math.abs(h.z - c.z) < 160)) pts.push([c.x, c.z])
   return { T, pts, pi: 0, items: null, ii: 0, list: [], seen: new Set(), at: 0,
     live: st.panics.filter(q => q.t <= T && T - q.t < STREET.backS * 1000) }
 }
@@ -43073,7 +43181,7 @@ function slWarmStep() {
     q.delete(k)
     if (st.cells.has(k)) continue
     const X = (i - st.S / 2) * 96 + 48, Z = (j - st.S / 2) * 96 + 48
-    if (![...players.values()].some(c => Math.hypot(c.x - X, c.z - Z) < 340)) continue
+    if (![...players.values()].some(c => (!c.bot || !(c.dead > 0)) && Math.hypot(c.x - X, c.z - Z) < 340)) continue
     slCell(i, j); st.warmAt = performance.now(); return
   }
 }
@@ -44721,7 +44829,7 @@ function dsBlockHit(point, n) {
   return !!p && dsBreak(DS_KIND.pane, p.key, dsInfo(p, 2, p.inside ? 1 : 0, p.along, point[1]))
 }
 function dsBodiesBefore(all) {
-  for (const c of all) { const v = c.body?.getLinearVelocity?.(); c.dsV = v ? c.slideFrom ? [c.slideFrom[0], v.y(), c.slideFrom[1]] : [v.x(), v.y(), v.z()] : null }
+  for (const c of all) { const v = !(c.dead > 0) && !c.out && c.body?.getLinearVelocity?.(); c.dsV = v ? c.slideFrom ? [c.slideFrom[0], v.y(), c.slideFrom[1]] : [v.x(), v.y(), v.z()] : null }
 }
 function dsBodiesAfter(all, dt) {
   if (!LV.faust || !dsCheck()) return
@@ -48163,8 +48271,10 @@ function switchChar(c, cid) {
   return becomeChar(c, cid)
 }
 
+const EMPTY_TEAM = []
 function teamDown(c, dt) {
-  const team = isHost ? onTeam(c) : [], up = team.filter(m => m.dead <= 0)
+  if (!isHost || teamOwner(c) === undefined) return EMPTY_TEAM
+  const team = onTeam(c), up = team.filter(m => m.dead <= 0)
   if (up.length) {
     c.dead = RESPAWN_S
     if (!c.bot && (c.downT = (c.downT || 0) + dt) >= TEAM_BEAT) { const to = up.filter(free); if (to.length) swapTo(c, nearest(c, to)) }
@@ -51389,7 +51499,10 @@ function keepPose(e, q) {
   if (q) { p[3] = q[0]; p[4] = q[1]; p[5] = q[2]; p[6] = q[3] }
 }
 function keepPoses() {
-  if (isHost) for (const [id, c] of players) { keepPose(c); prevChain.set(id, c.chain ? chainPack(c) : null) }
+  if (isHost) for (const [id, c] of players) {
+    if (c.deadSettled && !c.deadCk) { if (!c.deadPoseKept) { keepPose(c); prevChain.set(id, null); c.deadPoseKept = true } continue }
+    keepPose(c); prevChain.set(id, c.chain ? chainPack(c) : null)
+  }
   else if (predicted) keepPose(predicted)
   for (const o of objs) keepPose(o, o.q)
 }
@@ -51445,6 +51558,10 @@ function easeOffsets() {
   for (const o of objs) if (o.offQ) { const a = 2 * Math.acos(Math.min(1, Math.abs(o.offQ[3]))); o.offQ = a < 1e-4 ? null : nlerp(o.offQ, [0, 0, 0, 1], Math.min(0.2, 0.026 / a)) }
 }
 function sampleTick(id, c, fresh, fire) {
+  if (c.deadSettled && !c.deadCk) {
+    if (!tickSamples.has(id)) tickSamples.set(id, c.deadSamp ||= [{ x: c.x, y: c.y, z: c.z, yaw: c.yaw, face: c.face ?? c.yaw, wy: c.wy, vx: 0, vy: 0, vz: 0, cv: null, rel: null, anim: 3, turned: false, ceil: false, fresh: false, fire: false }])
+    return
+  }
   let list = tickSamples.get(id)
   if (!list) tickSamples.set(id, list = [])
   const anim = animOf(c)
@@ -51486,11 +51603,13 @@ function hostTick(dt) {
   let s0 = realNow(); meleeTurns(all, dt); s0 = simLap('melee', s0)
 
   const cur = new Map()
-  for (const [id, c] of players)
+  for (const [id, c] of players) {
+    if (c.bot && c.dead > 0) { if (c.still) c.still = undefined; if (c.ai) { c.ai.t += dt; c.ai.tgt = -1 } cur.set(id, IDLE_INPUT); continue }
     cur.set(id, id === 0 ? aimed(input)
                 : c.bot ? (botDue(c, dt) && (inputs.set(id, GAME.think(c, all, c.thinkDt)), c.thinkDt = 0), inputs.get(id))
                 : takeInput(id))
-  for (const [id, c] of players) cur.set(id, lockInput(c, cur.get(id)))
+  }
+  for (const [id, c] of players) if (!(c.bot && c.dead > 0)) cur.set(id, lockInput(c, cur.get(id)))
 
   for (const [id, q] of inQ) {
     const seen = inqFloor.get(id)
@@ -51501,7 +51620,7 @@ function hostTick(dt) {
   carrierT = tickAt
   const physMs = tickChars(all, c => cur.get(c.id) || IDLE_INPUT, dt, GAME.host, t)
   for (let i = fx0; i < tracers.length; i++) faceFire(tracers[i], tickAt)
-  for (const [id, c] of players) faceTick(id, c, cur.get(id) || IDLE_INPUT, dt, tickAt)
+  for (const [id, c] of players) if (c.dead > 0) c.face ??= c.yaw; else faceTick(id, c, cur.get(id) || IDLE_INPUT, dt, tickAt)
   msPhys = msPhys * 0.9 + physMs * 0.1
   background.simAdd('physics', physMs)
   s0 = realNow(); recordHistory(tickAt, all); simLap('history', s0)
