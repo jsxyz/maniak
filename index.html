@@ -20576,7 +20576,7 @@ function growChunk(ci, cj) {
   for (const [x, z, yaw, name, seed] of c.spot[3]) {
     parked.set(Math.round(2 * x) + ' ' + Math.round(2 * z), seed)
     const k = OBJECTS.findIndex(K => K.name === name)
-    if (isHost && k >= 0 && objs.length < OBJ_MAX - 64) { objSeeds[objs.length] = seed; placeObject(k, [x, 0, z], yaw) }
+    if (isHost && k >= 0 && objs.length < OBJ_MAX - 64) placeObject(k, [x, 0, z], yaw, seed)
   }
   onChunk({ cell: [ci, cj], boxes, scenery, ahead: true })
   const cell = { a0: ci * 96 - ARENA, a1: ci * 96 + 96 - ARENA, b0: cj * 96 - ARENA, b1: cj * 96 + 96 - ARENA }
@@ -20845,9 +20845,20 @@ function* spawnObjectsSteps() {
   }
   stepObjects()
 }
-function placeObject(k, at, yaw) {
-  const o = addObject(k, at, objs.length, yaw)
+function freeObjId() {
+  if (objs.length >= OBJ_MAX) return -1
+  const used = new Set(objs.map(o => o.id)), held = trafficState?.departures?.filter(v => v.until > trafficClock()).map(v => v.id) || []
+  for (let id = 0; id < OBJ_MAX; id++) if (!used.has(id) && !held.includes(id)) return id
+  return -1
+}
+function placeObject(k, at, yaw, seed) {
+  const id = freeObjId()
+  if (id < 0) return null
+  if (seed === true) objSeeds[id] = spawnSeed(id)
+  else if (seed !== undefined) objSeeds[id] = seed
+  const o = addObject(k, at, id, yaw)
   if (o && o.low !== undefined) { o.at = [at[0], at[1] - o.low, at[2]]; teleportBody(o.body, ...o.at); world.updateSingleAabb(o.body); o.y = o.at[1]; if (o.car && o.parked) o.body.setActivationState(CF_SLEEPING) }
+  return o
 }
 
 let objSeeds = []
@@ -21236,6 +21247,13 @@ function sit(c, o, i) {
   if (!c.out) world.removeRigidBody(c.body)
   c.out = false
   setParked(o, false)
+  if (o.V?.seats?.[i]) {
+    const p = seatAt(o, onSeat(o.V.seats[i], c)), v = o.body?.getLinearVelocity?.(), f = rotq(o.q, [0, 0, -1])
+    if (c.body) teleportBody(c.body, ...p, null, v ? [v.x(), v.y(), v.z()] : [0, 0, 0])
+    Object.assign(c, { x: p[0], y: p[1], z: p[2], vx: v ? v.x() : 0, vy: v ? v.y() : 0, vz: v ? v.z() : 0 })
+    if (!i) c.yaw = Math.atan2(-f[0], -f[2])
+    c.warp = (c.warp || 0) + 1
+  }
   if (jack) { o.jackedBy = c.id; heatCrime(c, 'hijack', o.x, o.z, 1, jack === 2) }
 }
 function leave(c, o, i) {
@@ -25484,7 +25502,7 @@ function drawSeat(m, c, seat, list) {
   const seated = avatars.get(c.id)
   if (seated) seated.seat = seat ? seat[1] : -1
   if (seated && !seat) seated.cabin = null
-  const o = seat && list.find(o => o.id === seat[0]), V = o && vehicleOf(o.K)
+  const o = seat && (seat[2] && objDrawn.get(seat[2]) || list.find(o => o.id === seat[0])), V = o && vehicleOf(o.K)
   if (!V?.seats[seat[1]]) { if (seated) seated.cabin = null; return false }
   const frame = { ...o, at0: hullAt(o.K) }, fit = seatFit(V.seats[seat[1]], GAME.participant(c.id, c.cid))
   m.position.set(...seatAt(frame, fit))
@@ -38517,9 +38535,7 @@ Object.defineProperty(globalThis, 'gameHooks', { value: Object.freeze({
     const under = objs.find(q => q.V && Math.hypot(q.x - x, q.z - z) < 2), hit = []
     staticRay(x, 300, z, 0, -1, 0, 600, hit)
     const y = under ? under.y + under.V.h / 2 + h : (hit.length ? hit[1] : 0) + h, yaw = under ? Math.atan2(-rotq(under.q, [0, 0, -1])[0], -rotq(under.q, [0, 0, -1])[2]) : 0
-    objSeeds[objs.length] = spawnSeed(objs.length)
-    placeObject(k, [x, y, z], yaw)
-    const o = objs.at(-1)
+    const o = placeObject(k, [x, y, z], yaw, true)
     if (!o?.V) return false
     o.body.setActivationState(1); o.body.activate()
     return o.id
@@ -44184,9 +44200,10 @@ function slSubCell(bi, bj, force) {
   if (rng() < SL_SUB.ride.share) {
     if (slSubRound(F, plan, bi, bj)) {
       const pk = slSubParked(F, plan, B, bi, bj), nC = 2 + (rng() < 0.65 ? 1 : 0)
+      const v = STREET.ride[0] + rng() * (STREET.ride[1] - STREET.ride[0]), r0 = slSubRideRoute(B, pk, v, 0), ph0 = rng()
       for (let c = 0; c < nC; c++) {
-        const v = STREET.ride[0] + rng() * (STREET.ride[1] - STREET.ride[0])
-        cell.agents.push({ id: id(24 + c), kind: SL_K.cyclist, v, body: rng() * 3 | 0, tint: [0.8 + rng() * 0.3, 0.8 + rng() * 0.3, 0.8 + rng() * 0.3], route: slSubRideRoute(B, pk, v, -((c / nC + rng() * 0.2) * 1.2e5)) })
+        const route = { ...r0, t0: -((ph0 + c / nC) * r0.T * 1000) }
+        cell.agents.push({ id: id(24 + c), kind: SL_K.cyclist, v, body: rng() * 3 | 0, tint: [0.8 + rng() * 0.3, 0.8 + rng() * 0.3, 0.8 + rng() * 0.3], route })
       }
     } else {
       const P0 = FAUST_RINGS.sub.pitch, [x0, z0, x1, z1] = B.rect, memo = new Map()
@@ -44198,8 +44215,9 @@ function slSubCell(bi, bj, force) {
         [[x0 - 2.8, z1 - 4], [x0 - 2.8, z0 + 4], [x0 - 7.2, z0 + 4], [x0 - 7.2, z1 - 4], has(true, bi * P0, Math.floor(bi * P0 / C), j)],
         [[x1 + 2.8, z0 + 4], [x1 + 2.8, z1 - 4], [x1 + 7.2, z1 - 4], [x1 + 7.2, z0 + 4], has(true, (bi + 1) * P0, Math.floor((bi + 1) * P0 / C), j)]
       ].filter(s => s[4])
+      const sOff = sides.length ? (rng() * sides.length | 0) : 0
       for (let c = 0; c < Math.min(3, sides.length); c++) {
-        const s = sides[(c + (rng() * sides.length | 0)) % sides.length], v = STREET.ride[0] + rng() * (STREET.ride[1] - STREET.ride[0])
+        const s = sides[(c + sOff) % sides.length], v = STREET.ride[0] + rng() * (STREET.ride[1] - STREET.ride[0])
         cell.agents.push({ id: id(24 + c), kind: SL_K.cyclist, v, body: rng() * 3 | 0, tint: [0.8 + rng() * 0.3, 0.8 + rng() * 0.3, 0.8 + rng() * 0.3], route: slBikeLoop([s[0], s[1], s[2], s[3]], v, -((c * 0.37 + rng() * 0.25) * 1.2e5)) })
       }
     }
@@ -44641,11 +44659,11 @@ function slLine(axis, c, dir, runIdx = 0, from = -slState.S * 48, to = slState.S
   const st = slState, key = axis + c + ':' + dir + ':' + runIdx
   let L = st.lines.get(key); if (L) return L
   const len = to - from, laneOff = w >= 26 ? 8.3 : 5.6
-  L = { axis, c, dir, from, to, len, laneOff, riders: [], laps: new Map() }
+  const v = STREET.ride[0] + (slHash(st.seed, c, dir, runIdx * 31 + 5, 3) % 5) / 4 * (STREET.ride[1] - STREET.ride[0])
+  L = { axis, c, dir, from, to, len, laneOff, v, riders: [], laps: new Map() }
   const n = Math.min(64, Math.max(2, Math.round(len / STREET.cyclistGap)))
   for (let i = 0; i < n; i++) {
     if (slRnd(st.seed, c, dir, i + runIdx * 97, 7) > 0.92) continue
-    const v = STREET.ride[0] + (slHash(st.seed, c, dir, i + runIdx * 31, 3) % 5) / 4 * (STREET.ride[1] - STREET.ride[0])
     const id = 0x100000 + (((((axis === 'x' ? 0 : 1) * 32 + (c / 96 + 16 | 0)) * 4 + (runIdx & 3)) * 2 + (dir > 0 ? 0 : 1)) * 64) + i
     const ag = { id, kind: SL_K.cyclist, v, slot: i, n, line: L, rank: slRnd(id, 77),
       body: slHash(st.seed, c, dir, i + runIdx * 13) % 3, tint: [0.8 + slRnd(c, dir, i, 1) * 0.3, 0.8 + slRnd(c, dir, i, 2) * 0.3, 0.8 + slRnd(c, dir, i, 4) * 0.3] }
@@ -44672,24 +44690,62 @@ function slLap(L, v, phase = 0) {
   L.laps.set(lkey, lap)
   return lap
 }
+function slLineEval(L, t) {
+  if (!L._ready) {
+    L._ready = true
+    const lv = L.v || STREET.ride[0], lap0 = slLap(L, lv, 0)
+    const P = Math.ceil((lap0.T + 24) / 24 + 0.5) * 24
+    L._period = P; L._eval = []; L._at = NaN
+    for (let i = 0; i < L.riders.length; i++) {
+      const r = L.riders[i], off = Math.round(r.slot * P / r.n)
+      r._off = off; r._lap = slLap(L, lv, ((off % 24) + 24) % 24); r._lapL = L; r._li = i
+      L._eval.push({ r, u: 0, s: 0, mode: 3, v: lv, hidden: true })
+    }
+    L._ord = L._eval.slice()
+  }
+  if (L._at === t) return
+  L._at = t
+  const P = L._period, lv = L.v || STREET.ride[0], ts = t / 1000, ev = L._eval, ord = L._ord, gap = 4.5
+  let act = 0
+  for (let i = 0; i < ev.length; i++) {
+    const e = ev[i], r = e.r, lap = r._lap
+    let u = (ts - r._off) % P; if (u < 0) u += P
+    e.u = u
+    if (u >= lap.T) {
+      e.hidden = true
+      if (u < lap.T + 12) { e.s = L.len + (u - lap.T) * lv; e.mode = 3; e.v = lv; ord[act++] = e }
+      continue
+    }
+    let lo = 0, hi = lap.legs.length - 1
+    while (hi > lo) { const m = (lo + hi + 1) >> 1; if (lap.legs[m][0] <= u) lo = m; else hi = m - 1 }
+    const g = lap.legs[lo], f = g[2] > g[0] ? Math.min(1, (u - g[0]) / (g[2] - g[0])) : 0
+    if (g[4] === 4) { e.s = g[1]; e.mode = 4; e.v = 0 }
+    else {
+      const ee = g[4] && g[5] ? f * f * (3 - 2 * f) : g[4] ? 1 - Math.cos(f * Math.PI / 2) : g[5] ? Math.sin(f * Math.PI / 2) : f
+      e.s = g[1] + (g[3] - g[1]) * ee; e.mode = 3; e.v = lv
+    }
+    e.hidden = false
+    ord[act++] = e
+  }
+  for (let i = 1; i < act; i++) {
+    const x = ord[i]; let j = i - 1
+    while (j >= 0 && ord[j].u < x.u) { ord[j + 1] = ord[j]; j-- }
+    ord[j + 1] = x
+  }
+  for (let i = 1; i < act; i++) {
+    const lead = ord[i - 1], cur = ord[i], cap = lead.s - gap
+    if (cur.s > cap) {
+      cur.s = cap
+      if (cur.s < 0) cur.hidden = true
+      else if (!cur.hidden) { cur.mode = lead.mode; cur.v = lead.v }
+    }
+  }
+}
 function slRider(L, R, t, o) {
-  let off = R._off, lap = R._lap
-  if (R._lapL !== L || !lap) {
-    const lap0 = slLap(L, R.v, 0)
-    off = R._off = Math.round(R.slot * lap0.period / R.n)
-    lap = R._lap = slLap(L, R.v, ((off % 24) + 24) % 24)
-    R._lapL = L
-  }
-  let u = (t / 1000 - off) % lap.period; if (u < 0) u += lap.period
-  o.hidden = u >= lap.T; if (o.hidden) return o
-  let lo = 0, hi = lap.legs.length - 1
-  while (hi > lo) { const m = (lo + hi + 1) >> 1; if (lap.legs[m][0] <= u) lo = m; else hi = m - 1 }
-  const g = lap.legs[lo], f = g[2] > g[0] ? Math.min(1, (u - g[0]) / (g[2] - g[0])) : 0
-  if (g[4] === 4) { o.s = g[1]; o.mode = 4; o.v = 0 }
-  else {
-    const e = g[4] && g[5] ? f * f * (3 - 2 * f) : g[4] ? 1 - Math.cos(f * Math.PI / 2) : g[5] ? Math.sin(f * Math.PI / 2) : f
-    o.s = g[1] + (g[3] - g[1]) * e; o.mode = 3; o.v = R.v
-  }
+  slLineEval(L, t)
+  const e = L._eval[R._li]
+  if (!e || e.hidden) { o.hidden = true; return o }
+  o.hidden = false; o.s = e.s; o.mode = e.mode; o.v = e.v
   const along = L.dir > 0 ? L.from + o.s : L.to - o.s, lane = L.laneOff * L.dir
   if (L.axis === 'x') { o.x = along; o.z = L.c + lane; o.yaw = L.dir > 0 ? Math.PI / 2 : -Math.PI / 2 }
   else { o.x = L.c - lane; o.z = along; o.yaw = L.dir > 0 ? 0 : Math.PI }
@@ -45047,10 +45103,10 @@ function slClip(ag, o, t) {
 const SL_PUSH = 0.25
 const slPushOff = (tr, v0, v) => tr < SL_PUSH ? v0 * tr + (v - v0) * tr * tr / (2 * SL_PUSH) : v * tr - (v - v0) * SL_PUSH / 2
 const slPushV = (tr, v0, v) => tr < SL_PUSH ? v0 + (v - v0) * tr / SL_PUSH : v
-function slTumble(d) {
-  const w = (Math.sqrt(0.0625 + 0.4 * d) - 0.25) / 0.2, vl = 0.75 * w / 0.45, vt = vl / 2, ag = 1.25 * vt + 1.5
-  const s = vt * vt / (2 * ag), ts = vt / ag, da = d - s, ta = 2 * da / (vl + vt)
-  return { d, vl, vt, ag, aa: (vl - vt) / ta, s, ts, da, ta, T: ta + ts, h: clamp(0.08 + 0.16 * d, 0.1, 1.2) }
+function slTumble(d, fast) {
+  const w = (Math.sqrt(0.0625 + 0.4 * d) - 0.25) / 0.2, vl = (fast ? 1.55 : 0.75) * w / 0.45, vt = vl / 2, ag = (fast ? 2.6 : 1.25) * vt + (fast ? 3.0 : 1.5)
+  const s = Math.min(d * 0.45, vt * vt / (2 * ag)), ts = vt / ag, da = d - s, ta = Math.max(0.05, 2 * da / (vl + vt))
+  return { d, vl, vt, ag, aa: (vl - vt) / ta, s, ts, da, ta, T: ta + ts, h: clamp(0.08 + 0.16 * d, 0.1, fast ? 2.4 : 1.2) }
 }
 const slTumbleAt = (tb, tau) => tau < tb.ta ? tb.vl * tau - tb.aa * tau * tau / 2 : Math.min(tb.d, tb.da + tb.vt * (tau - tb.ta) - tb.ag * (tau - tb.ta) ** 2 / 2)
 const slStagA = { x: 0, z: 0, yaw: 0, mode: 0, v: 0, s: 0, i: 0, u: 0 }, slStagB = { x: 0, z: 0, yaw: 0, mode: 0, v: 0, s: 0, i: 0, u: 0 }
@@ -45135,7 +45191,7 @@ function slDeadInWater(ag, r, t, o) {
   if (r.noWater || (ag.y || 0) > 3 || ag.carrier) return false
   const Wt = GAME.faustland.water, W = Wt?.at?.(r.x1, r.z1)
   if (!W || W.y - W.floor < SWIM.deep) return false
-  const q = (t - r.t) / 1000, kd = Math.hypot(r.x1 - r.x, r.z1 - r.z), tb = kd >= 0.05 ? (r.tb ||= slTumble(kd)) : null, k0 = tb ? tb.T : 0
+  const q = (t - r.t) / 1000, kd = Math.hypot(r.x1 - r.x, r.z1 - r.z), fastCar = (r.cause & 31) === 2 && kd > 4, tb = kd >= 0.05 ? (r.tb ||= slTumble(kd, fastCar)) : null, k0 = tb ? tb.T : 0
   const H = ag.body >= 3 ? 1.66 : 1.78, dog = ag.kind === SL_K.stray, sw = W.y - (dog ? 0.3 : 0.15), tf = Math.sqrt(2 * Math.max(0, 0.15 - W.y) / -GRAV)
   const yaw = kd >= 0.05 ? Math.atan2(r.x - r.x1, r.z - r.z1) : 0
   let cx = r.x1, cz = r.z1, y = 0, pitch = 0
@@ -45161,7 +45217,7 @@ function slDetached(ag, r, t, o) {
         slDeadFade(tau, o); return } }
     if (r.kind === 11 && r.cause & 32) { const kr = r.kr !== undefined ? r.kr : (r.kr = (slState.byId.get(ag.id) || []).filter(q => q.kind === 1 && q.t <= r.t).at(-1) || null)
       if (kr) { r.as ||= { kind: 11, t: kr.t, x: kr.x, z: kr.z, x1: kr.x1, z1: kr.z1, bike: kr.bike, cause: 1, tb: kr.tb }; slDetached(ag, r.as, t, o); o.scale = 1; o.hidden = false; slDeadFade(tau, o); return } }
-    const kd = r.kind === 1 || r.kind === 11 ? Math.hypot(r.x1 - r.x, r.z1 - r.z) : 0, tb = kd >= 0.05 ? (r.tb ||= slTumble(kd)) : null
+    const kd = r.kind === 1 || r.kind === 11 ? Math.hypot(r.x1 - r.x, r.z1 - r.z) : 0, fastCar = r.kind === 11 && (r.cause & 31) === 2 && kd > 4, tb = kd >= 0.05 ? (r.tb ||= slTumble(kd, fastCar)) : null
     const wl = r.kind === 1 && (r.wl === undefined ? (r.wl = slWaterLanding(r)) : r.wl)
     const k0 = r.kind === 1 || r.kind === 11 ? (r.kind === 11 && r.cause & 32 ? 0 : tb ? tb.T : S.knockS) : 0, k1 = r.kind === 11 ? Infinity : k0 + (r.kind === 1 ? ag.lie ?? S.lieS : 0), k2 = k1 + (r.kind === 1 ? S.getupS : 0), kw = wl ? k0 + wl.T : 0
     const X1 = wl ? wl.xa : r.x1, Z1 = wl ? wl.za : r.z1, X2 = wl ? wl.x2 : r.x2, Z2 = wl ? wl.z2 : r.z2, K2 = wl ? kw : k2
@@ -45171,7 +45227,7 @@ function slDetached(ag, r, t, o) {
       const u = tau / k0, e = tb ? slTumbleAt(tb, tau) / kd : 0, air = tb && tau < tb.ta ? Math.sin(Math.PI * tau / tb.ta) : 0
       const hh = tb ? ag.kind === SL_K.cyclist ? Math.max(tb.h, 0.8 * clamp(kd / 2.5, 0.2, 1)) : tb.h : 0
       o.x = r.x + (r.x1 - r.x) * e; o.z = r.z + (r.z1 - r.z) * e; o.y = air * hh
-      o.yaw = face; o.clip = dog ? 'flinch' : 'knockback'; o.ct = u * 0.8; o.down = true
+      o.yaw = face; o.clip = dog ? 'flinch' : 'knockback'; o.ct = fastCar && !dog ? 0.18 + u * 0.62 : u * 0.8; o.down = true
       if (dog) { o.roll = u * Math.PI / 2; o.y += Math.sin(o.roll) * 0.22 }
     } else if (wl && (wl.stay || tau < kw)) { slSwimPose(r, wl, tau - k0, o, H, dog, face)
     } else if (!wl && tau < k1) { o.x = r.x1; o.z = r.z1; o.yaw = face; o.clip = dog ? 'idle' : 'death'; o.ct = 2.39; o.down = true
@@ -45186,7 +45242,7 @@ function slDetached(ag, r, t, o) {
       if (tau - K2 > end) { o.clip = 'idle'; o.ct = t / 1000; o.v = 0 }
     }
     if (ag.kind === SL_K.cyclist) {
-      const b = r.bike || [r.x1, r.z1, face], f = r.kind === 1 || r.kind === 11 ? Math.min(1, tau / S.knockS) : 1, e = f * (1 + f - f * f), y0 = b[2] - (slRnd(ag.id) - 0.5)
+      const b = r.bike || [r.x1, r.z1, face], f = r.kind === 1 || r.kind === 11 ? Math.min(1, tau / (fastCar && tb ? tb.ta : S.knockS)) : 1, e = f * (1 + f - f * f), y0 = b[2] - (slRnd(ag.id) - 0.5)
       o.bikeDown = [r.x + (b[0] - r.x) * e, r.z + (b[1] - r.z) * e, y0 + (b[2] - y0) * e, e]; o.wheel = 0
     }
     if (r.kind === 11) slDeadFade(tau, o)
@@ -45563,12 +45619,17 @@ function slHostTick() {
     let nearWho = false
     for (let wi = 0; wi < who.length; wi++) if (Math.abs(who[wi].x - o.x) < 120 && Math.abs(who[wi].z - o.z) < 120) { nearWho = true; break }
     if (!nearWho) continue
-    const v = o.body.getLinearVelocity(), vx = v.x(), vz = v.z(), sp = Math.hypot(vx, vz), hl = (o.V.l || 4.8) / 2 + 0.3, R = hl + 2
-    cars.push(o, vx, vz, sp, hl, R); slHostMarkTiles(slHostGrid, o.x, o.z, R, sp < 0.3)
-    if (o.x - R < uMinX) uMinX = o.x - R; if (o.x + R > uMaxX) uMaxX = o.x + R
-    if (o.z - R < uMinZ) uMinZ = o.z - R; if (o.z + R > uMaxZ) uMaxZ = o.z + R
-    const i0 = Math.max(0, Math.floor((o.x - R - pad + A0) / 96)), i1 = Math.min(S - 1, Math.floor((o.x + R + pad + A0) / 96))
-    const j0 = Math.max(0, Math.floor((o.z - R - pad + A0) / 96)), j1 = Math.min(S - 1, Math.floor((o.z + R + pad + A0) / 96))
+    const prevC = o._slAt, dtC = prevC && T > prevC[2] && T - prevC[2] < 350 ? (T - prevC[2]) / 1000 : 0
+    o._slAt = [o.x, o.z, T]
+    const v = o.body.getLinearVelocity(), vx = v.x(), vz = v.z(), sp = Math.hypot(vx, vz), hl = (o.V.l || 4.8) / 2 + 0.3
+    const step = sp >= 1.5 && dtC > 0 ? Math.min(sp * dtC, 16) : 0, lead = sp >= 15 ? Math.min(0.75, (sp - 15) * 0.025) : 0
+    const fx0 = sp >= 0.3 ? vx / sp : 0, fz0 = sp >= 0.3 ? vz / sp : 0
+    const qx = o.x + fx0 * (lead - step) * 0.5, qz = o.z + fz0 * (lead - step) * 0.5, R = hl + (step + lead) * 0.5 + 2
+    cars.push(o, vx, vz, sp, hl, R, step, lead, qx, qz); slHostMarkTiles(slHostGrid, qx, qz, R, sp < 0.3)
+    if (qx - R < uMinX) uMinX = qx - R; if (qx + R > uMaxX) uMaxX = qx + R
+    if (qz - R < uMinZ) uMinZ = qz - R; if (qz + R > uMaxZ) uMaxZ = qz + R
+    const i0 = Math.max(0, Math.floor((qx - R - pad + A0) / 96)), i1 = Math.min(S - 1, Math.floor((qx + R + pad + A0) / 96))
+    const j0 = Math.max(0, Math.floor((qz - R - pad + A0) / 96)), j1 = Math.min(S - 1, Math.floor((qz + R + pad + A0) / 96))
     for (let i = i0; i <= i1; i++) for (let j = j0; j <= j1; j++) warmKeys.add(i * 64 + j)
   }
   const feetList = slHostFeet; feetList.length = 0
@@ -45590,38 +45651,42 @@ function slHostTick() {
     }
   }
   const grid = slHostGridBuild(st, T, nowMs, uMinX, uMinZ, uMaxX, uMaxZ, warmKeys, fullKeys)
-  for (let ci = 0; ci < cars.length; ci += 6) {
-    const o = cars[ci], vx = cars[ci + 1], vz = cars[ci + 2], sp = cars[ci + 3], hl = cars[ci + 4], R = cars[ci + 5]
+  for (let ci = 0; ci < cars.length; ci += 10) {
+    const o = cars[ci], vx = cars[ci + 1], vz = cars[ci + 2], sp = cars[ci + 3], hl = cars[ci + 4], R = cars[ci + 5], step = cars[ci + 6], lead = cars[ci + 7], qx = cars[ci + 8], qz = cars[ci + 9]
     const still = sp < 0.3
     if (sp >= 1.5) slFlocksNear(o.x, o.z, STREET.carR, f => slScatter(f, o.x, o.z, T))
     let fx = vx / sp, fz = vz / sp
     if (still) { const f = rotq(o.q, trafficFwd), n = Math.hypot(f[0], f[2]) || 1; fx = f[0] / n; fz = f[2] / n }
     const hw = (o.V.w || 1.9) / 2 + 0.3
-    slHostGridQuery(grid, st, o.x, o.z, R, T, 1, (ag, p) => {
+    slHostGridQuery(grid, st, qx, qz, R, T, 1, (ag, p) => {
       const pq = slPramOnly(ag, p, T)
-      if (pq) { const px = pq.x - o.x, pz = pq.z - o.z; if (sp >= 1.5 && Math.abs(px * fx + pz * fz) <= hl + 0.45 && Math.abs(px * -fz + pz * fx) <= hw + 0.35) slPramStrike(ag, p, players.get(o.riders?.[0]), T); return }
+      if (pq) { const px = pq.x - o.x, pz = pq.z - o.z, pal = px * fx + pz * fz; if (sp >= 1.5 && pal >= -hl - step - 0.45 && pal <= hl + lead + 0.45 && Math.abs(px * -fz + pz * fx) <= hw + 0.35) slPramStrike(ag, p, players.get(o.riders?.[0]), T); return }
       if (p.down || ag.kind === SL_K.exit && p.rec?.t > T - 500 || Math.abs((p.y || 0) + 0.9 - o.y) > (o.V.h || 1.6) / 2 + 1.4) return
       const dx = p.x - o.x, dz = p.z - o.z, al = dx * fx + dz * fz, ac = dx * -fz + dz * fx
-      let hit = Math.abs(al) <= hl && Math.abs(ac) <= hw
+      let hit = al >= -hl - step && al <= hl + lead && Math.abs(ac) <= hw
       if (ag.kind === SL_K.pram && !slPramGone(ag, T)) {
-        const px = dx + Math.sin(p.yaw) * STREET.pramBack, pz = dz + Math.cos(p.yaw) * STREET.pramBack
-        hit ||= Math.abs(px * fx + pz * fz) <= hl + 0.45 && Math.abs(px * -fz + pz * fx) <= hw + 0.35
+        const px = dx + Math.sin(p.yaw) * STREET.pramBack, pz = dz + Math.cos(p.yaw) * STREET.pramBack, pal = px * fx + pz * fz
+        hit ||= pal >= -hl - step - 0.45 && pal <= hl + lead + 0.45 && Math.abs(px * -fz + pz * fx) <= hw + 0.35
       }
       if (!hit) return
-      let side = ac >= 0 ? 1 : -1
+      let side = Math.abs(ac) < 0.15 ? ((ag.id & 1) ? 1 : -1) : (ac >= 0 ? 1 : -1)
       if (still) {
         if (p.v < 2.5) return
         const pf = hl - Math.abs(al), ps = hw - Math.abs(ac), sa = al >= 0 ? 1 : -1
         return ps <= pf ? slKnock(ag, p, -fz * side, fx * side, 1.5, null, T, ps + 0.6) : slKnock(ag, p, fx * sa, fz * sa, 1.5, null, T, pf + 0.6)
       }
       if (sp < 1.5) return slDodge(ag, p, fx + -fz * side * 0.6, fz + fx * side * 0.6, T)
-      const fl = slFling(sp), k = 1 / Math.hypot(1, 0.6)
-      let A = fl * k, Ls = Math.max(fl * 0.6 * k, hw + 0.15 - Math.abs(ac))
+      const hs = clamp((sp - 14) / 20, 0, 1), fl = slFling(sp) + hs * 6
+      const wA = 1 - 0.65 * hs, wL = 0.6 + 0.4 * hs, k = 1 / Math.hypot(wA, wL)
+      let A = fl * wA * k, Ls = Math.max(fl * wL * k, hw + 0.15 - Math.abs(ac))
       const clear = (s, a, l) => { const h = Math.hypot(a, l), [ex, ez] = slRunTo(p.x, p.z, (fx * a - fz * s * l) / h, (fz * a + fx * s * l) / h, h)
         return Math.abs((ex - o.x) * -fz + (ez - o.z) * fx) >= hw - 0.05 || (ex - o.x) * fx + (ez - o.z) * fz >= hl + sp + 0.5 }
       if (!clear(side, A, Ls)) {
-        const v = o.body.getLinearVelocity(); velVec.setValue(0, v.y(), 0); o.body.setLinearVelocity(velVec); o.body.activate()
-        A = Math.max(A, hl - al + 1); Ls = 0
+        if (clear(-side, A, Ls)) side = -side
+        else {
+          const v = o.body.getLinearVelocity(); velVec.setValue(0, v.y(), 0); o.body.setLinearVelocity(velVec); o.body.activate()
+          A = Math.max(A, hl - al + 1); Ls = 0
+        }
       }
       const d = Math.hypot(A, Ls)
       if (fl < 0.5 && ag.kind !== SL_K.cyclist && !p.rec && !o.riders.some(r => r !== undefined)) {
@@ -52064,8 +52129,7 @@ function testGive(a) {
   const K = OBJECTS[k], yaw = input.yaw, d = K.shape === 'hull' ? 5 : 3, spot = clearAhead(me, d, K.shape === 'hull' ? 1.6 : K.half ? Math.max(K.half[0], K.half[2]) : K.r || 0.5, 0.3)
   if (!spot) return sysMsg('§cNo clear ground ahead.', 'c')
   const { x, z, gy } = spot
-  objSeeds[objs.length] = spawnSeed(objs.length)
-  placeObject(k, [x, K.shape === 'hull' ? gy : gy + (K.half ? K.half[1] : K.r || 0.5) + 0.05, z], yaw)
+  placeObject(k, [x, K.shape === 'hull' ? gy : gy + (K.half ? K.half[1] : K.r || 0.5) + 0.05, z], yaw, true)
   sysMsg('§7A §f' + K.name.toLowerCase() + ' §7' + Math.round(Math.hypot(x - me.x, z - me.z)) + ' m ahead', 'c')
 }
 Object.assign(GAME.commands, { give: { args: '[kind]', help: 'host only, test: a loose object ahead (crate, block, ball, van, truck, bus, door, car, squad)', run: testGive } })
@@ -57156,8 +57220,8 @@ function draw(dt, t) {
   partsDrawPrep(me, others, drawOblById)
   for (const o of obl) (o.K.carry ? carries : lifts).add(o.heldBy ?? objHeld.get(o.id) ?? o.liftBy)
   for (const [s, p] of objSeats) sits.set(p, [s >> 3, s & 7])
-  if (isHost) for (const o of objs) o.riders?.forEach((p, i) => { if (p !== undefined) sits.set(p, [o.id, i]) })
-  else { const s = seatOf(me); sits.delete(myId); if (s || me.ride) sits.set(myId, s ? [s[0].id, s[1]] : me.ride) }
+  if (isHost) for (const o of objs) o.riders?.forEach((p, i) => { if (p !== undefined) sits.set(p, [o.id, i, o]) })
+  else { const s = seatOf(me); sits.delete(myId); if (s || me.ride) sits.set(myId, s ? [s[0].id, s[1], s[0]] : me.ride) }
   background.sec('holds')
   const meMesh = avatarFor(myId, looksCid(me), me.cap | 0)
   background.sec('me avatar')
