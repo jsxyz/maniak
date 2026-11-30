@@ -913,6 +913,7 @@ const TEXT = {
   pramBlast: 'was caught in a {pram}\'s blast',
   blast: 'was caught in a {vehicle}\'s blast',
   planeShot: 'was strafed by a Faust biplane',
+  shellShot: 'was shelled by Faust',
   death: '§f{victim} §7{how}',
   enemyTag: 'enemy',
   loading: { build: 'Building Faustland…', view: 'Preparing the view…', streets: 'Bringing the streets to life…', compile: 'Compiling shaders…', start: 'Starting…' },
@@ -6830,8 +6831,8 @@ function* faustHeadTrisSteps() {
   faustHeadBound = [0, 1, 2].map(a => (lo[a] + hi[a]) / 2); faustHeadBound.push(Math.hypot(...[0, 1, 2].map(a => (hi[a] - lo[a]) / 2)))
   faustHeadTrisMemo = tris
 }
-function* faustSolidSteps(name, tris, per, solid) {
-  for (let i = 0, n = 0; i < tris.length; i += per * 9, n++) { addChunk([], name + ' ' + n, tris.subarray(i, i + per * 9), null, solid); yield }
+function* faustSolidSteps(name, tris, per, solid, out) {
+  for (let i = 0, n = 0; i < tris.length; i += per * 9, n++) { const c = addChunk([], name + ' ' + n, tris.subarray(i, i + per * 9), null, solid); out?.push(c); yield }
 }
 let faustSolidsGen = 0
 function faustSolids() {
@@ -6864,7 +6865,10 @@ function faustSolids() {
     yield* faustSolidSteps('world edges', new Float32Array(edge), 1000, false)
     yield* faustSolidSteps('sky globe', faustTris(faustGlobeGeometry()), 1000, true)
     yield* faustHeadTrisSteps()
-    yield* faustSolidSteps('sky head', faustHeadTrisMemo, 1000, true)
+    FAUST_POSE.chunks = []; FAUST_POSE.solidYaw = NaN
+    yield* faustSolidSteps('sky head', faustHeadTrisMemo, 1000, true, FAUST_POSE.chunks)
+    for (const c of FAUST_POSE.chunks) c.ray?.body.setActivationState(CF_NEVER_SLEEP)
+    faustPoseSolid()
   }, { valid: () => gen === faustSolidsGen && LV === lv && world === w }).catch(e => console.warn('Faust solids: the head is not solid yet,', e?.message || e))
 }
 
@@ -13138,24 +13142,86 @@ function faustRoofBeams() {
     lens.position.copy(beam.position); F.skyScene.add(lens)
   }
 }
-const faustTurnVec = new THREE.Vector3()
+const faustTurnVec = new THREE.Vector3(), faustBeamEuler = new THREE.Euler(0, 0, 0, 'YXZ'), faustPoolRay = []
+const FAUST_MOUTH = [472, -305, 680, 520]
+const shellFlashAt = []
+const FAUST_POSE = { rest: 0.26, rate: 0.65, follow: 1.1, yaw: 0, pitch: 0.26, tyaw: 0, tpitch: 0.26, who: -1, on: false, tx: 0, ty: 0, tz: 0, heard: false, chunks: [], solidYaw: NaN, solidPitch: NaN, q: null, e: null, v: null }
+const faustPoseSlew = (v, t, rate, dt) => { const d = t - v, m = Math.min(rate, Math.max(0.05, Math.abs(d) * 1.2)) * dt; return v + clamp(d, -m, m) }
+function faustPoseSolid() {
+  const P = FAUST_POSE, G = FAUST.globe
+  if (!world || !P.chunks.length) return
+  P.q ||= new THREE.Quaternion(); P.e ||= new THREE.Euler(0, 0, 0, 'YXZ'); P.v ||= new THREE.Vector3()
+  P.q.setFromEuler(P.e.set(P.pitch, P.yaw, 0)); P.v.set(G.x, G.y, G.z).applyQuaternion(P.q)
+  const q = [P.q.x, P.q.y, P.q.z, P.q.w]
+  for (const c of P.chunks) if (!c.dropped && c.ray) {
+    teleportBody(c.ray.body, G.x - P.v.x, G.y - P.v.y, G.z - P.v.z, q)
+    if (A.getPointer(c.ray.body.getBroadphaseHandle())) world.updateSingleAabb(c.ray.body)
+  }
+  P.solidYaw = P.yaw; P.solidPitch = P.pitch
+}
+function faustPoseReset() {
+  const P = FAUST_POSE
+  P.yaw = P.tyaw = 0; P.pitch = P.tpitch = P.rest; P.who = -1; P.on = false; P.tx = P.ty = P.tz = 0; P.heard = false; P.solidYaw = P.solidPitch = NaN
+  shellFlashAt.length = 0
+  faustPoseSolid()
+}
+function faustPoseHost() {
+  const P = FAUST_POSE, G = FAUST.globe, H = FAUST.head.position, top = HEAT.stars.length - 1
+  const at = id => { const h = heat.get(id), c = top >= 6 && enforcersEnabled() && players.get(id); return !!h && h.stars >= top && !!c && !c.bot && !(c.dead > 0) }
+  if (!at(P.who)) { P.who = -1; for (const id of heat.keys()) if (at(id)) { P.who = id; break } }
+  const c = players.get(P.who)
+  if (!c) { P.on = false; P.tyaw = 0; P.tpitch = P.rest; return }
+  P.on = true; P.tx = c.x; P.ty = Math.max(0, c.y - (c.h || 0.58) - (c.r || 0.4)); P.tz = c.z
+  P.tyaw = Math.atan2(c.x - G.x, c.z - G.z)
+  P.tpitch = clamp(Math.atan2(H[1] - c.y, Math.max(1, Math.hypot(c.x - G.x, c.z - G.z) - (H[2] - G.z))) - 0.07, 0, 0.262)
+}
+function faustPoseStep(dt) {
+  const P = FAUST_POSE
+  if (isHost) faustPoseHost()
+  else if (!P.heard) return
+  const rate = isHost ? P.rate : P.follow, dy = Math.atan2(Math.sin(P.tyaw - P.yaw), Math.cos(P.tyaw - P.yaw))
+  P.yaw = wrapPi(faustPoseSlew(P.yaw, P.yaw + dy, rate, dt)); P.pitch = faustPoseSlew(P.pitch, P.tpitch, rate, dt)
+  if (Math.abs(wrapPi(P.yaw - P.solidYaw)) > 0.0008 || Math.abs(P.pitch - P.solidPitch) > 0.0008 || Number.isNaN(P.solidYaw)) faustPoseSolid()
+}
+const faustPoseWire = () => {
+  const P = FAUST_POSE, r4 = v => Math.round(v * 1e4) / 1e4, r1 = v => Math.round(v * 10) / 10
+  if (P.on) return { fp: [r4(P.yaw), r4(P.pitch), 1, r1(P.tx), r1(P.ty), r1(P.tz)] }
+  return Math.abs(P.yaw) > 0.0005 || Math.abs(P.pitch - P.rest) > 0.0005 ? { fp: [r4(P.yaw), r4(P.pitch), 0] } : {}
+}
+function faustPoseTake(d) {
+  const P = FAUST_POSE, fp = Array.isArray(d.fp) && (d.fp.length === 3 || d.fp.length === 6) && d.fp.every(Number.isFinite) ? d.fp : null
+  P.tyaw = fp ? clamp(fp[0], -7, 7) : 0; P.tpitch = fp ? clamp(fp[1], 0, 0.3) : P.rest; P.on = !!fp && fp[2] === 1 && fp.length === 6
+  if (P.on) { P.tx = clamp(fp[3], -WORLD, WORLD); P.ty = clamp(fp[4], -64, FAUST.lid); P.tz = clamp(fp[5], -WORLD, WORLD) }
+  if (!P.heard) { P.heard = true; P.yaw = P.tyaw; P.pitch = P.tpitch; faustPoseSolid() }
+}
+function shellFlashDraw(F, cam) {
+  const m = F.shellFlash
+  if (!m) return
+  const t = now(), dur = FAUST_MOUTH[3]
+  while (shellFlashAt.length && t - shellFlashAt[0] >= dur) shellFlashAt.shift()
+  let a = 0
+  for (const at of shellFlashAt) a = Math.max(a, 1 - (t - at) / dur)
+  if (a <= 0.005) { m.visible = false; return }
+  m.visible = true; m.material.opacity = a * a
+  m.scale.setScalar(0.6 + 0.55 * (1 - a))
+  if (cam) m.lookAt(cam.position)
+}
 function faustTurnSky(F, cam) {
   const T = F.skyTurn
   if (!T) return
-  const G = FAUST.globe, H = FAUST.head.position, now = performance.now(), dt = F.turnAt ? clamp((now - F.turnAt) / 1000, 0, 0.1) : 0
-  F.turnAt = now
-  const yaw = Math.atan2(cam.position.x - G.x, cam.position.z - G.z), drop = Math.atan2(H[1] - cam.position.y, Math.hypot(cam.position.x - H[0], cam.position.z - H[2])), pitch = clamp(drop - 0.07, 0, 0.26)
-  const gate = clamp((Math.hypot(cam.position.x - G.x, cam.position.z - G.z) - 1100) / 700, 0, 1)
-  if (F.turnYaw == null) { F.turnYaw = gate > 0 ? yaw : 0; F.turnPitch = pitch }
-  else {
-    const k = 1 - Math.exp(-dt * 1.2)
-    F.turnYaw += Math.atan2(Math.sin(yaw - F.turnYaw), Math.cos(yaw - F.turnYaw)) * k * gate
-    F.turnPitch += (pitch - F.turnPitch) * k
-  }
-  T.rotation.set(F.turnPitch, F.turnYaw, 0, 'YXZ'); T.updateMatrixWorld(true)
+  const G = FAUST.globe, P = FAUST_POSE
+  T.rotation.set(P.pitch, P.yaw, 0, 'YXZ'); T.updateMatrixWorld(true)
   if (F.skyOccTurn) F.skyOccTurn.rotation.copy(T.rotation)
   const b = faustHeadBound
   if (F.headBound && b) { faustTurnVec.set(b[0] - G.x, b[1] - G.y, b[2] - G.z).applyEuler(T.rotation); F.headBound[0] = G.x + faustTurnVec.x; F.headBound[1] = G.y + faustTurnVec.y; F.headBound[2] = G.z + faustTurnVec.z }
+  faustBeamEuler.set(P.pitch - P.rest, P.yaw, 0, 'YXZ')
+  for (const beam of F.skyBeams || []) if (beam.userData.base) {
+    const o = beam.userData.base
+    faustTurnVec.set(o[0], o[1], o[2]).applyEuler(faustBeamEuler)
+    beam.position.set(G.x + faustTurnVec.x, G.y + faustTurnVec.y, G.z + faustTurnVec.z)
+    beam.userData.lens?.position.copy(beam.position)
+  }
+  shellFlashDraw(F, cam)
 }
 function faustRender(render, s, cam) {
   faustEyesPoll()
@@ -13172,19 +13238,31 @@ function faustRender(render, s, cam) {
   const t = performance.now() / 1000
   const inkLook = activeLook === 'ink' ? 1 : 0
   if (F.beamInk.value !== inkLook) { F.beamInk.value = inkLook; for (const m of [F.beamMaterial, F.beamPoolMaterial]) { if (inkLook) { m.blending = THREE.NormalBlending; m.blendSrcAlpha = null; m.blendDstAlpha = null } else faustBeamBlend(m) } }
-  const hit = faustHit
-  for (const beam of F.skyBeams || []) {
+  const hit = faustHit, P = FAUST_POSE, bdt = F.beamAt ? clamp(t - F.beamAt, 0, 0.1) : 0, bk = 1 - Math.exp(-bdt * 1.6)
+  F.beamAt = t; F.beamFocus = (F.beamFocus || 0) + ((P.on ? 1 : 0) - (F.beamFocus || 0)) * bk
+  const bf = F.beamFocus, spread = 1 - 0.935 * bf
+  if (F.beamMaterial) F.beamMaterial.opacity = 0.62 - 0.26 * bf
+  if (F.beamPoolMaterial) F.beamPoolMaterial.opacity = 0.2 - 0.07 * bf
+  for (let i = 0; i < (F.skyBeams?.length || 0); i++) {
+    const beam = F.skyBeams[i], phase = beam.userData.phase
     beam.visible = !F.beamShafts
-    const phase = beam.userData.phase
-    const target = new THREE.Vector3(Math.sin(t * 0.09 + phase) * 1100, 0, -150 + Math.cos(t * 0.075 + phase) * 900)
-    hit.copy(target)
-    target.sub(beam.position); const length = target.length()
-    beam.scale.y = length / beam.userData.length
-    target.normalize(); beam.quaternion.setFromUnitVectors(faustDown, target)
+    let wx = Math.sin(t * 0.09 + phase) * 1100, wy = 0, wz = -150 + Math.cos(t * 0.075 + phase) * 900
+    if (P.on) {
+      const a = i * Math.PI / 3 + t * 0.28, r = 25 + 6 * Math.sin(t * 0.55 + phase)
+      wx = P.tx + Math.cos(a) * r; wy = P.ty; wz = P.tz + Math.sin(a) * r
+    }
+    const aim = beam.userData.aim
+    if (!aim) beam.userData.aim = new THREE.Vector3(wx, wy, wz)
+    else { aim.x += (wx - aim.x) * bk; aim.y += (wy - aim.y) * bk; aim.z += (wz - aim.z) * bk }
+    hit.copy(beam.userData.aim)
     const near = Math.hypot(hit.x - cam.position.x, hit.z - cam.position.z) < 280, on = beam.userData.near, off = beam.userData.far
+    if (near && world) { const rt = staticRay(hit.x, hit.y + 16, hit.z, 0, -1, 0, 48, faustPoolRay); if (rt < 48) hit.y = faustPoolRay[1] }
+    faustDir.copy(hit).sub(beam.position); const length = faustDir.length() || 1
+    beam.scale.set(spread, length / beam.userData.length, spread)
+    faustDir.divideScalar(length); beam.quaternion.setFromUnitVectors(faustDown, faustDir)
     const pool = near ? on : off; (near ? off : on).visible = false
-    const stretch = 1 / clamp(-target.y, 0.35, 1), yaw = Math.atan2(target.x, target.z)
-    const radius = near ? 34 : 130; pool.visible = !inkLook; pool.position.set(hit.x, near ? 0.12 : 0, hit.z); pool.rotation.y = yaw; pool.scale.set(radius, 1, radius * Math.min(stretch, 2))
+    const stretch = 1 / clamp(-faustDir.y, 0.35, 1), yaw = Math.atan2(faustDir.x, faustDir.z)
+    const radius = near ? 34 - 13 * bf : 130 - 90 * bf; pool.visible = !inkLook; pool.position.set(hit.x, near ? hit.y + 0.03 : hit.y, hit.z); pool.rotation.y = yaw; pool.scale.set(radius, 1, radius * Math.min(stretch, 2))
   }
   if (!F.roofBeams && airLinesMemo?.lines) faustRoofBeams()
   faustPrisonBeamTick(t)
@@ -13217,7 +13295,7 @@ function faustDisposeSky() {
   for (const geometry of geometries) geometry.dispose()
   for (const texture of textures) texture.dispose()
   for (const pool of F.beamPools || []) pool.removeFromParent()
-  F.skyScene.clear(); F.skyScene = null; F.skyCamera = null; F.skyBeams = []; F.roofBeams = null; F.beamPools = []; F.headMesh = null; F.skyTurn = F.skyOccTurn = F.headBound = null
+  F.skyScene.clear(); F.skyScene = null; F.skyCamera = null; F.skyBeams = []; F.roofBeams = null; F.beamPools = []; F.headMesh = F.shellFlash = null; F.beamAt = F.beamFocus = 0; F.skyTurn = F.skyOccTurn = F.headBound = null
   F.skyHead?.geometry.dispose(); F.skyStand?.dispose(); F.skyOccluder = F.skyStand = F.skyHead = F.skyBounds = null
 }
 function faustGlobeShader(real) {
@@ -13334,7 +13412,7 @@ function faustSkyWeather(far) {
     F.skyBeams.push(beam); far.add(beam)
     for (const [list, parent] of [['far', far], ['near', scene]]) { const pool = new THREE.Mesh(poolGeometry, poolMaterial); pool.frustumCulled = false; pool.renderOrder = 3; pool.visible = false; parent.add(pool); beam.userData[list] = pool; F.beamPools.push(pool) }
     const lens = new THREE.Mesh(new THREE.SphereGeometry(13, 8, 6), new THREE.MeshBasicMaterial({ color: 0xf1f6ff, fog: false }))
-    lens.position.copy(beam.position); far.add(lens)
+    lens.position.copy(beam.position); far.add(lens); beam.userData.base = [x - G.x, y - G.y, z - G.z]; beam.userData.lens = lens
   }
 }
 
@@ -13536,7 +13614,7 @@ function faustMonument() {
   globe.material.customProgramCacheKey = () => 'faust-globe-building-1'
   globe.material.userData.inkGlobe = true
   const G0 = FAUST.globe, turn = F.skyTurn = new THREE.Group()
-  turn.position.set(G0.x, G0.y, G0.z); F.turnYaw = null; far.add(turn)
+  turn.position.set(G0.x, G0.y, G0.z); far.add(turn)
   globe.position.set(-G0.x, -G0.y, -G0.z); turn.add(globe)
   faustGlobeUpgrade(globe)
   const eyeStart = batch.count * 3
@@ -13555,6 +13633,16 @@ function faustMonument() {
     flood.target.position.set(at[0] - G0.x, at[1] - G0.y, at[2] - G0.z); turn.add(flood, flood.target)
   }
   faustHeadInstall()
+  {
+    const cv = document.createElement('canvas'); cv.width = cv.height = 128
+    const g = cv.getContext('2d'), gr = g.createRadialGradient(64, 64, 0, 64, 64, 64)
+    gr.addColorStop(0, 'rgba(255,252,235,1)'); gr.addColorStop(0.2, 'rgba(255,220,145,0.92)'); gr.addColorStop(0.5, 'rgba(255,140,45,0.42)'); gr.addColorStop(1, 'rgba(255,90,20,0)')
+    g.fillStyle = gr; g.fillRect(0, 0, 128, 128)
+    const map = new THREE.CanvasTexture(cv); map.colorSpace = THREE.SRGBColorSpace; map.userData.faustOwned = true
+    const mat = new THREE.MeshBasicMaterial({ map, color: 0xffe4b0, transparent: true, opacity: 0, depthWrite: false, blending: THREE.AdditiveBlending, fog: false, toneMapped: false, side: THREE.DoubleSide })
+    const m = F.shellFlash = new THREE.Mesh(new THREE.PlaneGeometry(FAUST_MOUTH[2], FAUST_MOUTH[2]), mat), H = FAUST.head.position
+    m.position.set(H[0] - G0.x, H[1] - G0.y + FAUST_MOUTH[1], H[2] - G0.z + FAUST_MOUTH[0]); m.frustumCulled = false; m.renderOrder = 8; m.visible = false; turn.add(m)
+  }
   faustSkyWeather(far)
   F.skyOccluder = new THREE.Scene(); F.skyStand = new THREE.MeshBasicMaterial({ colorWrite: false })
   F.skyOccluder.add(new THREE.Mesh(globeGeometry, F.skyStand))
@@ -13565,7 +13653,8 @@ function faustSkyHead(p) {
   const F = faustState, t = faustHeadTrisMemo, b = faustHeadBound
   if (!t || !b || !F?.skyOccluder || F.skyHead) return
   if (!F.headBound) { F.headBound = b.slice(); F.skyBounds.push(F.headBound) }
-  if (!p || Math.hypot(p.x - b[0], p.y - b[1], p.z - b[2]) - b[3] > 1500) return
+  const hb = F.headBound
+  if (!p || Math.hypot(p.x - hb[0], p.y - hb[1], p.z - hb[2]) - hb[3] > 1500) return
   const g = new THREE.BufferGeometry(); g.setAttribute('position', new THREE.BufferAttribute(t, 3)); g.boundingSphere = new THREE.Sphere(new THREE.Vector3(b[0], b[1], b[2]), b[3])
   const G = FAUST.globe, group = F.skyOccTurn = new THREE.Group()
   group.position.set(G.x, G.y, G.z); F.skyOccluder.add(group)
@@ -13775,7 +13864,7 @@ const FAUSTLAND_API = { boxing: faustBoxingAt, interior: faustInterior, storey: 
   get state() { return faustState },
   get seed() { return LV.grow?.seed },
   airBand: FAUST.airBand, cruiseY: FAUST.cruiseY, globeBounds: FAUST.globe,
-  eyesRed: () => faustEyeU.mix.value, sixStars: faustSixStars, headPlacement: FAUST.head, replaceHead: faustReplaceHead, get headMesh() { return faustState?.headMesh || null }, get headModel() { return faustHeadModel },
+  eyesRed: () => faustEyeU.mix.value, sixStars: faustSixStars, pose: () => ({ yaw: FAUST_POSE.yaw, pitch: FAUST_POSE.pitch, tyaw: FAUST_POSE.tyaw, tpitch: FAUST_POSE.tpitch, who: FAUST_POSE.who, on: FAUST_POSE.on, tx: FAUST_POSE.tx, ty: FAUST_POSE.ty, tz: FAUST_POSE.tz, solidChunks: FAUST_POSE.chunks.length, solidYaw: FAUST_POSE.solidYaw, solidPitch: FAUST_POSE.solidPitch }), headPlacement: FAUST.head, replaceHead: faustReplaceHead, get headMesh() { return faustState?.headMesh || null }, get headModel() { return faustHeadModel },
   cellAt: (x, z) => [Math.floor((x + ARENA) / 96), Math.floor((z + ARENA) / 96)],
   night: { config: FAUST_NIGHT, sites: faustLampSites, lamps: faustLamps, get stats() { return faustLamp.stats }, uniforms: faustLampUniforms,
     build: () => faustLampGrid(Infinity) } }
@@ -23579,7 +23668,7 @@ const wreckFires = [], WRECK_FIRE_S = 26
 const boomRegister = (o, f, t) => {
   if (o.fireReg) return
   o.fireReg = 1
-  if (f[3] <= BOOM_SMALL) return
+  if (f[3] <= BOOM_SMALL || f[5] === -2 && f[4] > 2) return
   wreckFires.push({ id: f[10], t0: t, x: f[0], y: f[4], z: f[2], seed: f[11] | 0 })
   if (wreckFires.length > 4) wreckFires.shift()
 }
@@ -26179,7 +26268,7 @@ function realCones(R, cam, tier) {
   for (const beam of F?.skyBeams || []) {
     const d = R.v3.set(0, -1, 0).applyQuaternion(beam.quaternion), L = beam.userData.length * beam.scale.y
     const k = REAL_GRADE.beams ?? 1
-    put(beam.position.x, beam.position.y, beam.position.z, d.x, d.y, d.z, Math.cos(Math.atan(217 / L)), L, 0.0011 * k, 0.0013 * k, 0.0016 * k, 1e-7)
+    put(beam.position.x, beam.position.y, beam.position.z, d.x, d.y, d.z, Math.cos(Math.atan(217 * (beam.scale.x || 1) / L)), L, 0.0011 * k, 0.0013 * k, 0.0016 * k, 1e-7)
   }
   for (const e of R.litLamps) put(e[1], 8.42, e[2], 0, -1, 0, Math.cos(0.9), 9.5, 0.02, 0.0115, 0.0048, 0.12)
   u.uCones.value = n; u.uSamples.value = tier.shafts
@@ -31163,13 +31252,17 @@ function addTracers(list, t) {
         if (melee) { o.arc = [f]; o.hit = !!f[7] }
         liveTracers.push(o)
         slash = melee ? o : null
-        if (f[7] === 6) kick(0.35, f[0], f[1], f[2], 25, 700, t)
+        if (f[7] === 12) shellFlashAt.push(now())
+        else if (f[7] === 6) {
+          kick(f[5] === -2 ? 0.45 : 0.35, f[0], f[1], f[2], f[5] === -2 ? 32 : 25, 700, t)
+          if (f[5] === -2) sfxPlay('boom', { x: f[0], y: f[1], z: f[2] }, 'world', 1, 0, 0)
+        }
         else if (f[7] === 7 && f[8] !== myId) kick(0.22, f[0], f[1], f[2], 14, 300, t, 'bounce')
       }
     } else slash = null
     if(f[7]===10){chainImpactBurst(f,t);continue}
     const a = avatars.get(f[8])
-    if (!a || f[7] === 4 || f[7] === 5 || f[7] === 6 || f[7] === 9) continue
+    if (!a || f[7] === 4 || f[7] === 5 || f[7] === 6 || f[7] === 9 || f[7] === 12) continue
     a.fightAt = f.firedAt ?? t
     if (f[9] === 1) {
       if (G && (G.charge === 'palms' || G.hayWind || G.wind)) { a.chargeAt = f.firedAt ?? t; a.chargeGun = f[6]; a.strikeLow = f[10] === 1 }
@@ -31197,6 +31290,7 @@ const fxDir = new THREE.Vector3()
 const lifeOf = f => {
   if (f[7] === 10) return 750
   if (f[7] === 9) return Number.isFinite(f[9]) ? Math.max(0, f[9]) : 0
+  if (f[7] === 12) return Number.isFinite(f[9]) ? clamp(f[9], 0, 12000) : 0
   const G = GUNS[f[6]]
   if (f[9] === 1) return (G && G.windup ? G.windup : 0.5) * 1000
   if (f[7] === 4) return 550
@@ -31837,9 +31931,9 @@ const fxBare = m => new THREE.Mesh(new THREE.BufferGeometry().setAttribute('posi
 function boomWarm() {
   if (boomWarm.done || !tracerGroup) return
   boomWarm.done = true
-  for (const [kind, geo, cap] of [['box', new THREE.BoxGeometry(1, 1, 1), BOOM_CAP[0]], ['orb', new THREE.SphereGeometry(1, 12, 8), BOOM_CAP[1]], ['glow', glowPlane ||= new THREE.PlaneGeometry(1, 1), BOOM_CAP[3]]]) {
+  for (const [kind, geo, cap, boom] of [['box', new THREE.BoxGeometry(1, 1, 1), BOOM_CAP[0], true], ['orb', new THREE.SphereGeometry(1, 12, 8), BOOM_CAP[1], true], ['glow', glowPlane ||= new THREE.PlaneGeometry(1, 1), BOOM_CAP[3], true], ['box', new THREE.BoxGeometry(1, 1, 1), 256, false], ['orb', new THREE.SphereGeometry(1, 12, 8), 32, false]]) {
     const m = effectBatch(kind, geo, cap)
-    m.boomSpare = true; m.visible = false
+    m.boomSpare = boom; m.visible = false
     effectPool.push(m); tracerGroup.add(m)
   }
 }
@@ -31848,7 +31942,7 @@ function warmEffects() {
   fxWarmed ||= new THREE.Group().add(fxRibbon(3, [0, 1, 2], { blending: THREE.AdditiveBlending }),
     fxRibbon(3, [0, 1, 2], { fog: false, blending: THREE.AdditiveBlending }), fxSolid(new THREE.PlaneGeometry()), struckMesh(),
     ...effectTypes.map(k => effectBatch(k, new THREE.PlaneGeometry(), 1)), ...WHEEL_PARTS.map(w => wheelPart(w, 1)), snowOf(1),
-    ...Object.values(EFFECT_LOOKS).map(L => lookMesh(L, 1)), fxBare(tornadoEdge()), fxBare(craterLook()), waterWarm(), ...goreWarm(), ...epSpotWarm())
+    ...Object.values(EFFECT_LOOKS).map(L => lookMesh(L, 1)), fxBare(tornadoEdge()), fxBare(craterLook()), craterSoot([0, 0, 0, 1, 0, 0, 0, 0, 1], [{ x: 0, z: 0, r: 1 }]), waterWarm(), ...goreWarm(), ...epSpotWarm())
   boomWarm()
   return background.run('effects', function* () { yield* warmSceneSteps(activeLook || 'plain', [fxWarmed]) }, { gpu: true }).catch(e => frameFailed('effect preparation', e))
 }
@@ -32328,6 +32422,7 @@ function drawWebs(me, others) {
 const boomLive = []
 const boomTier = () => Math.max(0, (settings.quality === 'low' ? 0 : settings.quality === 'medium' ? 1 : 2) - ((GAME.perfScale?.() ?? 1) <= 0.5 ? 2 : (GAME.perfScale?.() ?? 1) <= 0.7 ? 1 : 0))
 const boomPaint = f => {
+  if (f[5] === -2) return 0x6b533e
   const K = OBJECTS[f[5]], o = objs.find(q => q.id === f[10]), c = K?.drive && o ? variantColor(K, o.seed, o.id) : undefined
   return typeof c === 'number' ? c : K?.color ?? 0x777777
 }
@@ -32369,6 +32464,7 @@ function drawTracers(t, me, others, viewId) {
         if (p[0] === 3) { if (activeLook !== 'ink') { const g = glowMesh(p[5], p[6], 0); if (g) { g.position.set(p[1], p[2], p[3]); g.scale.set(p[4] * 2, p[4] * 2, 1); g.quaternion.set(-0.7071068, 0, 0, 0.7071068) } } continue }
         if (p[0] === 2) activeLook === 'ink' ? fxOrb(p[1], p[2], p[3], p[4] * 0.8, p[5], p[6] * k, 1) : fxGlow(p[1], p[2], p[3], p[4] * 2, p[5], p[6] * k, 0)
         else p[0] ? fxOrb(p[1], p[2], p[3], p[4], p[5], p[6] * k, p[7]) : fxBox(p[1], p[2], p[3], p[4], p[5], p[6], p[7], p[8], p[9] * k) } continue }
+    if (f[7] === 12) { shellDraw(f, t - o.born); continue }
     if(f[7]===10){drawChainChips(f,(t-o.born)/1000);continue}
     if (f[7] === 9) {
       const a = avatars.get(f[8])
@@ -36531,6 +36627,7 @@ Object.defineProperty(globalThis, 'gameHooks', { value: Object.freeze({
   perfSet: n => govSet(clamp(n | 0, 0, GOV_LEVELS.length - 1), 'hook', 0),
   fps(n) { if (n !== undefined) fpsCap = +n >= 5 && +n <= 240 ? +n : 0; return fpsCap },
   faustEyes: on => { FAUST_EYES_FORCE = on === undefined ? null : !!on; faustEyesPoll() },
+  faustPose: () => FAUSTLAND_API.pose(),
   telescreen: (n = 120) => teleState(n),
   background: (n = 300) => ({ fps: fpsCap, origin: performance.timeOrigin, seconds: GAME.background.seconds(), gate: GAME.background.gate, gated: GAME.background.stats.gated || 0, frames: GAME.background.frames(n), gpu: GAME.background.gpuEvents(), rests: GAME.background.stats.rests || 0, jobs: GAME.background.jobs, steps: GAME.background.stats.steps, long: [...GAME.background.stats.long],
     phase, startingGame, worldPreparing, guestLoading: !!guestLoading, look: activeLook, wanted: settings.look }),
@@ -45513,10 +45610,12 @@ let dsPieceWarmed = false
 function dsLampPieceWarm() {
   if (dsPieceWarmed || !objGroup || !camera || !scene || renderHeadless || !renderer?.compileAsync || !(LAMP_PIECE > 0)) return
   dsPieceWarmed = true
-  const m = objMesh[LAMP_PIECE] || (objMesh[LAMP_PIECE] = objLook(OBJECTS[LAMP_PIECE]))
-  if (!m.parent) objGroup.add(m)
-  m.count = 1
-  try { renderer.compileAsync(m, camera, scene)?.catch?.(() => {}) } finally { m.count = 0 }
+  for (const k of [LAMP_PIECE, LOG_PIECE, SIG_PIECE]) if (k > 0) {
+    const m = objMesh[k] || (objMesh[k] = objLook(OBJECTS[k]))
+    if (!m.parent) objGroup.add(m)
+    m.count = 1
+    try { renderer.compileAsync(m, camera, scene)?.catch?.(() => {}) } finally { m.count = 0 }
+  }
 }
 const DS_SIGPIECE = 31, DS_SIGPIECE_AT = 3.45
 const dsSigKey = (chunk, i) => DS_SIGPIECE * 4294967296 + chunk * 1024 + i
@@ -47600,7 +47699,7 @@ function enforcersPurge() {
   for (const id of [...heat.keys()]) heatClear(id)
   for (const e of enforcerList()) enforcerDrop(e)
   for (const o of [...objs]) if (squadIds.has(o.id)) squadRemove(o)
-  epPlanes.length = 0; epBullets.length = 0
+  epPlanes.length = 0; epBullets.length = 0; shellReset()
   if (heatRoster) { heatRoster = false; if (conns.size) pushRoster() }
 }
 function enforcersSet(on) {
@@ -47620,29 +47719,142 @@ function heatTick(dt, all) {
   for (const p of humans) heatStep(p, all, step, T)
   heatDismiss(all, humans, T)
   if (typeof squadDismiss === 'function') squadDismiss(T)
+  shellTick(step, T)
   if (heatRoster) { heatRoster = false; if (conns.size) pushRoster() }
+}
+const SHELL = { first: 1.2, gap: [3.2, 4.6], count: [2, 4], stagger: 0.38, flight: 3.3, ring: [110, 12], cycle: 7, block: 24, spread: 8, lead: 0.65,
+  turned: [0.35, 0.2], hump: 210, air: 12, craters: 10, breaks: 400, blast: { radius: 12, dmg: 145, knock: 22 }, crater: [2.8, 2.1],
+  glass: 2.0, arcs: 16, trail: 0.24 }
+const shellState = { who: -1, since: 0, next: 0, queue: [], air: [], n: 0, k: 0, a: 0, craters: 0, breaks: 0 }
+const rpShell = []
+function shellReset() { shellState.who = -1; shellState.since = shellState.next = shellState.n = shellState.k = shellState.a = shellState.craters = shellState.breaks = 0; shellState.queue.length = shellState.air.length = 0 }
+const shellGround = (x, y, z) => {
+  const top = Math.max(y + 80, 420), t = staticRay(x, top, z, 0, -1, 0, top + 60, rpShell)
+  return t < top + 60 ? rpShell[1] : null
+}
+function shellOrigin() {
+  const P = FAUST_POSE, G = FAUST.globe, H = FAUST.head.position, cp = Math.cos(P.pitch), sp = Math.sin(P.pitch), sy = Math.sin(P.yaw), cy = Math.cos(P.yaw)
+  const lx = H[0] - G.x, ly = H[1] - G.y + FAUST_MOUTH[1], lz = H[2] - G.z + FAUST_MOUTH[0], y1 = ly * cp - lz * sp, z1 = ly * sp + lz * cp
+  return [G.x + lx * cy + z1 * sy, G.y + y1, G.z - lx * sy + z1 * cy]
+}
+const shellArcAt = (x0, y0, z0, x1, y1, z1, u) => {
+  const k = clamp(u, 0, 1), h = 4 * k * (1 - k) * SHELL.hump
+  return [x0 + (x1 - x0) * k, y0 + (y1 - y0) * k + h, z0 + (z1 - z0) * k]
+}
+function shellPlan(c, T) {
+  const S = shellState, k = S.k++, r = SHELL.ring[0] + (SHELL.ring[1] - SHELL.ring[0]) * (k % SHELL.cycle) / (SHELL.cycle - 1)
+  S.a += 0.65 + Math.random() * 0.85
+  const v = c.body?.getLinearVelocity?.(), lead = k % 3 === 2 ? SHELL.lead * SHELL.flight : 0
+  const cx = c.x + Math.cos(S.a) * r + (v ? v.x() * lead : 0), cz = c.z + Math.sin(S.a) * r + (v ? v.z() * lead : 0)
+  const px = -Math.sin(S.a), pz = Math.cos(S.a), n = SHELL.count[0] + Math.floor(Math.random() * (SHELL.count[1] - SHELL.count[0] + 1))
+  for (let i = 0; i < n; i++) {
+    const o = (i - (n - 1) / 2) * SHELL.block, j = SHELL.spread
+    S.queue.push({ at: T + i * SHELL.stagger * 1000, x: cx + px * o + (Math.random() - 0.5) * j, z: cz + pz * o + (Math.random() - 0.5) * j, y: c.y })
+  }
+  S.next = T + (SHELL.gap[0] + Math.random() * (SHELL.gap[1] - SHELL.gap[0])) * 1000
+}
+function shellFire(q, T) {
+  const S = shellState, g = shellGround(q.x, q.y, q.z), y0 = g ?? Math.max(0, q.y - 1), o = shellOrigin(), seed = Math.random() * 2 ** 31 | 0
+  let ix = q.x, iy = y0, iz = q.z, wall = false, dur = SHELL.flight * 1000, p0 = o
+  for (let i = 1; i <= 8; i++) {
+    const p1 = shellArcAt(o[0], o[1], o[2], q.x, y0, q.z, i / 8)
+    const dx = p1[0] - p0[0], dy = p1[1] - p0[1], dz = p1[2] - p0[2], len = Math.hypot(dx, dy, dz) || 1
+    rpShell.length = 0
+    const hit = staticRay(p0[0], p0[1], p0[2], dx / len, dy / len, dz / len, len, rpShell)
+    if (hit < len - 0.05 && rpShell.length >= 6) {
+      wall = rpShell[4] < 0.7
+      ix = rpShell[0] + (wall ? rpShell[3] * 0.6 : 0); iy = rpShell[1] + (wall ? rpShell[4] * 0.2 : 0); iz = rpShell[2] + (wall ? rpShell[5] * 0.6 : 0)
+      dur = Math.max(600, Math.round(SHELL.flight * 1000 * ((i - 1 + hit / len) / 8)))
+      break
+    }
+    p0 = p1
+  }
+  S.air.push({ at: T + dur, x: ix, y: iy, z: iz, ground: !wall && g !== null, wall, seed })
+  tracers.push([r2(o[0]), r2(o[1]), r2(o[2]), r2(ix), r2(iy), r2(iz), -1, 12, -1, dur, OBJ_MAX + (S.n++ % SL_BOOM_IDS), seed])
+}
+function shellLand(L) {
+  const S = shellState, B = SHELL.blast
+  if (S.breaks < SHELL.breaks) {
+    S.breaks += dsBlast(L.x, L.y + (L.wall ? 0 : 1.6), L.z, B.radius, 3)
+    for (const key of dsPanesNear(L.x, L.y + (L.wall ? 0 : 6), L.z, B.radius * SHELL.glass)) {
+      const p = dsPane(key)
+      if (p && dsBreak(DS_KIND.pane, key, dsInfo(p, 3, 0, (p.rect.a0 + p.rect.a1) / 2, (p.rect.y0 + p.rect.y1) / 2))) S.breaks++
+    }
+  }
+  for (const c of players.values()) {
+    if (c.dead > 0 || seatOf(c) || !c.body) continue
+    const dx = c.x - L.x, dz = c.z - L.z, d = Math.hypot(dx, c.y - L.y, dz), k = 1 - d / B.radius
+    if (k <= 0) continue
+    c.hp -= stat(c, 'take', B.dmg * k)
+    if (c.ai?.hp0 !== undefined) c.ai.hp0 = c.hp
+    const bm = B.knock * k
+    knockChar(c, dx / (d || 1), 0.5, dz / (d || 1), bm, bm >= (rowOf(c)?.poise ? 11 : 8) ? 2 : 1)
+    if (downed(c)) { if (c.ai) c.ai.fell = true; fell(c, gameText('shellShot'), 'Faust shell') }
+  }
+  for (const p of objs) {
+    const dx = p.x - L.x, dz = p.z - L.z, d = Math.hypot(dx, p.y - L.y, dz), k = 1 - d / B.radius
+    if (k <= 0) continue
+    if (p.V) { p.hp -= B.dmg * k; p.by = undefined }
+    if (!p.kin && p.heldBy === undefined && p.body) {
+      inWorld(p); p.body.activate()
+      const m = (p.K?.mass || 8) * k * (p.V ? 5 : 12), n = Math.hypot(dx, dz) || 1
+      impVec.setValue(dx / n * m, m * 0.75, dz / n * m); p.body.applyCentralImpulse(impVec)
+    }
+  }
+  try { GAME.streetLife?.blast?.(L.x, L.z, B, undefined) } catch (e) {}
+  if (L.ground && S.craters < SHELL.craters && !craters.some(e => Math.abs(e[0] - L.x) < 9.5 && Math.abs(e[1] - L.z) < 9.5)) {
+    for (const cr of SHELL.crater) if (addCrater(L.x, L.z, cr, L.y)) { S.craters++; break }
+  }
+  tracers.push([r2(L.x), r2(L.y + 0.3), r2(L.z), B.radius, r2(L.y), -2, -1, 6, -1, 0, OBJ_MAX + (S.n++ % SL_BOOM_IDS), L.seed])
+}
+function shellTick(dt, T) {
+  const S = shellState, P = FAUST_POSE, c = P.on && P.who >= 0 ? players.get(P.who) : null
+  const turn = c && Math.abs(wrapPi(P.tyaw - P.yaw)) < SHELL.turned[0] && Math.abs(P.tpitch - P.pitch) < SHELL.turned[1]
+  if (!turn || c.dead > 0) { S.who = -1; S.queue.length = 0 }
+  else {
+    if (S.who !== c.id) { S.who = c.id; S.since = T; S.next = T + SHELL.first * 1000; S.queue.length = 0 }
+    if (T >= S.next && !S.queue.length && S.air.length < SHELL.air) shellPlan(c, T)
+  }
+  if (S.queue.length && S.queue[0].at <= T) { const q = S.queue.shift(); if (S.air.length < SHELL.air) shellFire(q, T) }
+  const ai = S.air.findIndex(a => a.at <= T)
+  if (ai >= 0) shellLand(S.air.splice(ai, 1)[0])
+}
+function shellDraw(f, ms) {
+  const u = clamp(ms / f[9], 0, 1)
+  if (u >= 1) return
+  fxKey = 'shell'
+  const e = camera ? camera.position : { x: 0, y: 0, z: 0 }, N = SHELL.arcs
+  let prev = shellArcAt(f[0], f[1], f[2], f[3], f[4], f[5], u)
+  const h = prev, w = clamp(Math.hypot(h[0] - e.x, h[1] - e.y, h[2] - e.z) * 0.0042, 0.55, 13)
+  for (let i = 1; i <= N; i++) {
+    const q = shellArcAt(f[0], f[1], f[2], f[3], f[4], f[5], u - SHELL.trail * i / N), a = 1 - i / N
+    fxBox(prev[0], prev[1], prev[2], q[0], q[1], q[2], w * (0.35 + 0.65 * a), i <= 3 ? 0xfff2cc : i <= N * 0.5 ? 0xff8e2b : 0x52453c, 0.92 * a)
+    prev = q
+  }
+  fxOrb(h[0], h[1], h[2], w * 1.6, 0xfff8e2, 1, 1)
+  fxOrb(h[0], h[1], h[2], w * 2.8, 0xff7a24, 0.5, 1)
 }
 function enforcerDown(c) { botCorpseAdd(c); enforcerDrop(c); if (conns.size) pushRoster() }
 GAME.lifecycle.onSnapshot(() => isHost ? {
   he: [...heat].filter(([, H]) => H.stars).map(([id, H]) => [id, H.stars, H.state, Math.round(H.left)]),
-  sq: [...squadIds], en: enforcersEnabled() ? 1 : 0, sx: faustSixStars() ? 1 : 0, ...botCorpseWireOut(),
+  sq: [...squadIds], en: enforcersEnabled() ? 1 : 0, sx: faustSixStars() ? 1 : 0, ...faustPoseWire(), ...botCorpseWireOut(),
 } : {})
 GAME.lifecycle.onTakeItems(d => {
   botCorpseWireIn(d)
   if (isHost || !Number.isFinite(d.t) || d.t <= heatAt) return
-  heatAt = d.t; faustSix = d.sx === 1
+  heatAt = d.t; faustSix = d.sx === 1; faustPoseTake(d)
   enforcersGuest = d.en !== 0
   squadIds.clear(); if (Array.isArray(d.sq) && d.sq.length <= 64) for (const i of d.sq) if (Number.isInteger(i) && i >= 0 && i < OBJ_MAX) squadIds.add(i)
   const m = Array.isArray(d.he) && d.he.length <= 32 && d.he.find(r => Array.isArray(r) && r.length === 4 && r.every(Number.isFinite) && r[0] === myId)
   heatMine = m ? { stars: clamp(m[1] | 0, 0, HEAT.stars.length - 1), state: clamp(m[2] | 0, 0, 2), left: clamp(m[3], 0, 99) } : { stars: 0, state: 0, left: 0 }
 })
 GAME.lifecycle.onMatchStart(() => {
-  botCorpsesClear(); epBullets.length = 0
+  botCorpsesClear(); epBullets.length = 0; faustPoseReset(); shellReset()
   if (!isHost) return
   epPlanes.length = 0; heat.clear(); for (const e of enforcerList()) dropBot(e); dealerPurge(); hauntPurge()
   if (conns.size) pushRoster()
 })
-GAME.lifecycle.onSessionEnd(() => { botCorpsesClear() })
+GAME.lifecycle.onSessionEnd(() => { botCorpsesClear(); faustPoseReset(); shellReset() })
 GAME.lifecycle.onLeft(id => { heat.delete(id) }, true)
 onHostAfter(t => {
   let s = realNow()
@@ -48202,13 +48414,20 @@ function epLivery(m) {
 }
 function epSpotEnsure() {
   return epSpotKit ||= (() => {
-    const cone = new THREE.ConeGeometry(1, 1, 14, 1, true), pool = new THREE.CircleGeometry(1, 20)
+    const cone = new THREE.ConeGeometry(1, 1, 28, 1, true), pool = new THREE.PlaneGeometry(2, 2)
     cone.translate(0, -0.5, 0)
     const pos = cone.attributes.position, col = new Float32Array(pos.count * 3)
-    for (let i = 0; i < pos.count; i++) { const f = 0.14 + 0.86 * Math.pow(1 + pos.getY(i), 1.6); col[i * 3] = col[i * 3 + 1] = col[i * 3 + 2] = f }
+    for (let i = 0; i < pos.count; i++) { const f = 0.08 + 0.92 * Math.pow(1 + pos.getY(i), 1.8); col[i * 3] = col[i * 3 + 1] = col[i * 3 + 2] = f }
     cone.setAttribute('color', new THREE.BufferAttribute(col, 3))
+    const cv = document.createElement('canvas'); cv.width = cv.height = 128
+    const g = cv.getContext('2d'), gr = g.createRadialGradient(64, 64, 0, 64, 64, 64)
+    gr.addColorStop(0, 'rgba(220,235,255,1)'); gr.addColorStop(0.35, 'rgba(205,225,255,0.52)'); gr.addColorStop(0.72, 'rgba(190,215,255,0.14)'); gr.addColorStop(1, 'rgba(190,215,255,0)')
+    g.fillStyle = gr; g.fillRect(0, 0, 128, 128)
+    const map = new THREE.CanvasTexture(cv); map.colorSpace = THREE.SRGBColorSpace
     const mat = (op, vc) => new THREE.MeshBasicMaterial({ color: 0xcfe0ff, transparent: true, opacity: op, depthWrite: false, blending: THREE.AdditiveBlending, side: THREE.DoubleSide, fog: false, toneMapped: false, vertexColors: vc })
-    return { cone, pool, mc: mat(0.22, true), mh: mat(0.07, true), mp: mat(0.32, false), dn: new THREE.Vector3(0, -1, 0), v: new THREE.Vector3() }
+    const mp = new THREE.MeshBasicMaterial({ map, color: 0xcfe0ff, transparent: true, opacity: 0.17, depthWrite: false, blending: THREE.AdditiveBlending, fog: false, toneMapped: false, polygonOffset: true, polygonOffsetFactor: -1, polygonOffsetUnits: -2 })
+    mp.userData.inkGroundLight = true
+    return { cone, pool, mc: mat(0.14, true), mh: mat(0.045, true), mp, hit: [], dn: new THREE.Vector3(0, -1, 0), v: new THREE.Vector3() }
   })()
 }
 function epSpotWarm() {
@@ -48221,7 +48440,7 @@ function epSpotDraw(o, list) {
   if (!S) {
     const c = new THREE.Group(), core = new THREE.Mesh(kit.cone, kit.mc), halo = new THREE.Mesh(kit.cone, kit.mh), p = new THREE.Mesh(kit.pool, kit.mp)
     halo.scale.set(2.2, 1, 2.2); c.add(core, halo); p.rotation.x = -Math.PI / 2
-    core.frustumCulled = halo.frustumCulled = p.frustumCulled = false; core.renderOrder = halo.renderOrder = p.renderOrder = 6
+    core.frustumCulled = halo.frustumCulled = p.frustumCulled = false; core.renderOrder = halo.renderOrder = 6; p.renderOrder = 3
     epSpots.set(o.id, S = { c, halo, p })
   }
   const stars = (isHost ? heat.get(myId)?.stars : heatMine.stars) | 0
@@ -48232,13 +48451,14 @@ function epSpotDraw(o, list) {
     else for (const q of list) if (q !== o && OBJECTS[q.k]?.plane && squadIds.has(q.id) && Math.hypot(q.x - me.x, q.y - me.y, q.z - me.z) < d0) rank++
   }
   if (!me || !stars || softGL() || settings.quality === 'low' || rank >= 2) { S.c.visible = S.p.visible = false; return }
-  const t = now() / 1000 + (o.id % 7) * 0.9, tx = me.x + Math.sin(t * 0.95) * 5.5, tz = me.z + Math.cos(t * 0.7) * 5.5, ty = Math.max(me.y - 0.9, 0.08)
+  const t = now() / 1000 + (o.id % 7) * 0.9, tx = me.x + Math.sin(t * 0.95) * 5.5, tz = me.z + Math.cos(t * 0.7) * 5.5
+  const rt = staticRay(tx, me.y + 2, tz, 0, -1, 0, 12, kit.hit), ty = rt < 12 ? kit.hit[1] : Math.max(me.y - (me.h || 0.58) - (me.r || 0.4), 0)
   const sx = o.x, sy = o.y - 0.3, sz = o.z, dx = tx - sx, dy = ty - sy, dz = tz - sz, L = Math.hypot(dx, dy, dz) || 1
   if (S.c.parent !== objGroup) { objGroup.add(S.c); objGroup.add(S.p) }
-  S.c.visible = S.p.visible = true; S.halo.visible = activeLook !== 'ink'
+  S.c.visible = true; S.p.visible = S.halo.visible = activeLook !== 'ink'
   S.c.position.set(sx, sy, sz); S.c.scale.set(L * 0.032, L, L * 0.032)
   S.c.quaternion.setFromUnitVectors(kit.dn, kit.v.set(dx / L, dy / L, dz / L))
-  S.p.position.set(tx, ty + 0.05, tz); S.p.scale.set(L * 0.032 + 1.6, L * 0.032 + 1.6, 1)
+  S.p.position.set(tx, ty + 0.025, tz); S.p.scale.set(L * 0.032 + 1.8, L * 0.032 + 1.8, 1)
 }
 function squadBarsDraw(list) {
   if (!objGroup) return
@@ -51878,6 +52098,7 @@ function stepSim(t) {
     acc -= TICK; steps++; tickAt = t - acc * 1000
     if (lagGive > 0) lagGive--
     if (LV.grow && (isHost || connected)) growTick()
+    if (LV.faust && (isHost || connected)) faustPoseStep(TICK)
     if (isHost && players.size) { hostTick(TICK); s0 = realNow(); lookStep(players.get(0), input); simLap('look', s0); ticksRun++; INPUT_SCHEMA.consume(input) }
     else if (connected && predicted && lagOwed > 0 && lagGive <= 0) {
       lagOwed--; lagGive = LAG_GIVE_TICKS
@@ -53208,7 +53429,7 @@ const FACE_MS = 400, FACE_RATE = 14, FACE_MOVE = 0.5, FACE_FIX_S = 0.15, FACE_TI
 const FACE_PUNCH = { rate: 32, ok: 0.17, max: 0.15 }
 const FACE_TURN = { attack: 0.7, ease: 0.52, floor: 0.12 }
 function faceFire(f, at) {
-  if (f[7] === 4 || f[7] === 5 || f[7] === 6 || f[7] === 9 || f[7] === 10) return
+  if (f[7] === 4 || f[7] === 5 || f[7] === 6 || f[7] === 9 || f[7] === 10 || f[7] === 12) return
   const c = players.get(f[8]), G = GUNS[f[6]]
   if (!c) return
   if (f[9] === 1) {
