@@ -10749,23 +10749,30 @@ function faustDropQueue(F) {
     }
   }, { priority: 1, valid: () => faustState === F }).catch(e => frameFailed('city', e)).finally(() => { F.dropJob = null; if (faustState === F) faustDropQueue(F) })
 }
-function faustNearPriority(c, viewPoint) {
-  const dx = Math.max(Math.abs(c.ci * 96 - ARENA + 48 - viewPoint[0]) - 48, 0), dz = Math.max(Math.abs(c.cj * 96 - ARENA + 48 - viewPoint[1]) - 48, 0), d = Math.hypot(dx, dz)
-  return d < 60 ? 0.5 : d < 150 ? 0.25 : 0
+function faustNearPriority(c, viewPoint, spawnPoint) {
+  if (phase !== 'playing' || startingGame || landingBusy()) return 0
+  const at = (p, hi, mid, lo) => {
+    const dx = Math.max(Math.abs(c.ci * 96 - ARENA + 48 - p[0]) - 48, 0), dz = Math.max(Math.abs(c.cj * 96 - ARENA + 48 - p[1]) - 48, 0), d = Math.hypot(dx, dz)
+    return (d < 60 ? hi : d < 150 ? mid : lo) - Math.min(d, 400) * 0.0004
+  }
+  return spawnPoint ? Math.max(at(viewPoint, 2.5, 1.2, 0.2), at(spawnPoint, 2.2, 1.1, 0.15)) : at(viewPoint, 2.5, 1.2, 0.2)
 }
 function faustStream(points, viewPoint) {
   const F = faustState, t = realNow(), cell = v => Math.floor((v + ARENA) / 96)
   if (F.frameStamp !== last) { F.frameStamp = last; F.frameWork = 0 }
   const budget = () => F.frameWork + realNow() - t < 3
+  const me = isHost ? players.get(0) : predicted, mySpawn = me?.dead > 0 && me.spawnPick ? [me.spawnPick[0], me.spawnPick[2]] : null
+  F.viewPoint = viewPoint; F.spawnPoint = mySpawn
   const altitude = viewPoint[2] ?? camera?.position.y ?? 0, detail = altitude > 420 ? 0 : altitude > 120 ? 1 : FAUST.detail
-  const signature = points.map(p => cell(p[0]) + ':' + cell(p[1])).join('|') + '/' + cell(viewPoint[0]) + ':' + cell(viewPoint[1]) + '/' + renderHeadless + '/' + detail
+  const signature = points.map(p => cell(p[0]) + ':' + cell(p[1])).join('|') + '/' + cell(viewPoint[0]) + ':' + cell(viewPoint[1]) + '/' + renderHeadless + '/' + detail + (mySpawn ? '/' + cell(mySpawn[0]) + ':' + cell(mySpawn[1]) : '')
   if (F.selection?.signature !== signature) {
-    const spawnPts = isHost ? [...players.values()].flatMap(c => c.dead > 0 && c.spawnPick ? [[c.spawnPick[0], c.spawnPick[2]]] : []) : []
-    const core = faustRange(points, FAUST.physics), nearby = faustRange(points, 2), keep = faustRange(spawnPts.length ? [...points, ...spawnPts] : points, FAUST.retain)
-    const drawn = renderHeadless || !worldGroup ? new Set() : faustRange([viewPoint], detail)
+    const spawnPts = isHost ? [...players.values()].flatMap(c => c.dead > 0 && c.spawnPick ? [[c.spawnPick[0], c.spawnPick[2]]] : []) : mySpawn ? [mySpawn] : []
+    const core = faustRange(points, FAUST.physics), nearby = faustRange(mySpawn ? [...points, mySpawn] : points, 2), keep = faustRange(spawnPts.length ? [...points, ...spawnPts] : points, FAUST.retain)
+    const drawn = renderHeadless || !worldGroup ? new Set() : faustRange(mySpawn ? [viewPoint, mySpawn] : [viewPoint], detail)
     const wanted = [...new Set([...nearby, ...drawn])].map(key => faustGet(...key.split(' ').map(Number)))
     wanted.sort((a, b) => {
-      const distance = c => (c.ci * 96 - ARENA + 48 - viewPoint[0]) ** 2 + (c.cj * 96 - ARENA + 48 - viewPoint[1]) ** 2
+      const sq = (q, p) => (q.ci * 96 - ARENA + 48 - p[0]) ** 2 + (q.cj * 96 - ARENA + 48 - p[1]) ** 2
+      const distance = q => mySpawn ? Math.min(sq(q, viewPoint), sq(q, mySpawn)) : sq(q, viewPoint)
       return distance(a) - distance(b)
     })
     for (const c of wanted) if (core.has(c.key)) faustPhysics(c)
@@ -10784,7 +10791,7 @@ function faustStream(points, viewPoint) {
   if (F.materials) {
     for (const c of F.selection.visuals.splice(0)) background.run('city:' + c.key, function* () {
       yield* faustVisualSteps(c)
-    }, { priority: faustNearPriority(c, viewPoint), valid: () => faustState === F && F.chunks.get(c.key) === c && !!F.selection?.drawn.has(c.key) })
+    }, { priority: () => faustNearPriority(c, F.viewPoint, F.spawnPoint), valid: () => faustState === F && F.chunks.get(c.key) === c && !!F.selection?.drawn.has(c.key) })
       .catch(e => frameFailed('city preparation', e))
   }
   const work = realNow() - t
@@ -15644,6 +15651,7 @@ const background = (() => {
   const UPLOAD_KB = 4096
   let scheduled = false, order = 0, current = null
   const alive = j => { try { return !j.valid || !!j.valid() } catch (e) { if (typeof frameFailed === 'function') frameFailed('background ' + j.key, e); return false } }
+  const prio = j => typeof j.priority === 'function' ? j.priority() : j.priority
   function finish(j, value, error) {
     if (jobs.get(j.key) !== j) return
     jobs.delete(j.key)
@@ -15675,8 +15683,9 @@ const background = (() => {
     if (!soft && fenceOn && signaledFrame < gateFrame && gateHeld < 120 && realNow() - gateAt < 100) { gateHeld++; stats.gated = (stats.gated || 0) + 1; return }
     gateHeld = 0
     let extraCap = 0
+    for (const j of [...jobs.values()]) if (!alive(j)) finish(j, false)
     while (realNow() - start < Math.max(cap, extraCap) || !steps) {
-      const list = [...jobs.values()].sort((a, b) => b.priority - a.priority || a.order - b.order)
+      const list = [...jobs.values()].sort((a, b) => prio(b) - prio(a) || a.order - b.order)
       let next = null
       for (const j of list) {
         if (!alive(j)) { finish(j, false); continue }
@@ -17473,7 +17482,8 @@ let spawnWarmAt = -1
 let spawnWarmMs = 0
 function spawnWarm(c) {
   if (!LV.faust || !isHost || !world || c.bot?.enforcer || c.bot?.deal || c.bot?.haunt || (c.bot && c.owner === undefined && !c.bot.squad && c.bot.rare)) return c.spawnOk = true
-  const s = c.spawnPick ||= crewSpawn(c) || pickSpawn(c)
+  const hadPick = !!c.spawnPick, s = c.spawnPick ||= crewSpawn(c) || pickSpawn(c)
+  if (!hadPick && !c.bot && conns.get(c.id)?.open) conns.get(c.id).send(JSON.stringify({ k: 'spawnPick', x: Math.round(s[0] * 100) / 100, z: Math.round(s[2] * 100) / 100 }))
   if (!faustState) faustReset()
   const F = faustState, keys = c.spawnKeys ||= [...faustRange([[s[0], s[2]]], FAUST.physics)]
   let cold = null
@@ -37984,6 +37994,8 @@ const GUEST_MSGS = {
   const mine = (d.P || []).find(p => p[GAME.schema.col.id] === myId)
   if (mine) { admitted ||= myId > 0; carrierSnapT = d.t; reconcile(mine) }
   } },
+  spawnPick: { validate: d => [d.x, d.z].every(v => Number.isFinite(v) && Math.abs(v) <= WORLD) ? d : null,
+    apply: d => { if (predicted) predicted.spawnPick = [d.x, 0, d.z] } },
 }
 function onGuestData(d) {
   if (!d) return
@@ -38057,6 +38069,7 @@ function reconcile(a) {
     replaySteps = 0; reconcileErr = 0
     return
   }
+  predicted.spawnPick = null
 
   if (predicted.ride || predicted.grabBy !== undefined) {
     reconcileErr = replaySteps = 0
