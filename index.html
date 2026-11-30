@@ -41643,18 +41643,37 @@ function slLotBody(lot) {
 }
 const slRectGap = (a, b) => { const x = Math.max(0, b[0] - a[2], a[0] - b[2]), z = Math.max(0, b[1] - a[3], a[1] - b[3]); return Math.sqrt(x * x + z * z) }
 const slPointGap = (x, z, b) => { const dx = Math.max(0, b[0] - x, x - b[2]), dz = Math.max(0, b[1] - z, z - b[3]); return Math.sqrt(dx * dx + dz * dz) }
+function slSegBox(ax, az, bx, bz, r, pad) {
+  let t0 = 0, t1 = 1
+  const dx = bx - ax, dz = bz - az, x0 = r[0] - pad, z0 = r[1] - pad, x1 = r[2] + pad, z1 = r[3] + pad
+  if (Math.abs(dx) < 1e-9) { if (ax <= x0 || ax >= x1) return false }
+  else { let a = (x0 - ax) / dx, b = (x1 - ax) / dx; if (a > b) { const t = a; a = b; b = t } if (a > t0) t0 = a; if (b < t1) t1 = b; if (t0 >= t1) return false }
+  if (Math.abs(dz) < 1e-9) { if (az <= z0 || az >= z1) return false }
+  else { let a = (z0 - az) / dz, b = (z1 - az) / dz; if (a > b) { const t = a; a = b; b = t } if (a > t0) t0 = a; if (b < t1) t1 = b; if (t0 >= t1) return false }
+  return true
+}
+function slStreetSolids(P) {
+  let s = P._slStreet; if (s) return s
+  s = P._slStreet = []
+  for (const f of faustStreetPlan(P)) if (f.r && f.k !== 'escape' && f.k !== 'awning') s.push([f.r[0], f.r[1], f.r[2], f.r[3]])
+  return s
+}
 function slNear(ci, cj) {
-  const S = slState.S, L = FAUST_NIGHT.lamps, reach = L.post - L.head, bodies = [], posts = []
-  const post = (x, z, e) => posts.push([x - e, z - e, x + e, z + e])
+  const S = slState.S, L = FAUST_NIGHT.lamps, reach = L.post - L.head, bodies = [], posts = [], solids = []
+  const post = (x, z, e) => { const r = [x - e, z - e, x + e, z + e]; posts.push(r); solids.push(r) }
   for (let i = ci - 1; i <= ci + 1; i++) for (let j = cj - 1; j <= cj + 1; j++) {
     if (i < 0 || j < 0 || i >= S || j >= S) continue
     const P = slPlan(i, j), X = (i - S / 2) * 96, Z = (j - S / 2) * 96
     for (const l of P.lots) bodies.push(slLotBody(l))
-    for (const b of P.boxes) if (b.slim && b.ex < 0.3 && b.cy - b.ey < 2.2) post(b.cx, b.cz, b.ex)
+    for (const b of P.boxes) if ((b.slim || b.rail === 'pylon') && b.cy + b.ey > 0.15 && b.cy - b.ey < 2.2) {
+      if (b.slim && b.ex < 0.3) post(b.cx, b.cz, b.ex)
+      else solids.push([b.cx - b.ex, b.cz - b.ez, b.cx + b.ex, b.cz + b.ez])
+    }
+    for (const r of slStreetSolids(P)) solids.push(r)
     for (const s of faustLampSites(P)) if (!s.own) { if (s.nx || s.nz) post(s.x + s.nx * reach, s.z + s.nz * reach, 0.12); else post(s.x, s.z, 0.14) }
     if ((slAvenue('z', X, Z, 1) || slAvenue('z', X, Z, -1)) && (slAvenue('x', X, Z, 1) || slAvenue('x', X, Z, -1))) { post(X + 9, Z + 9, 0.08); post(X - 9, Z - 9, 0.08) }
   }
-  return { bodies, posts, kerbs: slNearKerbs(ci, cj) }
+  return { bodies, posts, solids, kerbs: slNearKerbs(ci, cj) }
 }
 function slNearKerbs(ci, cj) {
   const S = slState.S, k = SL_CLEAR.kerb, out = []
@@ -41830,8 +41849,9 @@ function slCell(ci, cj) {
   const near = slNear(ci, cj)
   cell.rings = rings.map(([r, body, alley]) => {
     const posts = near.posts.filter(p => p[0] < r[2] + 4 && p[2] > r[0] - 4 && p[1] < r[3] + 4 && p[3] > r[1] - 4)
+    const solids = near.solids.filter(p => p[0] < r[2] + 4 && p[2] > r[0] - 4 && p[1] < r[3] + 4 && p[3] > r[1] - 4)
     const kerbs = near.kerbs.filter(p => p[0] < r[2] + 4 && p[2] > r[0] - 4 && p[1] < r[3] + 4 && p[3] > r[1] - 4)
-    return { r, body, alley, pts: [[r[0], r[1]], [r[2], r[1]], [r[2], r[3]], [r[0], r[3]]], ...slRingPath(r, posts), posts, kerbs }
+    return { r, body, alley, pts: [[r[0], r[1]], [r[2], r[1]], [r[2], r[3]], [r[0], r[3]]], ...slRingPath(r, posts), posts, solids, kerbs }
   })
   const district = P.plaza ? 'plaza' : P.district
   const n = Math.round((STREET.density[district] ?? 10) * q * (0.85 + 0.3 * rng()))
@@ -41856,17 +41876,47 @@ function slCell(ci, cj) {
         cell.agents.push({ id: id(k++), kind: SL_K.idle, body: body(), tint: tint(), x: bx, z: bz, yaw: by, clip: 'sit', ph: rng(), home: slLoop([[bx, bz], [cx + (bx - cx) * 0.8, cz + (bz - cz) * 0.8]], STREET.walk[0], 0) })
       }
     }
+    const pBoxes = near.solids.filter(b => b[2] > X - 2 && b[0] < X + 98 && b[3] > Z - 2 && b[1] < Z + 98)
+    const pFree = (px, pz, pad = 0.95) => {
+      for (let g = 0; g < 6; g++) {
+        const hit = pBoxes.find(b => slPointGap(px, pz, b) < pad); if (!hit) break
+        const mx = (hit[0] + hit[2]) / 2, mz = (hit[1] + hit[3]) / 2, dx = px - mx, dz = pz - mz, d = Math.hypot(dx, dz)
+        const ux = d > 1e-4 ? dx / d : px >= cx ? 1 : -1, uz = d > 1e-4 ? dz / d : 0
+        px = clamp(mx + ux * ((hit[2] - hit[0]) / 2 + pad + 0.15), X + 4, X + 92)
+        pz = clamp(mz + uz * ((hit[3] - hit[1]) / 2 + pad + 0.15), Z + 4, Z + 92)
+      }
+      return [px, pz]
+    }
+    const pLoop = raw => {
+      const out = []
+      for (let j = 0; j < raw.length; j++) {
+        const a = raw[j], b = raw[(j + 1) % raw.length]; out.push(a)
+        for (let g = 0, cur = a; g < 3; g++) {
+          const hit = pBoxes.find(q => slSegBox(cur[0], cur[1], b[0], b[1], q, 0.85)); if (!hit) break
+          const pad = 1.05, cs = [[hit[0] - pad, hit[1] - pad], [hit[2] + pad, hit[1] - pad], [hit[2] + pad, hit[3] + pad], [hit[0] - pad, hit[3] + pad]]
+            .filter(c => c[0] > X + 3 && c[0] < X + 93 && c[1] > Z + 3 && c[1] < Z + 93 && pBoxes.every(q => slPointGap(c[0], c[1], q) >= 0.85))
+          if (!cs.length) break
+          cs.sort((p, q) => Math.hypot(p[0] - cur[0], p[1] - cur[1]) + Math.hypot(p[0] - b[0], p[1] - b[1]) - (Math.hypot(q[0] - cur[0], q[1] - cur[1]) + Math.hypot(q[0] - b[0], q[1] - b[1])))
+          cur = cs[0]; out.push(cur)
+        }
+      }
+      return out
+    }
     for (let i = 0; i < n && k < 88; i++) {
-      const band = i % 3, m = 3 + (rng() * 3 | 0), a0 = rng() * 6.283, pts = []
+      const band = i % 3, m = 3 + (rng() * 3 | 0), a0 = rng() * 6.283, pts0 = []
       const [lo, hi] = band === 0 ? [rMin, Math.max(rMin + 4, 21)] : band === 1 ? [21, 32] : [31, R0]
       for (let j = 0; j < m; j++) {
         const a = a0 + j * 6.283 / m + (rng() - 0.5) * 0.45, r = lo + (hi - lo) * rng()
-        pts.push([cx + Math.cos(a) * r, cz + Math.sin(a) * r])
+        pts0.push(pFree(cx + Math.cos(a) * r, cz + Math.sin(a) * r))
       }
+      const pts = pLoop(pts0)
       if (rng() < STREET.share.idle * 0.85) {
         const p = pts[0], pair = rng() < 0.35, yaw = rng() * 6.283, hm = slLoop(pts, STREET.walk[0], 0)
         cell.agents.push({ id: id(k++), kind: SL_K.idle, body: body(), tint: tint(), x: p[0], z: p[1], yaw, clip: pair ? 'talk' : ['idle', 'phone', 'talk', 'arms_folded'][rng() * 4 | 0], ph: rng(), home: hm })
-        if (pair && k < 88) cell.agents.push({ id: id(k++), kind: SL_K.idle, body: body(), tint: tint(), x: p[0] + Math.sin(yaw) * 1.05, z: p[1] + Math.cos(yaw) * 1.05, yaw: yaw + Math.PI, clip: 'talk', ph: rng(), home: hm })
+        if (pair && k < 88) {
+          const [qx, qz] = pFree(p[0] + Math.sin(yaw) * 1.05, p[1] + Math.cos(yaw) * 1.05, 0.65)
+          if (Math.hypot(qx - p[0], qz - p[1]) > 0.65) cell.agents.push({ id: id(k++), kind: SL_K.idle, body: body(), tint: tint(), x: qx, z: qz, yaw: Math.atan2(p[0] - qx, p[1] - qz), clip: 'talk', ph: rng(), home: hm })
+        }
         continue
       }
       const v = STREET.walk[0] + rng() * (STREET.walk[1] - STREET.walk[0]), dir = rng() < 0.5
@@ -41884,14 +41934,14 @@ function slCell(ci, cj) {
     if (r < STREET.share.idle) {
       const side = rng() * 4 | 0, f = 0.15 + rng() * 0.7, a = pts[side], c = pts[(side + 1) % 4]
       const ux = (c[0] - a[0]) * (f < 0.5 ? 1 : -1), uz = (c[1] - a[1]) * (f < 0.5 ? 1 : -1)
-      let [x, z] = slFree(a[0] + (c[0] - a[0]) * f, a[1] + (c[1] - a[1]) * f, ux, uz, near.posts); const inYaw = [0, -Math.PI / 2, Math.PI, Math.PI / 2][side]
-      for (let g = 0; g < 4 && cell.agents.some(q => q.kind === SL_K.idle && !q.route && Math.hypot(q.x - x, q.z - z) < 0.7); g++) [x, z] = slFree(x + ux / (Math.hypot(ux, uz) || 1) * 0.8, z + uz / (Math.hypot(ux, uz) || 1) * 0.8, ux, uz, near.posts)
+      let [x, z] = slFree(a[0] + (c[0] - a[0]) * f, a[1] + (c[1] - a[1]) * f, ux, uz, near.solids); const inYaw = [0, -Math.PI / 2, Math.PI, Math.PI / 2][side]
+      for (let g = 0; g < 4 && cell.agents.some(q => q.kind === SL_K.idle && !q.route && Math.hypot(q.x - x, q.z - z) < 0.7); g++) [x, z] = slFree(x + ux / (Math.hypot(ux, uz) || 1) * 0.8, z + uz / (Math.hypot(ux, uz) || 1) * 0.8, ux, uz, near.solids)
       const face = Math.round(inYaw / (Math.PI / 2)) * Math.PI / 2 + (rng() < 0.3 ? Math.PI : 0)
       const pair = rng() < 0.3
       cell.agents.push({ id: id(k++), kind: SL_K.idle, body: b, tint: tw, x, z, yaw: face, clip: ['idle', 'phone', 'talk', 'arms_folded', 'idle'][rng() * 5 | 0], ph: rng(), home: slRingLoop(ring, false, side, null, STREET.walk[0]) })
       if (pair && k < 88) {
         cell.agents.at(-1).yaw = face + Math.PI / 2; cell.agents.at(-1).clip = 'talk'
-        const [px, pz] = slFree(x + Math.sin(face + Math.PI / 2) * 1.1, z + Math.cos(face + Math.PI / 2) * 1.1, ux, uz, near.posts)
+        const [px, pz] = slFree(x + Math.sin(face + Math.PI / 2) * 1.1, z + Math.cos(face + Math.PI / 2) * 1.1, ux, uz, near.solids)
         cell.agents.push({ id: id(k++), kind: SL_K.idle, body: body(), tint: tint(), x: px, z: pz, yaw: face - Math.PI / 2, clip: 'talk', ph: rng(), home: cell.agents.at(-1).home }) }
       continue
     }
@@ -41905,12 +41955,12 @@ function slCell(ci, cj) {
     const stops = new Map(); if (rng() < 0.5) { const j = rng() * 4 | 0, a = pts[j], c = pts[(j + 1) % 4]; stops.set(j, [3 + rng() * 6, 1, Math.atan2((ring.r[0] + ring.r[2]) / 2 - a[0], (ring.r[1] + ring.r[3]) / 2 - a[1])]) }
     const kind0 = rng() < STREET.share.pram ? SL_K.pram : rng() < STREET.share.dog ? SL_K.walker : SL_K.ped, kind = ring.alley && kind0 !== SL_K.ped ? SL_K.ped : kind0
     const R = slRingLoop(ring, kind === SL_K.walker || !dir, start, kind === SL_K.pram ? null : stops, kind === SL_K.pram ? STREET.pram : v, -rng() * 3e5)
-    if (kind === SL_K.walker) R.heel = slHeelSpans(R, ring.posts.concat(ring.kerbs))
+    if (kind === SL_K.walker) R.heel = slHeelSpans(R, ring.solids.concat(ring.kerbs))
     cell.agents.push({ id: id(k++), kind, body: kind === SL_K.pram ? 3 + (rng() < 0.5 ? 0 : 1) : b, tint: tw, route: R })
   }
   for (const q of P.ownLamps ?? faustLampOffsets(P.diagonal)) if (rng() < 0.55 * q_(q)) {
     const x = X + 11.4 + 0.55, z = Z + q + (rng() - 0.5) * 0.8, ring = slNearestRing(cell.rings, x, z)
-    if (cell.rings.some(g => slInside(g.r, x, z, -0.2)) || near.bodies.some(g => slPointGap(x, z, g) < SL_CLEAR.r + 0.05)) continue
+    if (cell.rings.some(g => slInside(g.r, x, z, -0.2)) || near.bodies.some(g => slPointGap(x, z, g) < SL_CLEAR.r + 0.05) || near.solids.some(g => slPointGap(x, z, g) < SL_CLEAR.r + 0.08)) continue
     cell.agents.push({ id: id(k++), kind: SL_K.idle, body: body(), tint: tint(), x, z, yaw: -Math.PI / 2 + (rng() - 0.5) * 0.6,
       clip: ['idle', 'phone', 'arms_folded'][rng() * 3 | 0], ph: rng(), home: ring && slRingLoop(ring, false, 0, null, STREET.walk[0]) })
   }
@@ -41946,15 +41996,17 @@ function slBikeLoop(pts, v, t0 = 0) {
 function slEtoilePopulate(cell, P, gx, gz, near, rng, id, fid, body, tint, n0) {
   const st = slState, X = cell.X, Z = cell.Z, net = faustNet(st.seed, st.S), K = FAUST_NET
   const nr = faustNetNear(net, gx, gz).filter(q => q[5].motor), bigFeats = (P.features || []).filter(f => f.k === 'fountain' || f.k === 'obelisk' || f.k === 'statue' || f.k === 'pond')
+  const eSolids = near.solids.filter(b => b[2] > X - 4 && b[0] < X + 100 && b[3] > Z - 4 && b[1] < Z + 100)
   const okPt = (px, pz) => {
     if (px < X + 2.5 || px > X + 93.5 || pz < Z + 2.5 || pz > Z + 93.5) return false
     const r0 = Math.hypot(px, pz)
     if (r0 < 8.8 || Math.abs(r0 - K.ring) < K.ringW / 2 + 1.35) return false
     if (nr.some(q => faustSegDist(px, pz, [q[0], q[1]], [q[2], q[3]]) < q[4] + 1.05)) return false
     if (bigFeats.some(f => Math.hypot(px - f.x, pz - f.z) < (f.k === 'fountain' ? 8.6 : 7.5))) return false
-    return near.bodies.every(g => slPointGap(px, pz, g) > 1.15) && near.posts.every(g => slPointGap(px, pz, g) > 0.6)
+    return near.bodies.every(g => slPointGap(px, pz, g) > 1.15) && eSolids.every(g => slPointGap(px, pz, g) > 0.95)
   }
   const okSeg = (a, b) => {
+    if (eSolids.some(g => slSegBox(a[0], a[1], b[0], b[1], g, 0.9))) return false
     const L = Math.hypot(b[0] - a[0], b[1] - a[1]), m = Math.max(2, Math.ceil(L / 2.2))
     for (let i = 0; i <= m; i++) if (!okPt(a[0] + (b[0] - a[0]) * i / m, a[1] + (b[1] - a[1]) * i / m)) return false
     return true
@@ -44092,7 +44144,8 @@ function slAvoidIndex(frame) {
   for (let i = 0; i < a.n; i++) {
     const e = a.pool[i], ag = e.ag, p = e.p
     if (ag.kind === SL_K.exit || ag.carrier || e.far || p.hidden || p.scale <= 0.01 || p.rec || p.down) continue
-    const own = ag.companion?._av, q = own && own.f === frame ? own.p : p, v = q.v || 0, idle = !(v > SL_AVOID.still_v), vx = idle ? 0 : Math.sin(q.yaw) * v, vz = idle ? 0 : Math.cos(q.yaw) * v
+    const own = ag.companion?._av, q = own && own.f === frame ? own.p : p, held = ag._pf === frame - 1 && ag._still >= 1
+    const v = held ? 0 : q.v || 0, idle = held || !(v > SL_AVOID.still_v), vx = idle ? 0 : Math.sin(q.yaw) * v, vz = idle ? 0 : Math.cos(q.yaw) * v
     const grp = ag.companion ? ag.companion.id : ag.id, py = p.y || 0
     e.f = frame; e.bx = p.x; e.bz = p.z
     const nn = slState.nudge?.get(ag.id), ox = nn && frame - nn.f <= 2 ? nn.x : 0, oz = nn && frame - nn.f <= 2 ? nn.z : 0
@@ -44101,51 +44154,438 @@ function slAvoidIndex(frame) {
     if (own && own.f === frame) { own.dogF = frame; own.dogX = p.x - own.bx; own.dogZ = p.z - own.bz }
   }
 }
+const SL_SOLID = { r: 0.3, pram: 0.38, dog: 0.22, bike: 0.35, margin: 2.3, bucket: 4, cap: 2.98, eps: 0.004, rest: 0.3, loose: 2, avoid: 0.35, body: 0.45, search: [0.15, 3.3] }
+const slLooseGrid = new Map(), slLoosePool = [], slCarPushPool = [], slPushTmp = [0, 0], slPushTmp2 = [0, 0], slOutTmp = [0, 0]
+let slLooseN = 0, slLooseAny = false, slCarPushN = 0
+function slSolidsOf(ci, cj) {
+  const st = slState, memo = st.solids || (st.solids = new Map()), k = ci * 512 + cj
+  const dv = typeof dsLookV === 'function' && typeof faustState === 'object' && faustState ? dsLookV({ ci, cj }) : 0
+  let E = memo.get(k)
+  if (E && E.v === dv) return E.L
+  if (E && st.solidAt) st.solidAt.clear()
+  const L = []
+  memo.set(k, { v: dv, L })
+  if (ci < 0 || cj < 0 || ci >= st.S || cj >= st.S) return L
+  const P = slPlan(ci, cj), X = (ci - st.S / 2) * 96, Z = (cj - st.S / 2) * 96, chunk = ci * st.S + cj
+  const boxes = typeof dsStanding === 'function' ? dsStanding(P) : P.boxes
+  let goneFeat = null
+  if (typeof dsState === 'object' && dsState && typeof dsFeatSites === 'function') {
+    const ch = dsState.chunks.get(chunk)
+    if (ch) for (const r of ch.recs.values()) if (r.kind === 21 && r.p?.f?.k !== 'tree') (goneFeat ||= []).push(...(r.p.s?.boxes || []))
+  }
+  for (const b of boxes) {
+    if (!(b.slim || b.rail === 'pylon') || b.cy + b.ey <= 0.15 || b.cy - b.ey >= 2.2) continue
+    if (goneFeat && goneFeat.some(q => Math.abs(b.cx - q.cx) < 1e-4 && Math.abs(b.cz - q.cz) < 1e-4 && Math.abs(b.ex - q.ex) < 1e-4)) continue
+    L.push([b.cx - b.ex, b.cz - b.ez, b.cx + b.ex, b.cz + b.ez])
+  }
+  for (const r of slStreetSolids(P)) L.push(r)
+  const reach = FAUST_NIGHT.lamps.post - FAUST_NIGHT.lamps.head, lamps = faustLampSites(P)
+  for (let i = 0; i < lamps.length; i++) {
+    const s = lamps[i]; if (s.own) continue
+    if (typeof dsState === 'object' && dsState && typeof dsPostKey === 'function' && dsState.all.has(dsPostKey(chunk, i))) continue
+    const fx = s.nx || s.nz ? s.x + s.nx * reach : s.x, fz = s.nx || s.nz ? s.z + s.nz * reach : s.z, e = s.nx || s.nz ? 0.12 : 0.14
+    L.push([fx - e, fz - e, fx + e, fz + e])
+  }
+  if ((slAvenue('z', X, Z, 1) || slAvenue('z', X, Z, -1)) && (slAvenue('x', X, Z, 1) || slAvenue('x', X, Z, -1))) {
+    L.push([X + 8.92, Z + 8.92, X + 9.08, Z + 9.08], [X - 9.08, Z - 9.08, X - 8.92, Z - 8.92])
+  }
+  const rows = typeof parkedCellRows === 'function' && typeof faustGet === 'function' ? parkedCellRows(ci, cj)
+    : typeof faustKerbCars === 'function' && typeof faustGet === 'function' ? faustKerbCars(st.seed, st.S, ci, cj, P) : null
+  if (rows && rows.length) {
+    const q = typeof trafficK === 'function' ? Math.min(1, trafficK()) : 1
+    for (let i = 0; i < rows.length; i++) {
+      const r = rows[i]; if ((r.seed & 0xffff) / 65536 >= q) continue
+      const ux = -Math.sin(r.yaw), uz = -Math.cos(r.yaw), ex = Math.abs(ux) * r.hl + Math.abs(uz) * r.hw, ez = Math.abs(uz) * r.hl + Math.abs(ux) * r.hw
+      L.push([r.x - ex, r.z - ez, r.x + ex, r.z + ez, r.x, r.z, ux, uz, r.hl, r.hw, r.slot])
+    }
+  }
+  return L
+}
+function slSubSolidsOf(bi, bj) {
+  const st = slState, memo = st.subSolids || (st.subSolids = new Map()), k = (bi + 512) * 1024 + bj + 512
+  let L = memo.get(k); if (L) return L
+  const plan = typeof faustSubBlock === 'function' && faustRoadsMemo?.key === (st.seed >>> 0) + '/' + st.S ? faustRoadsMemo : null
+  if (!plan) return SL_EMPTY
+  memo.set(k, L = [])
+  const B = faustSubBlock(st.seed, st.S, plan, bi, bj); if (!B.exists) return L
+  for (const p of B.posts || []) L.push([p.x - p.hx, p.z - p.hz, p.x + p.hx, p.z + p.hz])
+  for (const t of B.trees || []) L.push([t[0] - 0.14, t[1] - 0.14, t[0] + 0.14, t[1] + 0.14])
+  for (const r of B.parked || []) {
+    const ux = -Math.sin(r.yaw || 0), uz = -Math.cos(r.yaw || 0), ex = Math.abs(ux) * r.hl + Math.abs(uz) * r.hw, ez = Math.abs(uz) * r.hl + Math.abs(ux) * r.hw
+    L.push([r.x - ex, r.z - ez, r.x + ex, r.z + ez, r.x, r.z, ux, uz, r.hl, r.hw, null])
+  }
+  return L
+}
+function slSolidsAt(x, z) {
+  const st = slState, B = SL_SOLID.bucket, bi = Math.floor(x / B), bj = Math.floor(z / B), k = slAvKey(bi, bj)
+  const memo = st.solidAt || (st.solidAt = new Map())
+  let L = memo.get(k); if (L) return L
+  const A = st.S * 48, m = SL_SOLID.margin, x0 = bi * B - m, x1 = (bi + 1) * B + m, z0 = bj * B - m, z1 = (bj + 1) * B + m
+  const outCity = x0 < -A || x1 > A || z0 < -A || z1 > A
+  if (outCity && faustRoadsMemo?.key !== (st.seed >>> 0) + '/' + st.S) {
+    if (x1 <= -A || x0 >= A || z1 <= -A || z0 >= A) return SL_EMPTY
+  }
+  memo.set(k, L = []); let cars = null
+  if (x1 > -A - 24 && x0 < A + 24 && z1 > -A - 24 && z0 < A + 24) {
+    const c0 = Math.max(0, Math.floor((x0 - 12 + A) / 96)), c1 = Math.min(st.S - 1, Math.floor((x1 + 12 + A) / 96))
+    const d0 = Math.max(0, Math.floor((z0 - 12 + A) / 96)), d1 = Math.min(st.S - 1, Math.floor((z1 + 12 + A) / 96))
+    for (let i = c0; i <= c1; i++) for (let j = d0; j <= d1; j++) for (const r of slSolidsOf(i, j)) if (r[0] < x1 && r[2] > x0 && r[1] < z1 && r[3] > z0) {
+      L.push(r); if (r.length > 4) (cars ||= []).push(r)
+    }
+  }
+  if (outCity && typeof FAUST_RINGS === 'object') {
+    const Pt = FAUST_RINGS.sub.pitch, s0 = Math.floor(x0 / Pt), s1 = Math.floor(x1 / Pt), t0 = Math.floor(z0 / Pt), t1 = Math.floor(z1 / Pt)
+    for (let i = s0; i <= s1; i++) for (let j = t0; j <= t1; j++) for (const r of slSubSolidsOf(i, j)) if (r[0] < x1 && r[2] > x0 && r[1] < z1 && r[3] > z0) {
+      L.push(r); if (r.length > 4) (cars ||= []).push(r)
+    }
+  }
+  L.cars = cars
+  return L
+}
+function slLooseUpdate(obl, near, R, pushers) {
+  const st = slState, seen = st.looseSeen || (st.looseSeen = new Map()), S = SL_SOLID, h = Math.max(st.dtLast || 0.017, 1e-3), B = S.bucket, m = S.margin
+  if (slLooseAny) { for (const arr of slLooseGrid.values()) arr.length = 0; slLooseAny = false }
+  slLooseN = 0; slCarPushN = 0
+  if (obl) for (let n = 0; n < obl.length; n++) {
+    const o = obl[n], K = o.K
+    if (!K || !(K.prop || K.loot || K.piece || K.doorOf) || K.drive || K.carry || o.held || o.heldBy !== undefined || o.liftBy !== undefined || !near(o.x, o.z, R)) continue
+    let q = seen.get(o.id)
+    const moved = q && q.f === st.frame - 1 ? Math.hypot(o.x - q.x, o.z - q.z, (o.y || 0) - q.y)
+      : (o.vx !== undefined ? Math.hypot(o.vx || 0, o.vy || 0, o.vz || 0) * h : st.frame <= 1 ? 0 : 1)
+    if (!q) seen.set(o.id, q = { x: o.x, y: o.y || 0, z: o.z, f: st.frame })
+    else { q.x = o.x; q.y = o.y || 0; q.z = o.z; q.f = st.frame }
+    const hMax = K.half ? Math.max(K.half[0], K.half[1], K.half[2]) : 0.55
+    if (moved > S.rest * h || (o.y || 0) - hMax > 0.9) continue
+    const cr = Math.min(S.loose, K.half ? Math.max(K.half[0], K.half[2]) : 0.55)
+    const c = slLoosePool[slLooseN] || (slLoosePool[slLooseN] = { car: false, ped: true, idle: true, so: false, grp: -1, x: 0, y: 0, z: 0, cr: 0, r: 0, vx: 0, vz: 0, sp: 0 }); slLooseN++
+    c.so = false; c.x = o.x; c.y = o.y || 0; c.z = o.z; c.cr = cr; c.r = cr + S.avoid
+    for (let i = Math.floor((c.x - cr - m) / B), i1 = Math.floor((c.x + cr + m) / B); i <= i1; i++)
+      for (let j = Math.floor((c.z - cr - m) / B), j1 = Math.floor((c.z + cr + m) / B); j <= j1; j++) {
+        const k = slAvKey(i, j); let L = slLooseGrid.get(k); if (!L) slLooseGrid.set(k, L = []); L.push(c); slLooseAny = true
+      }
+  }
+  if (pushers) for (let n = 0; n < pushers.length; n++) {
+    const u = pushers[n]; if (u.car || u.veh) continue
+    const c = slLoosePool[slLooseN] || (slLoosePool[slLooseN] = { car: false, ped: true, idle: true, so: true, grp: -1, x: 0, y: 0, z: 0, cr: 0, r: 0, vx: 0, vz: 0, sp: 0 }); slLooseN++
+    c.so = true; c.x = u.x; c.y = u.y || 0; c.z = u.z; c.cr = S.body
+    for (let i = Math.floor((c.x - c.cr - m) / B), i1 = Math.floor((c.x + c.cr + m) / B); i <= i1; i++)
+      for (let j = Math.floor((c.z - c.cr - m) / B), j1 = Math.floor((c.z + c.cr + m) / B); j <= j1; j++) {
+        const k = slAvKey(i, j); let L = slLooseGrid.get(k); if (!L) slLooseGrid.set(k, L = []); L.push(c); slLooseAny = true
+      }
+  }
+  if (st.frame % 120 === 0) for (const [id, q] of seen) if (st.frame - q.f > 60) seen.delete(id)
+}
+function slSolidPush(x, z, r, rects, out, lo) {
+  let best = 0
+  const vac = typeof parkedState === 'object' && parkedState ? parkedState.vacated : null
+  for (let i = 0; i < rects.length; i++) {
+    const b = rects[i]
+    if (x < b[0] - r || x > b[2] + r || z < b[1] - r || z > b[3] + r) continue
+    if (b.length > 4) {
+      if (vac && b[10] && vac.has(b[10])) continue
+      const rx = x - b[4], rz = z - b[5], ux0 = b[6], uz0 = b[7], hl = b[8], hw = b[9]
+      const u = rx * ux0 + rz * uz0, v = -rx * uz0 + rz * ux0
+      const cu = u < -hl ? -hl : u > hl ? hl : u, cv = v < -hw ? -hw : v > hw ? hw : v, du = u - cu, dv = v - cv, d2 = du * du + dv * dv
+      if (d2 >= r * r) continue
+      let lu, lv, pen
+      if (d2 > 1e-12) { const d = Math.sqrt(d2); lu = du / d; lv = dv / d; pen = r - d }
+      else {
+        const a = hl - u, c = hl + u, e = hw - v, f = hw + v, m = Math.min(a, c, e, f)
+        if (m === a) { lu = 1; lv = 0; pen = a + r } else if (m === c) { lu = -1; lv = 0; pen = c + r } else if (m === e) { lu = 0; lv = 1; pen = e + r } else { lu = 0; lv = -1; pen = f + r }
+      }
+      if (pen > best) { best = pen; out[0] = lu * ux0 - lv * uz0; out[1] = lu * uz0 + lv * ux0 }
+      continue
+    }
+    const cx = x < b[0] ? b[0] : x > b[2] ? b[2] : x, cz = z < b[1] ? b[1] : z > b[3] ? b[3] : z, dx = x - cx, dz = z - cz, d2 = dx * dx + dz * dz
+    if (d2 >= r * r) continue
+    let ux, uz, pen
+    if (d2 > 1e-12) { const d = Math.sqrt(d2); ux = dx / d; uz = dz / d; pen = r - d }
+    else {
+      const l = x - b[0], rr = b[2] - x, t = z - b[1], u = b[3] - z, m = Math.min(l, rr, t, u)
+      if (m === l) { ux = -1; uz = 0; pen = l + r } else if (m === rr) { ux = 1; uz = 0; pen = rr + r } else if (m === t) { ux = 0; uz = -1; pen = t + r } else { ux = 0; uz = 1; pen = u + r }
+    }
+    if (pen > best) { best = pen; out[0] = ux; out[1] = uz }
+  }
+  if (lo) for (let i = 0; i < lo.length; i++) {
+    const c = lo[i], dx = x - c.x, dz = z - c.z; if (dx > c.cr + r || dx < -c.cr - r || dz > c.cr + r || dz < -c.cr - r) continue
+    const d = Math.sqrt(dx * dx + dz * dz), pen = c.cr + r - d
+    if (pen > best) { best = pen; if (d > 1e-6) { out[0] = dx / d; out[1] = dz / d } else { out[0] = 1; out[1] = 0 } }
+  }
+  return best
+}
+function slColFree(x, z, r0, bx, bz, rects, lo) {
+  if (!rects.length && !lo) return true
+  const E = SL_SOLID.eps
+  if (slSolidPush(x, z, r0, rects, slPushTmp, lo) > E) return false
+  return (!bx && !bz) || slSolidPush(x + bx, z + bz, SL_SOLID.pram, rects, slPushTmp, lo) <= E
+}
+function slCellFree(cell, x, z, kerbOk, bodyTight) {
+  if (!cell?.rings) return true
+  if (bodyTight ? cell.rings.some(g => slInside(g.body, x, z, 0.05)) : slInBody(cell, x, z)) return false
+  return kerbOk || !slKerbHit(cell, x, z)
+}
+function slColOut(x, z, r0, bx, bz, rects, cell, kerbOk, lo, out, bodyTight) {
+  const S = SL_SOLID, o = slPushTmp
+  let qx = x, qz = z
+  for (let i = 0; i < 5; i++) {
+    let pen = slSolidPush(qx, qz, r0, rects, o, lo)
+    if (pen > S.eps) { qx += o[0] * (pen + S.eps); qz += o[1] * (pen + S.eps); continue }
+    if (bx || bz) { pen = slSolidPush(qx + bx, qz + bz, S.pram, rects, o, lo); if (pen > S.eps) { qx += o[0] * (pen + S.eps); qz += o[1] * (pen + S.eps); continue } }
+    break
+  }
+  if (slColFree(qx, qz, r0, bx, bz, rects, lo) && slCellFree(cell, qx, qz, kerbOk, bodyTight)) { out[0] = qx; out[1] = qz; return out }
+  for (let d = S.search[0]; d <= S.search[1]; d += S.search[0]) for (let k = 0; k < 16; k++) {
+    const a = (k / 16 + (d * 7 % 1)) * 6.283185, nx = x + Math.sin(a) * d, nz = z + Math.cos(a) * d
+    if (slColFree(nx, nz, r0, bx, bz, rects, lo) && slCellFree(cell, nx, nz, kerbOk, bodyTight)) { out[0] = nx; out[1] = nz; return out }
+  }
+  out[0] = qx; out[1] = qz; return out
+}
+function slBlockNormal(cell, x, z, out) {
+  let best = 1e9
+  if (cell?.rings) for (const g of cell.rings) {
+    const b = g.body, pad = SL_CLEAR.r
+    if (x > b[0] - pad && x < b[2] + pad && z > b[1] - pad && z < b[3] + pad) {
+      const l = x - (b[0] - pad), r = b[2] + pad - x, t = z - (b[1] - pad), u = b[3] + pad - z, m = Math.min(l, r, t, u)
+      if (m < best) { best = m; if (m === l) { out[0] = -1; out[1] = 0 } else if (m === r) { out[0] = 1; out[1] = 0 } else if (m === t) { out[0] = 0; out[1] = -1 } else { out[0] = 0; out[1] = 1 } }
+    }
+    for (const k of g.kerbs || []) if (x > k[0] && x < k[2] && z > k[1] && z < k[3]) {
+      const l = x - k[0], r = k[2] - x, t = z - k[1], u = k[3] - z, m = Math.min(l, r, t, u)
+      if (m < best) { best = m; if (m === l) { out[0] = -1; out[1] = 0 } else if (m === r) { out[0] = 1; out[1] = 0 } else if (m === t) { out[0] = 0; out[1] = -1 } else { out[0] = 0; out[1] = 1 } }
+    }
+  }
+  return best < 1e9
+}
+function slAvoidPrep(e, cell, frame) {
+  const st = slState, ag = e.ag, p = e.p, S = SL_SOLID, B = S.bucket
+  if (e.prepF === frame && e.prepId === ag.id && e.prepSt === st) return
+  e.prepF = frame; e.prepId = ag.id; e.prepSt = st
+  e.cell = cell?.rings ? cell : null
+  e.sit = (ag.kind === SL_K.idle && p.clip === 'sit') || !!ag.carrier || !!ag.elev || (p.y || 0) > 0.2 || ag.venue === 'prison'
+  e.r0 = ag.kind === SL_K.stray ? S.dog : ag.kind === SL_K.cyclist ? S.bike : S.r
+  if (e.sit) { e.rects = SL_EMPTY; e.lo = undefined; e.kerb0 = true; return }
+  const wx = ag._pf === frame - 1 ? ag._px : p.x, wz = ag._pf === frame - 1 ? ag._pz : p.z
+  const bi = Math.floor(wx / B), bj = Math.floor(wz / B)
+  let rl = ag._cbL
+  if (ag._cbi !== bi || ag._cbj !== bj || !rl || rl === SL_EMPTY || (st.solidAt && !st.solidAt.has(slAvKey(bi, bj)))) {
+    ag._cbi = bi; ag._cbj = bj; rl = ag._cbL = slSolidsAt(wx, wz)
+  }
+  e.rects = rl
+  e.lo = slLooseAny ? slLooseGrid.get(slAvKey(bi, bj)) : undefined
+  e.kerb0 = !!(e.cell && (ag.cross || slKerbHit(e.cell, e.bx, e.bz) || (ag._pf === frame - 1 && slKerbHit(e.cell, ag._px, ag._pz))))
+  e.bodyT = !!(e.cell && (slInBody(e.cell, e.bx, e.bz) || (ag._pf === frame - 1 && slInBody(e.cell, ag._px, ag._pz))))
+}
 function slAvoidList(ag, p, base) {
   const a = slAv, L = a.list, e = ag._av, S = SL_AVOID, py = p.y || 0
   L.length = 0
   for (const c of base) if (Math.abs(py - (c.y || 0)) < 2.2) L.push(c)
   if (!e || e.f !== slState.frame) return L
+  slAvoidPrep(e, e.cell, slState.frame)
   const idle = !(p.v > S.still_v), grp = e.pt.grp, bi = Math.floor(p.x / S.cell), bj = Math.floor(p.z / S.cell)
   for (let i = bi - 1; i <= bi + 1; i++) for (let j = bj - 1; j <= bj + 1; j++) {
     const arr = a.hash.get(slAvKey(i, j)); if (!arr) continue
     for (const c of arr) if (c.grp !== grp && Math.abs(py - (c.y || 0)) < 2.2) { c.r = c.idle ? (idle ? S.idle : S.still) : S.move; L.push(c) }
   }
+  if (e.lo) for (let i = 0; i < e.lo.length; i++) { const c = e.lo[i]; if (!c.so && Math.abs(py - (c.y || 0)) < 2.2) L.push(c) }
+  const cars = !idle && py < 1.8 && e.rects ? e.rects.cars : null
+  if (cars) {
+    const vac = typeof parkedState === 'object' && parkedState ? parkedState.vacated : null
+    for (let i = 0; i < cars.length; i++) {
+      const b = cars[i]; if (vac && b[10] && vac.has(b[10])) continue
+      const rx = p.x - b[4], rz = p.z - b[5]
+      if (rx > 5 || rx < -5 || rz > 5 || rz < -5) continue
+      const al = Math.abs(rx * b[6] + rz * b[7]), ac = Math.abs(-rx * b[7] + rz * b[6])
+      if (al > b[8] + 0.9 || ac > b[9] + 0.48) continue
+      let dup = false
+      for (let j = 0; j < base.length; j++) if (base[j].car && Math.abs(base[j].x - b[4]) < 1 && Math.abs(base[j].z - b[5]) < 1) { dup = true; break }
+      if (dup) continue
+      const u = slCarPushPool[slCarPushN] || (slCarPushPool[slCarPushN] = { car: true, veh: false, x: 0, y: 0, z: 0, fx: 0, fz: 0, back: 0, ahead: 0, w: 0, r: 0, still: true }); slCarPushN++
+      u.x = b[4]; u.z = b[5]; u.fx = b[6]; u.fz = b[7]; u.back = b[8] + 0.25; u.ahead = b[8] + 0.25; u.w = b[9] + 0.38; u.r = u.ahead + u.w; L.push(u)
+    }
+  }
   return L
+}
+function slSepStep(m, ux, uz, want) {
+  if (m.sit || want <= 1e-4) return 0
+  const ag = m.ag, p = m.p, pram = ag.kind === SL_K.pram && !(typeof slPramGone === 'function' && slPramGone(ag, slNow()))
+  const bx = pram ? Math.sin(p.yaw) * STREET.pramBack : 0, bz = pram ? Math.cos(p.yaw) * STREET.pramBack : 0
+  const rects = m.rects || SL_EMPTY, lo = m.lo, cell = m.cell, kerbOk = m.kerb0, bodyT = m.bodyT
+  for (const f of [1, 0.5, 0.25]) {
+    const h = want * f, nx = p.x + ux * h, nz = p.z + uz * h
+    if (slColFree(nx, nz, m.r0 || 0.3, bx, bz, rects, lo) && slCellFree(cell, nx, nz, kerbOk, bodyT)) return h
+  }
+  return 0
 }
 function slAvoidSeparate(frame, dt) {
   const a = slAv, D = a.drawn, g = a.grid, map = slState.nudge || (slState.nudge = new Map()), W = SL_AVOID.width
+  const cap = SL_SOLID.cap * Math.min(Math.max(dt || 0.017, 0.004), 0.1)
   for (const arr of g.values()) arr.length = 0
-  for (const e of D) {
-    if (e.f !== frame) continue
+  let anyFr = false
+  for (let idx = 0; idx < D.length; idx++) {
+    const e = D[idx]; if (e.f !== frame) continue
+    slAvoidPrep(e, e.cell, frame)
+    e.fr = !(frame - e.ag._sf <= 2) && !(e.ag._pf === frame - 1); if (e.fr) anyFr = true
     const k = slAvKey(Math.floor(e.p.x), Math.floor(e.p.z)); let arr = g.get(k)
     if (!arr) g.set(k, arr = [])
     arr.push(e)
   }
-  let anyFr = false
-  for (const e of D) { if (e.f !== frame) continue; e.fr = !(frame - e.ag._sf <= 2); if (e.fr) anyFr = true }
-  for (let pass = 0; pass < (anyFr ? SL_AVOID.passes : 1); pass++) for (const e of D) {
-    const ag = e.ag, p = e.p; if (e.f !== frame) continue
+  const apply = (m, dx, dz) => {
+    let n = map.get(m.ag.id)
+    if (!n) map.set(m.ag.id, n = m.ag._nd || (m.ag._nd = { x: 0, z: 0, f: frame, vx: 0, vz: 0 }))
+    n.x += dx; n.z += dz; n.f = frame; m.p.x += dx; m.p.z += dz; m.nd = n
+  }
+  for (let pass = 0; pass < (anyFr ? SL_AVOID.passes : 1); pass++) for (let idx = 0; idx < D.length; idx++) {
+    const e = D[idx], ag = e.ag, p = e.p; if (e.f !== frame) continue
     const bi = Math.floor(p.x), bj = Math.floor(p.z)
     for (let i = bi - 1; i <= bi + 1; i++) for (let j = bj - 1; j <= bj + 1; j++) {
       const arr = g.get(slAvKey(i, j)); if (!arr) continue
-      for (const o of arr) {
+      for (let j2 = 0; j2 < arr.length; j2++) {
+        const o = arr[j2]
         if (o.ag.id <= ag.id || o.pt.grp === e.pt.grp || pass && !e.fr && !o.fr) continue
-        const q = o.p, dx = p.x - q.x, dz = p.z - q.z, d = Math.hypot(dx, dz), R = (W[ag.kind] ?? W.d) + (W[o.ag.kind] ?? W.d); if (d >= R || Math.abs((p.y || 0) - (q.y || 0)) >= 2.2) continue
+        const q = o.p, dx = p.x - q.x, dz = p.z - q.z, d = Math.hypot(dx, dz), R = (W[ag.kind] ?? W.d) + (W[o.ag.kind] ?? W.d)
+        if (d >= R || Math.abs((p.y || 0) - (q.y || 0)) >= 2.2) continue
         const dg = ag.companion ? 1 : o.ag.companion ? 2 : 0; if (dg && ag.companion && o.ag.companion) continue
-        const ux = d < 1e-3 ? Math.cos(p.yaw || 0) : dx / d, uz = d < 1e-3 ? -Math.sin(p.yaw || 0) : dz / d, cap = 3 * Math.min(dt || 0.017, 0.1), newE = e.fr, newO = o.fr
-        for (const [m, s] of [[e, 1], [o, -1]]) {
-          if (dg === 1 && m === e || dg === 2 && m === o) continue
-          const fresh = m === e ? newE : newO, other = m === e ? newO : newE
-          if (other && !fresh) continue
-          const h = fresh ? (dg || !other ? R - d : (R - d) / 2) : Math.min(dg ? R - d : (R - d) / 2, cap)
-          const n = map.get(m.ag.id) || (map.set(m.ag.id, { x: 0, z: 0, f: frame, vx: 0, vz: 0 }), map.get(m.ag.id))
-          n.x += ux * h * s; n.z += uz * h * s; n.f = frame; m.p.x += ux * h * s; m.p.z += uz * h * s; m.nd = n
+        if (ag.kind === SL_K.cyclist && o.ag.kind === SL_K.cyclist && !ag.route && !o.ag.route && ag.line === o.ag.line) continue
+        const ux = d < 1e-3 ? Math.cos(p.yaw || 0) : dx / d, uz = d < 1e-3 ? -Math.sin(p.yaw || 0) : dz / d
+        const pen = R - d, newE = e.fr, newO = o.fr
+        let wantE = newO && !newE ? 0 : newE && !newO ? pen : pen * 0.5
+        let wantO = newE && !newO ? 0 : newO && !newE ? pen : pen * 0.5
+        if (dg === 1) { wantE = 0; wantO = pen } else if (dg === 2) { wantO = 0; wantE = pen }
+        const capE = newE ? pen : cap, capO = newO ? pen : cap
+        let hE = slSepStep(e, ux, uz, Math.min(wantE, capE))
+        let hO = slSepStep(o, -ux, -uz, Math.min(wantO, capO))
+        if (hE + hO < pen - 1e-3) {
+          if ((dg !== 2 || Math.hypot(q.x - o.bx, q.z - o.bz) < 0.8) && hE < wantE - 1e-3 && !o.sit) hO = slSepStep(o, -ux, -uz, Math.min(pen - hE, capO))
+          if ((dg !== 1 || Math.hypot(p.x - e.bx, p.z - e.bz) < 0.8) && hO < wantO - 1e-3 && !e.sit) hE = slSepStep(e, ux, uz, Math.min(pen - hO, capE))
+        }
+        if (hE > 0) apply(e, ux * hE, uz * hE)
+        if (hO > 0) apply(o, -ux * hO, -uz * hO)
+        if (hE + hO < 1e-3 && pen > 0.04) {
+          const tx = -uz, tz = ux
+          for (const [m, sgn, cm, skip] of [[e, 1, capE, dg === 1], [o, -1, capO, dg === 2]]) {
+            if (m.sit || skip) continue
+            const s1 = slSepStep(m, tx * sgn, tz * sgn, Math.min(pen * 0.7, cm))
+            if (s1 > 0) { apply(m, tx * sgn * s1, tz * sgn * s1); break }
+            const s2 = slSepStep(m, -tx * sgn, -tz * sgn, Math.min(pen * 0.7, cm))
+            if (s2 > 0) { apply(m, -tx * sgn * s2, -tz * sgn * s2); break }
+          }
         }
       }
     }
   }
-  for (const e of D) if (e.f === frame) e.ag._sf = frame
+  for (let idx = 0; idx < D.length; idx++) { const e = D[idx]; if (e.f === frame) e.ag._sf = frame }
+}
+function slAvoidCollide(frame, dt) {
+  const st = slState, S = SL_SOLID, h = Math.min(Math.max(dt || 0.017, 0.004), 0.1), D = slAv.drawn
+  const map = st.nudge || (st.nudge = new Map())
+  for (let idx = 0; idx < D.length; idx++) {
+    const e = D[idx], ag = e.ag, p = e.p
+    slAvoidPrep(e, e.cell, frame)
+    if (e.sit || p.hidden || p.rec || p.down || p.scale <= 0.01) { ag._pf = -2; ag._side = 0; ag._still = 0; continue }
+    const pram = ag.kind === SL_K.pram && !(typeof slPramGone === 'function' && slPramGone(ag, slNow())), r0 = e.r0
+    const bx = pram ? Math.sin(p.yaw) * STREET.pramBack : 0, bz = pram ? Math.cos(p.yaw) * STREET.pramBack : 0
+    const hasPrev = ag._pf === frame - 1 && (e.bx - ag._pbx) * (e.bx - ag._pbx) + (e.bz - ag._pbz) * (e.bz - ag._pbz) < 25
+    const rects = e.rects, lo = e.lo, cell = e.cell, kerbOk = !cell || e.kerb0, bodyT = e.bodyT
+    let x = p.x, z = p.z
+    if (!hasPrev) {
+      if (!slColFree(x, z, r0, bx, bz, rects, lo) || ((x !== e.bx || z !== e.bz) && !slCellFree(cell, x, z, kerbOk, bodyT))) {
+        slColOut(x, z, r0, bx, bz, rects, cell, kerbOk, lo, slOutTmp, bodyT)
+        x = slOutTmp[0]; z = slOutTmp[1]
+      }
+      ag._side = 0; ag._still = 0; ag._pyaw = p.yaw
+    } else {
+      const px = ag._px, pz = ag._pz, bs = Math.hypot(e.bx - ag._pbx, e.bz - ag._pbz), maxD = bs + S.cap * h
+      const tx = p.x, tz = p.z, dx = tx - px, dz = tz - pz, L = Math.hypot(dx, dz)
+      const k = L > maxD ? maxD / L : 1, nx = px + dx * k, nz = pz + dz * k
+      const onBase = nx === e.bx && nz === e.bz
+      if (slColFree(nx, nz, r0, bx, bz, rects, lo) && (onBase || slCellFree(cell, nx, nz, kerbOk, bodyT))) {
+        x = nx; z = nz
+        if (ag._side && k === 1 && (onBase || slColFree(e.bx, e.bz, r0, bx, bz, rects, lo))) ag._side = 0
+      } else {
+        x = px; z = pz
+        let p1 = slSolidPush(nx, nz, r0, rects, slPushTmp, lo), ux = slPushTmp[0], uz = slPushTmp[1], wallHit = false
+        if (pram) { const p2 = slSolidPush(nx + bx, nz + bz, S.pram, rects, slPushTmp2, lo); if (p2 > p1) { p1 = p2; ux = slPushTmp2[0]; uz = slPushTmp2[1] } }
+        if (p1 <= S.eps) { wallHit = true; if (slBlockNormal(cell, nx, nz, slPushTmp)) { ux = slPushTmp[0]; uz = slPushTmp[1] } else if (L > 1e-6) { ux = -dx / L; uz = -dz / L } else { ux = 1; uz = 0 } }
+        const tx_ = -uz, tz_ = ux
+        if (!wallHit && !ag._side) {
+          const openS = sgn => {
+            const sx1 = px + tx_ * sgn * 0.85, sz1 = pz + tz_ * sgn * 0.85
+            if (slColFree(sx1, sz1, r0, bx, bz, rects, lo) && slCellFree(cell, sx1, sz1, kerbOk, bodyT)) return true
+            const sx2 = px + (tx_ * sgn * 0.75 + ux * 0.55) * 0.7, sz2 = pz + (tz_ * sgn * 0.75 + uz * 0.55) * 0.7
+            return slColFree(sx2, sz2, r0, bx, bz, rects, lo) && slCellFree(cell, sx2, sz2, kerbOk, bodyT)
+          }
+          const oP = openS(1), oM = openS(-1)
+          if (oP !== oM) ag._side = oP ? 1 : -1
+          else {
+            const gx = tx - px + Math.sin(p.yaw) * 0.6, gz = tz - pz + Math.cos(p.yaw) * 0.6, al = gx * tx_ + gz * tz_
+            ag._side = al > 0.02 ? 1 : al < -0.02 ? -1 : slRnd(ag.id, 66) < 0.5 ? -1 : 1
+          }
+        }
+        const sgn0 = wallHit ? ((tx_ * (dx + Math.sin(p.yaw) * 0.4) + tz_ * (dz + Math.cos(p.yaw) * 0.4)) >= 0 ? 1 : -1) : ag._side
+        const sd = Math.min(maxD, Math.max(L, bs + 2.2 * h)), farLag = L > 1.8
+        let moved = false
+        for (let pass = 0; pass < 2 && !moved; pass++) {
+          const sgn = pass === 0 ? sgn0 : -sgn0
+          for (const ang of [0, 0.3, 0.6, -0.2]) {
+            const ca = Math.cos(ang), sa = Math.sin(ang), dirX = tx_ * sgn * ca + ux * sa, dirZ = tz_ * sgn * ca + uz * sa
+            if (farLag && dirX * dx + dirZ * dz < -0.1 * L) continue
+            for (const sc of [1, 0.55, 0.25]) {
+              if (pass === 1 && sc < 0.5) continue
+              const mx = px + dirX * sd * sc, mz = pz + dirZ * sd * sc
+              if (slColFree(mx, mz, r0, bx, bz, rects, lo) && slCellFree(cell, mx, mz, kerbOk, bodyT)) {
+                x = mx; z = mz; moved = true; if (!wallHit && pass === 1) ag._side = sgn; break
+              }
+            }
+            if (moved) break
+          }
+        }
+        if (!moved) {
+          if (Math.abs(nx - px) > 1e-5 && slColFree(nx, pz, r0, bx, bz, rects, lo) && slCellFree(cell, nx, pz, kerbOk, bodyT)) x = nx
+          else if (Math.abs(nz - pz) > 1e-5 && slColFree(px, nz, r0, bx, bz, rects, lo) && slCellFree(cell, px, nz, kerbOk, bodyT)) z = nz
+          else ag._side = 0
+        }
+      }
+      if (!slColFree(x, z, r0, bx, bz, rects, lo)) {
+        slColOut(x, z, r0, bx, bz, rects, cell, kerbOk, lo, slOutTmp, bodyT)
+        const ox = slOutTmp[0], oz = slOutTmp[1], dm = Math.hypot(ox - px, oz - pz)
+        if (dm <= maxD) { x = ox; z = oz }
+        else {
+          const cx = px + (ox - px) * (maxD / dm), cz = pz + (oz - pz) * (maxD / dm)
+          if (slColFree(cx, cz, r0, bx, bz, rects) && slCellFree(cell, cx, cz, kerbOk, bodyT)) { x = cx; z = cz } else { x = ox; z = oz }
+        }
+      }
+      const qx = px - ag._pbx, qz = pz - ag._pbz, ox0 = x - e.bx, oz0 = z - e.bz, q2 = qx * qx + qz * qz
+      if (q2 > 0.0025 && ox0 * ox0 + oz0 * oz0 > 0.0022 && ox0 * qx + oz0 * qz < 0) {
+        const dot = (ox0 * qx + oz0 * qz) / q2 * 1.02, cx = e.bx + ox0 - dot * qx, cz = e.bz + oz0 - dot * qz
+        if (Math.hypot(cx - px, cz - pz) <= maxD && slColFree(cx, cz, r0, bx, bz, rects, lo) && slCellFree(cell, cx, cz, kerbOk, bodyT)) { x = cx; z = cz }
+        else if (Math.hypot(e.bx - px, e.bz - pz) <= maxD && slColFree(e.bx, e.bz, r0, bx, bz, rects, lo) && slCellFree(cell, e.bx, e.bz, kerbOk, bodyT)) { x = e.bx; z = e.bz }
+        else if ((px - e.bx) * qx + (pz - e.bz) * qz >= 0 && slColFree(px, pz, r0, bx, bz, rects, lo)) { x = px; z = pz }
+      }
+      const mvx = x - px, mvz = z - pz, mv = Math.hypot(mvx, mvz)
+      if ((p.v || 0) > 0.2) {
+        if (mv < 0.08 * h) {
+          if ((ag._still = (ag._still || 0) + 1) >= 2) p.clip = ag.kind === SL_K.pram ? 'pushidle' : ag.kind === SL_K.walker ? 'leash_idle' : ag.kind === SL_K.cyclist ? 'cyclestop' : 'idle'
+          if (ag._still >= 4 && L > 0.8) ag._side = -ag._side
+        } else {
+          ag._still = 0
+          if (Math.hypot(x - e.bx, z - e.bz) > 0.08 && mv > 0.35 * h) {
+            const wy = Math.atan2(mvx, mvz), prevY = ag._pyaw ?? p.yaw, dy = slWrap(wy - prevY), lim = 4.5 * h
+            const ny = slWrap(prevY + (Math.abs(dy) > lim ? Math.sign(dy) * lim : dy))
+            if (!pram || slColFree(x, z, r0, Math.sin(ny) * STREET.pramBack, Math.cos(ny) * STREET.pramBack, rects, lo)) p.yaw = ny
+          }
+        }
+      } else ag._still = 0
+      ag._pyaw = p.yaw
+    }
+    const nox = x - e.bx, noz = z - e.bz
+    if (nox * nox + noz * noz > 1e-6) {
+      let n = map.get(ag.id)
+      if (!n) map.set(ag.id, n = ag._nd || (ag._nd = { x: 0, z: 0, f: frame, vx: 0, vz: 0 }))
+      if (hasPrev && h > 0) { n.vx = (nox - (ag._px - ag._pbx)) / h; n.vz = (noz - (ag._pz - ag._pbz)) / h }
+      n.x = nox; n.z = noz; n.f = frame; e.nd = n
+    } else if (map.has(ag.id)) { map.delete(ag.id); e.nd = null }
+    ag._px = x; ag._pz = z; ag._pbx = e.bx; ag._pbz = e.bz; ag._pf = frame
+    p.x = x; p.z = z
+  }
 }
 const slExtents = new WeakMap()
 function slCarExtent(K) {
@@ -44184,7 +44624,7 @@ function slPushers(obl, dt, near, R) {
   }
   return P
 }
-function slKerbHit(cell, x, z) { for (const g of cell.rings) for (const k of g.kerbs) if (x > k[0] && x < k[2] && z > k[1] && z < k[3]) return true; return false }
+function slKerbHit(cell, x, z) { for (const g of cell.rings) for (const k of g.kerbs || []) if (x > k[0] && x < k[2] && z > k[1] && z < k[3]) return true; return false }
 function slInBody(cell, x, z) { for (const g of cell.rings) if (slInside(g.body, x, z, SL_CLEAR.r)) return true; return false }
 function slNudgeFade(map, id, n, p, step) {
   if (!n) return null
@@ -44195,19 +44635,24 @@ function slNudgeFade(map, id, n, p, step) {
 function slNudgeFar(ag, p, dt) {
   const map = slState.nudge || (slState.nudge = new Map())
   ag._nf = slState.frame
-  return slNudgeFade(map, ag.id, map.get(ag.id), p, SL_NUDGE.outCar * Math.min(Math.max(dt || 0, 0), 0.1))
+  return slNudgeFade(map, ag.id, map.get(ag.id), p, SL_SOLID.cap * Math.min(Math.max(dt || 0, 0), 0.1))
 }
 function slNudge(ag, p, pushers, cell, dt) {
   const st = slState, map = st.nudge || (st.nudge = new Map()), N = SL_NUDGE, h = Math.min(Math.max(dt || 0, 0), 0.1)
   const off = p.down || p.rec && (p.rec.kind === 8 || p.rec.kind === 9 || p.rec.kind === 10)
+  const av = ag._av
+  if (av && !av.far) slAvoidPrep(av, cell, st.frame)
   if (ag.companion) {
-    const o = map.get(ag.companion.id)
+    const o = map.get(ag.companion.id), ox0 = o && o.f === st.frame && !off ? o.x : 0, oz0 = o && o.f === st.frame && !off ? o.z : 0
     let n = map.get(ag.id)
-    if (o && o.f === st.frame && !off) {
-      if (!n) map.set(ag.id, n = { x: 0, z: 0, f: 0 })
-      n.x = o.x; n.z = o.z; n.f = st.frame; p.x += n.x; p.z += n.z; return n
-    }
-    return slNudgeFade(map, ag.id, n, p, N.outCar * h)
+    if (off) return slNudgeFade(map, ag.id, n, p, N.out * h)
+    const freshD = !(st.frame - ag._nf <= 2); ag._nf = st.frame
+    const curX = !freshD && n && st.frame - n.f <= N.offFrames ? n.x : ox0, curZ = !freshD && n && st.frame - n.f <= N.offFrames ? n.z : oz0
+    const rx = ox0 - curX, rz = oz0 - curZ, g = Math.hypot(rx, rz), stp = SL_SOLID.cap * h
+    const nx = g > stp ? curX + rx * (stp / g) : ox0, nz = g > stp ? curZ + rz * (stp / g) : oz0
+    if (Math.abs(nx) < 1e-3 && Math.abs(nz) < 1e-3) { if (n) map.delete(ag.id); return null }
+    if (!n) map.set(ag.id, n = ag._nd || (ag._nd = { x: 0, z: 0, f: 0, vx: 0, vz: 0 }))
+    n.x = nx; n.z = nz; n.f = st.frame; p.x += nx; p.z += nz; return n
   }
   let n = map.get(ag.id)
   if (off) return slNudgeFade(map, ag.id, n, p, N.outCar * h)
@@ -44217,10 +44662,11 @@ function slNudge(ag, p, pushers, cell, dt) {
   let ox = n ? n.x : 0, oz = n ? n.z : 0
   const qx = p.x + ox, qz = p.z + oz
   const pv = p.v || 0, pvx = pv ? Math.sin(p.yaw || 0) * pv : 0, pvz = pv ? Math.cos(p.yaw || 0) * pv : 0, pram = ag.kind === SL_K.pram
-  const av = ag._av, dg = !pram && av && av.dogF === st.frame && av.f === st.frame, two = pram || dg, aIdle = !(pv > SL_AVOID.still_v)
+  const dg = !pram && av && av.dogF === st.frame && av.f === st.frame, two = pram || dg, aIdle = !(pv > SL_AVOID.still_v)
   const bx = pram ? Math.sin(p.yaw) * STREET.pramBack : dg ? av.dogX : 0, bz = pram ? Math.cos(p.yaw) * STREET.pramBack : dg ? av.dogZ : 0, bl = Math.hypot(bx, bz)
   let tx = ox, tz = oz, near = false, car = false, fast = 0, hum = false, kb = -1
-  const blk = (x, z) => ag.elev ? !ag.elev.some(r => x >= r[0] && x <= r[2] && z >= r[1] && z <= r[3]) : slInBody(cell, x, z) || kb !== 0 && (kb < 0 && (kb = slKerbHit(cell, p.x, p.z) ? 0 : 1), kb === 1) && slKerbHit(cell, x, z)
+  const sBlk = (x, z) => av && av.rects && !av.sit && !slColFree(x, z, av.r0, pram ? bx : 0, pram ? bz : 0, av.rects, av.lo)
+  const blk = (x, z) => ag.elev ? !ag.elev.some(r => x >= r[0] && x <= r[2] && z >= r[1] && z <= r[3]) : slInBody(cell, x, z) || sBlk(x, z) || kb !== 0 && (kb < 0 && (kb = slKerbHit(cell, p.x, p.z) ? 0 : 1), kb === 1) && slKerbHit(cell, x, z)
   for (const c of pushers) {
     if (c.veh && ag.kind === SL_K.cyclist) continue
     const dx = qx + (c.ped ? tx - ox : 0) - c.x, dz = qz + (c.ped ? tz - oz : 0) - c.z
@@ -44275,7 +44721,7 @@ function slNudge(ag, p, pushers, cell, dt) {
   }
   if (!near && !n) return null
   if (!near) tx = tz = 0
-  const mx = hum || car ? N.max : SL_AVOID.max, L = Math.hypot(tx, tz); if (L > mx) { tx *= mx / L; tz *= mx / L }
+  const mx = Math.max(hum || car ? N.max : SL_AVOID.max, Math.hypot(ox, oz) + 0.5), L = Math.hypot(tx, tz); if (L > mx) { tx *= mx / L; tz *= mx / L }
   if (!n && fresh && near && !hum && !car) { ox = tx; oz = tz }
   const vmax = near ? Math.max(car ? N.outCar : hum ? N.out : SL_AVOID.out, fast) : N.back, step = vmax * h, ex = tx - ox, ez = tz - oz, e = Math.hypot(ex, ez)
   let vx = n?.vx || 0, vz = n?.vz || 0
@@ -44284,7 +44730,7 @@ function slNudge(ag, p, pushers, cell, dt) {
   let nx = ox + vx * h, nz = oz + vz * h
   if (e > 1e-4 && (vx * ex + vz * ez) * h >= e * e) { nx = tx; nz = tz }
   else if (e <= 1e-4 && Math.hypot(vx, vz) < am) { nx = ox; nz = oz }
-  const pedOnly = !hum && !car, bk = (x, z) => pedOnly ? blk(x, z) : slInBody(cell, x, z)
+  const pedOnly = !hum && !car, bk = (x, z) => pedOnly ? blk(x, z) : slInBody(cell, x, z) || sBlk(x, z)
   if ((nx !== ox || nz !== oz) && bk(p.x + nx, p.z + nz)) {
     if (!bk(p.x + nx, p.z + oz)) nz = oz
     else if (!bk(p.x + ox, p.z + nz)) nx = ox
@@ -44332,6 +44778,7 @@ function slFrame(t, dt, obl) {
   }
   const lineR = slLineRiders; lineR.length = 0
   for (const L of slLinesNear(cx, cz, D.bike + 35)) for (const ag of L.riders) { if (slRnd(ag.id, 77) >= qn && !st.byId.has(ag.id)) { ag._av = null; continue } ag.line = L; lineR.push(ag) }
+  st.dtLast = dt; slLooseUpdate(obl, near, D.ped + 12, pushers)
   slAvoidBegin(); slAv.cx = cx; slAv.cz = cz; slAv.far2 = STREET.avoidR * STREET.avoidR
   for (const cell of cellsNear) for (const ag of cell.agents) { if (ag.rank >= qn && !ag.venue && !st.byId.has(ag.id)) ag._av = null; else slAvoidPose(ag, T) }
   for (const ag of lineR) slAvoidPose(ag, T)
@@ -44345,15 +44792,16 @@ function slFrame(t, dt, obl) {
       const py = p.y || 0
       if (!ornOk && ag.id >= SL_STOP_ID && ag.id < SL_RIDE_ID && py > 3) continue
       if (p.hidden || p.scale <= 0.01 || Math.abs(py - cy) >= D.ped || !(ag.kind === SL_K.cyclist ? near(p.x, p.z, D.bike) && seen(p.x, py + 1, p.z, 2.4) : near(p.x, p.z, D.ped) && seen(p.x, py + 1, p.z, 2.2))) continue
-      e.nd = e.far ? slNudgeFar(ag, p, dt) : slNudge(ag, p, slAvoidList(ag, p, pushers), cell, dt); e.dr = st.frame; slAv.drawn.push(e)
+      e.cell = cell; e.nd = e.far ? slNudgeFar(ag, p, dt) : slNudge(ag, p, slAvoidList(ag, p, pushers), cell, dt); e.dr = st.frame; slAv.drawn.push(e)
     }
   }
   for (const ag of lineR) {
     const e = ag._av, p = e.p; e.nd = null
     if (p.hidden || p.scale <= 0.01 || p.rec || !near(p.x, p.z, D.bike) || !seen(p.x, 1, p.z, 2.4)) continue
-    e.nd = e.far ? slNudgeFar(ag, p, dt) : slNudge(ag, p, slAvoidList(ag, p, pushers), slLineCell, dt); e.dr = st.frame; slAv.drawn.push(e)
+    e.cell = null; e.nd = e.far ? slNudgeFar(ag, p, dt) : slNudge(ag, p, slAvoidList(ag, p, pushers), slLineCell, dt); e.dr = st.frame; slAv.drawn.push(e)
   }
   slAvoidSeparate(st.frame, dt)
+  slAvoidCollide(st.frame, dt)
   for (const cell of cellsNear) {
     const ornOk = !!faustState.chunks.get(cell.key)?.visual?.parent
     for (const ag of cell.agents) {
@@ -44394,8 +44842,8 @@ function slFrame(t, dt, obl) {
         }
       }
       if (ag.kind === SL_K.walker && ag.dog && d < D.dog) {
-        const q = slPose(ag.dog, T, slPoseB), dy = q.yaw
-        if (nudged) { q.x += nudged.x; q.z += nudged.z }
+        const q = slPose(ag.dog, T, slPoseB), dv = ag.dog._av, dy = dv && dv.dr === st.frame ? dv.p.yaw : q.yaw
+        if (dv && dv.dr === st.frame) { q.x = dv.p.x; q.z = dv.p.z } else if (nudged) { q.x += nudged.x; q.z += nudged.z }
         if (d < 30 && ln < 47 && !p.rec && !q.rec && !q.hidden) {
           const hx = p.x + Math.cos(p.yaw) * -0.24 + Math.sin(p.yaw) * 0.22, hz = p.z - Math.sin(p.yaw) * -0.24 + Math.cos(p.yaw) * 0.22, hy = 0.84
           const cx_ = q.x + Math.sin(dy) * 0.2, cz_ = q.z + Math.cos(dy) * 0.2, cy = 0.4 * 0.9
