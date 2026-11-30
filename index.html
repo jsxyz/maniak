@@ -12289,24 +12289,92 @@ function faustDecoCathedral(g, lot) {
   g.box(faustBox(x, tip + 1.2, z, 0.1, 1.2, 0.1), D.steel); g.box(faustBox(x, tip + 1.7, z, 0.6, 0.08, 0.08), D.steel)
   g.box(faustBox(x, tip + 2.6, z, 0.2, 0.3, 0.2), D.brass, 0.9)
 }
-let rawRender = null, geoWarmScene = null, geoWarmMat = null, geoWarmCam = null, geoWarmTarget = null
+let rawRender = null, geoWarmScene = null, geoWarmMat = null, geoWarmMats = null, geoWarmCam = null, geoWarmTarget = null, glSliceHooks = null
 const GEO_WARM = { on: true, meshes: 0, ms: 0 }
+function geoWarmMatFor(g) {
+  if (!(renderer?.getContext() instanceof WebGL2RenderingContext)) return geoWarmMat ||= Object.assign(new THREE.MeshBasicMaterial(), { userData: { geoWarm: true } })
+  geoWarmMats ||= new Map()
+  const entries = Object.entries(g.attributes || {}).filter(([k, a]) => a && !a.isInterleavedBufferAttribute && a.itemSize >= 1 && a.itemSize <= 4 && a.gpuType !== THREE.IntType && /^[A-Za-z_]\w*$/.test(k)).sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0)
+  const key = entries.map(([k, a]) => k + ':' + a.itemSize).join(',')
+  let m = geoWarmMats.get(key)
+  if (!m) {
+    const types = ['float', 'vec2', 'vec3', 'vec4'], decl = entries.map(([k, a]) => 'in ' + types[a.itemSize - 1] + ' ' + k + ';').join('\n')
+    const sum = entries.length ? entries.map(([k, a]) => a.itemSize === 1 ? k : k + '.x').join(' + ') : '0.0'
+    m = new THREE.RawShaderMaterial({ glslVersion: THREE.GLSL3, depthTest: false, depthWrite: false,
+      vertexShader: 'precision highp float;\n' + decl + '\nvoid main() { float s = ' + sum + '; gl_Position = vec4(s * 1e-30, 0.0, 0.0, 1.0); }',
+      fragmentShader: 'precision lowp float;\nout vec4 outColor;\nvoid main() { outColor = vec4(0.0); }' })
+    m.userData.geoWarm = true; m.userData.geoWarmFresh = true
+    geoWarmMats.set(key, m)
+  }
+  return m
+}
 function* geometryWarm(root, only = null) {
   if (!GEO_WARM.on || renderHeadless || !renderer || !rawRender || graphics.state === 'lost') return
-  geoWarmScene ||= new THREE.Scene(); geoWarmMat ||= new THREE.MeshBasicMaterial(); geoWarmCam ||= new THREE.PerspectiveCamera(); geoWarmTarget ||= new THREE.WebGLRenderTarget(1, 1)
+  geoWarmScene ||= new THREE.Scene(); geoWarmCam ||= new THREE.PerspectiveCamera(); geoWarmTarget ||= new THREE.WebGLRenderTarget(1, 1)
   const meshes = only || []; if (!only) root.traverse(o => { if (o.isMesh && !o.isInstancedMesh && o.geometry?.attributes.position) meshes.push(o) })
   for (const o of meshes) {
-    const bytes = geometryBytes({ traverse: fn => fn(o) })
-    for (let t = 0; t < 30 && !background.uploadSlot(bytes); t++) yield 'frame'
+    const g = o.geometry, bytes = geometryBytes({ traverse: fn => fn(o) }), mat = geoWarmMatFor(g)
+    const proxy = new THREE.Mesh(g, mat); proxy.frustumCulled = false
+    if (mat.userData.geoWarmFresh) {
+      mat.userData.geoWarmFresh = false
+      if (phase === 'playing' && !startingGame && renderer.compileAsync) yield renderer.compileAsync(proxy, geoWarmCam, geoWarmTarget).catch(() => {})
+    }
+    const livePace = phase === 'playing' && !startingGame && !landingBusy()
+    for (let t = 0; t < (livePace ? 180 : 30) && (livePace && !background.gate.open || !background.uploadSlot(bytes)); t++) yield 'frame'
     const t0 = realNow(), out = renderer.getRenderTarget(), reset = renderer.info.autoReset, r = renderer.info.render, keep = { calls: r.calls, triangles: r.triangles, points: r.points, lines: r.lines }
-    const proxy = new THREE.Mesh(o.geometry, geoWarmMat); proxy.frustumCulled = false
+    const drStart = g.drawRange.start, drCount = g.drawRange.count, total = g.index ? g.index.count : g.attributes.position.count
+    g.setDrawRange(0, Math.min(3, total))
     geoWarmScene.add(proxy)
     renderer.info.autoReset = false; renderer.setRenderTarget(geoWarmTarget)
     try { rawRender(geoWarmScene, geoWarmCam) } finally {
-      geoWarmScene.remove(proxy); renderer.setRenderTarget(out); renderer.info.autoReset = reset; Object.assign(r, keep)
+      geoWarmScene.remove(proxy); g.setDrawRange(drStart, drCount); renderer.setRenderTarget(out); renderer.info.autoReset = reset; Object.assign(r, keep)
     }
     GEO_WARM.meshes++; GEO_WARM.ms += realNow() - t0
-    yield
+    if (livePace && bytes >= 131072) yield 'frame'; else yield
+  }
+}
+function* initTexturePaced(texture) {
+  if (!renderer || graphics.state === 'lost') return
+  const prop = renderer.properties.get(texture)
+  if (prop.__webglInit && prop.__version === texture.version) return
+  const gl = renderer.getContext(), img = texture.image, w = img?.width || 0, h = img?.height || 0, bytes = w * h * 4
+  const sliceable = glSliceHooks && gl instanceof WebGL2RenderingContext && bytes >= 2097152 && !texture.flipY && !texture.premultiplyAlpha && !texture.isDataTexture && !texture.isDataArrayTexture && !texture.isCompressedTexture && !Array.isArray(img)
+  if (!sliceable) {
+    for (let k = 0; k < 180 && (!background.gate.open || !background.uploadSlot(bytes)); k++) yield 'frame'
+    if (graphics.state === 'lost' || gl.isContextLost()) return
+    renderer.initTexture(texture)
+    if (bytes >= 262144) yield 'frame'
+    return
+  }
+  glSliceHooks.begin()
+  let cap = null
+  try { renderer.initTexture(texture) } finally { cap = glSliceHooks.end() }
+  for (const c of cap?.calls || []) {
+    const cw = c.src.width, ch = c.src.height, step = Math.max(1, Math.floor(2097152 / (cw * 4)))
+    for (let y = 0; y < ch; y += step) {
+      const rows = Math.min(step, ch - y)
+      for (let k = 0; k < 180 && (!background.gate.open || !background.uploadSlot(cw * rows * 4)); k++) yield 'frame'
+      if (graphics.state === 'lost' || gl.isContextLost()) return
+      const unbind = glSliceHooks.bind(c.glTex), U = glSliceHooks.unpack
+      const fy = U[gl.UNPACK_FLIP_Y_WEBGL] || 0, pa = U[gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL] || 0
+      if (fy) gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, 0)
+      if (pa) gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, 0)
+      gl.pixelStorei(gl.UNPACK_SKIP_ROWS, y)
+      try { gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, y, cw, rows, c.format, c.type, c.src) } finally {
+        gl.pixelStorei(gl.UNPACK_SKIP_ROWS, 0)
+        if (fy) gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, fy)
+        if (pa) gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, pa)
+        unbind()
+      }
+      yield 'frame'
+    }
+    if (cap.mips) {
+      for (let k = 0; k < 180 && !background.gate.open; k++) yield 'frame'
+      if (graphics.state === 'lost' || gl.isContextLost()) return
+      const unbind = glSliceHooks.bind(c.glTex)
+      try { gl.generateMipmap(gl.TEXTURE_2D) } finally { unbind() }
+      yield 'frame'
+    }
   }
 }
 function geometryBytes(root) {
@@ -13347,13 +13415,11 @@ function faustGlobeUpgrade(globe) {
     while (typeof startingGame !== 'undefined' && startingGame || typeof landingBusy === 'function' && landingBusy()) yield 'frame'
     const bitmap = yield faustGlobeBytes().then(blob => createImageBitmap(blob, { imageOrientation: 'flipY', premultiplyAlpha: 'none' }))
     if (!alive()) { bitmap.close?.(); return false }
-    while (!background.uploadSlot(bitmap.width * bitmap.height * 4)) yield 'frame'
-    if (!alive()) { bitmap.close?.(); return false }
     const map = material.map
     map.image = bitmap; map.flipY = false; map.premultiplyAlpha = false
     map.anisotropy = Math.min(8, renderer.capabilities.getMaxAnisotropy())
     map.minFilter = THREE.LinearMipmapLinearFilter; map.generateMipmaps = true; map.needsUpdate = true
-    renderer.initTexture(map); yield 'frame'
+    yield* initTexturePaced(map)
     return alive()
   }, { valid: alive, gpu: true }).catch(e => { console.warn('Faust globe surface:', e?.message || e); return false })
 }
@@ -13515,7 +13581,7 @@ function faustHeadLoad() {
     lod.add(faustHeadNeck(lod.levels[0].object, M)); lod.position.fromArray(M.position); lod.rotation.x = M.pitch; lod.scale.setScalar(M.scale); lod.updateMatrixWorld(true)
     await background.run('head', function* () {
       while (!faustState?.skyScene) yield 'frame'
-      inkPrepare(lod); yield* uploadTextures(lod); yield* warmSceneSteps(activeLook || 'plain', [lod])
+      lod.userData.skyWarm = true; inkPrepare(lod); yield* uploadTextures(lod); yield* warmSceneSteps(activeLook || 'plain', [lod])
       faustHeadModel = lod; faustHeadInstall()
     }, { gpu: true, valid: () => !faustHeadModel || faustHeadModel === lod })
   }).catch(e => { failN[5]++; console.warn('Faust head: keeping the placeholder,', e?.message || e) })
@@ -15743,7 +15809,7 @@ function* uploadTextures(root) {
         if (v?.isTexture && !v.isRenderTargetTexture && !seen.has(v)) { seen.add(v); textures.push(v) }
     }
   }
-  for (const texture of textures) if (!renderer.properties.get(texture).__webglInit) { renderer.initTexture(texture); yield }
+  for (const texture of textures) if (!renderer.properties.get(texture).__webglInit) yield* initTexturePaced(texture)
 }
 const sceneLights = target => { const lights = []; target.traverseVisible(o => { if (o.isLight) lights.push(o) }); return lights }
 const warmedPrograms = new Set()
@@ -15753,10 +15819,11 @@ function* compileObjects(root, cam = camera, target = scene, setup = null, lit =
   const seen = new Set(), epoch = graphics.lost
   const lights = lit || sceneLights(target)
   const ownWalk = Object.hasOwn(target, 'traverseVisible'), walk = target.traverseVisible
+  const sliceMs = phase === 'playing' && !startingGame ? 0.8 : 2
   let batch = [], t0 = realNow(), made = 0
   for (const o of objects) {
-    if (realNow() - t0 > 2) { yield batch.length ? Promise.all(batch) : undefined; batch = []; made = 0; t0 = realNow() }
-    const kind = [o.type, !!o.isInstancedMesh, !!o.instanceColor, o.receiveShadow, o.geometry?.attributes.color?.itemSize, !!o.geometry?.attributes.skinIndex].join('/')
+    if (realNow() - t0 > sliceMs) { yield batch.length ? Promise.all(batch) : undefined; batch = []; made = 0; t0 = realNow() }
+    const kind = [o.type, !!o.isInstancedMesh, !!o.instanceColor, o.receiveShadow, o.geometry?.attributes.color?.itemSize, !!o.geometry?.attributes.skinIndex, o.geometry?.morphAttributes.position?.length || 0, !!o.geometry?.attributes.tangent].join('/')
     const key = (Array.isArray(o.material) ? o.material : [o.material]).map(m => m?.uuid + ':' + m?.version).join(',') + '/' + kind
     if (seen.has(key)) continue
     seen.add(key)
@@ -15764,8 +15831,8 @@ function* compileObjects(root, cam = camera, target = scene, setup = null, lit =
     const visit = o.traverse, undo = setup?.(o) || (() => {})
     try {
       const rt = renderer.getRenderTarget(), mats = Array.isArray(o.material) ? o.material : [o.material]
-      const state = [mats.map(m => [m?.uuid, m?.version, m?.side, !!m?.map, !!m?.alphaMap, m?.alphaTest > 0, !!m?.displacementMap].join(':')).join(','), kind, rt ? rt.texture.type + ':' + rt.texture.colorSpace + ':' + rt.samples : 'screen',
-        inkUniforms.inkEnabled.value, renderer.toneMapping, !!target.fog, target.environment?.uuid, lights.length, renderer.shadowMap.enabled, graphics.lost].join('|')
+      const state = [mats.map(m => [m?.uuid, m?.version, m?.side, !!m?.map, !!m?.alphaMap, m?.alphaTest > 0, !!m?.displacementMap, m?.customProgramCacheKey?.() || ''].join(':')).join(','), kind, rt ? rt.texture.type + ':' + rt.texture.colorSpace + ':' + rt.samples : 'screen',
+        inkUniforms.inkEnabled.value, renderer.toneMapping, target.fog ? (target.fog.isFogExp2 ? 'exp2' : 'fog') : '0', target.environment?.uuid, lights.length, renderer.shadowMap.enabled, graphics.lost].join('|')
       if (!warmedPrograms.has(state)) {
         warmedPrograms.add(state)
         o.traverse = fn => fn(o); target.traverseVisible = fn => { for (const l of lights) fn(l) }
@@ -20156,6 +20223,8 @@ function parkedStandInit() {
   })
   const tex = (c, t) => { const x = new THREE.CanvasTexture(c); x.colorSpace = t.colorSpace; x.flipY = t.flipY; x.wrapS = x.wrapT = THREE.ClampToEdgeWrapping; x.magFilter = x.minFilter = THREE.NearestFilter; x.generateMipmaps = false; return x }
   const mat = base.clone(); mat.map = tex(cv, base.map); mat.roughnessMap = mat.metalnessMap = tex(co, base.roughnessMap); mat.emissiveIntensity = 0; mat.name = 'vehicle-period-stand'; mat.userData.vehicleLamps = true; mat.userData.periodAttribute = true
+  if (typeof inkPrepare === 'function') inkPrepare({ traverse: fn => fn({ material: mat }) })
+  if (renderer) { renderer.initTexture(mat.map); renderer.initTexture(mat.roughnessMap) }
   return { mat, schemes: new Map(list.map((p, i) => [p.join(','), i])), R, cols, poses: new Map() }
 }
 function parkedPose(S, P) {
@@ -20191,6 +20260,7 @@ function* parkedStandBuild(S, C, band) {
   const index = new THREE.BufferAttribute(new Uint32Array(ni), 1); index.setUsage(THREE.DynamicDrawUsage); geo.setIndex(index); geo.setDrawRange(0, 0); geo.computeBoundingSphere()
   const mesh = new THREE.Mesh(geo, S.mat)
   mesh.castShadow = false; mesh.receiveShadow = true; mesh.matrixAutoUpdate = false; mesh.visible = false; mesh.name = 'parked stand-ins'
+  if (GEO_WARM.on && !renderHeadless && rawRender) { geo.setDrawRange(0, Math.min(3, ni)); yield* geometryWarm(objGroup, [mesh]); geo.setDrawRange(0, 0) }
   objGroup.add(mesh)
   C.sets[band] = { mesh, full, ranges, vertices, fades: new Float32Array(C.rows.length * 2).fill(-1), fresh: pos.byteLength + nor.byteLength + uv.byteLength + nv * 8 }; C.dirty = true; S.stats.builds++
 }
@@ -22653,7 +22723,8 @@ function* propSteps(kind, id, whole = false, paint) {
     yield
     yield* batchSteps(root, key, whole ? {} : { joints: ['wheel'] })
     const hid = []; root.traverse(n => n.visible || hid.push(n)); hid.forEach(n => n.removeFromParent())
-    root.traverse(n => { if (n.isMesh) n.castShadow = false; if (n.material && propRow(kind, id).glow !== undefined) ghostMaterial(n.material) })
+    inkPrepare(root)
+    root.traverse(n => { if (n.isMesh) n.castShadow = false; if (n.material && !Array.isArray(n.material) && !n.material.userData.ghostDither) ghostMaterial(n.material, n) })
     PROP_CACHE.set(key, root)
   }
   return PROP_CACHE.get(key)
@@ -23510,7 +23581,7 @@ const rigsLater = []
 const ownModel = () => { try { return GAME.participant(0, myCid).model || 'man' } catch (e) { failN[11]++; return 'man' } }
 function loadModels() {
   deriveRows()
-  setTimeout(() => { const own = modelDiag.ownDone || Promise.resolve(); Promise.race([own, new Promise(r => setTimeout(r, 3000))]).then(() => { for (const [n, M] of rigsLater.splice(0)) rigLoad(n, M); if (typeof mcLoad === 'function') mcLoad() }) }, 0)
+  setTimeout(() => { const own = modelDiag.ownDone || Promise.resolve(); Promise.race([own, new Promise(r => setTimeout(r, 3000))]).then(() => { for (const [n, M] of rigsLater.splice(0)) rigLoad(n, M); if (typeof mcLoad === 'function') mcLoad(); if (typeof periodLoad === 'function') periodLoad() }) }, 0)
   for (const name of Object.keys(MODELS)) {
     const M = MODELS[name]
     if (M.kind === 'built') continue
@@ -23620,11 +23691,12 @@ function onRigLoaded(M, gltf, anims, priority = 2) {
   return background.run('rig:' + M.file, function* () {
   const root = yield* rigBuildSteps(M, gltf, anims)
   if (!root) return
+  inkPrepare(root)
   yield* uploadTextures(root)
-  yield* warmSceneSteps(activeLook || 'plain', [root])
+  M.proto = root; const probe = rigWarmProbe(M); M.proto = null
+  yield* warmSceneSteps(activeLook || 'plain', [root, probe])
   M.proto = root
   rebuildAvatars()
-  yield* warmSceneSteps(activeLook || 'plain', [rigWarmProbe(M)])
   }, { gpu: true, priority })
 }
 function* rigBuildSteps(M, gltf, anims) {
@@ -24399,16 +24471,17 @@ function buildScenery(boxes, unit = ARENA / 72) {
   return K.root
 }
 
-let lookPending = null, lookPreparedKey = '', lookSerial = 0, warmDepth = null, inkWarmNormal = null, inkWarmTarget = null, warmShadowTarget = null, interiorProbe = null
+let lookPending = null, lookPreparedKey = '', lookSerial = 0, warmDepth = null, inkWarmNormal = null, inkWarmTarget = null, warmShadowTarget = null, interiorProbe = null, mcWarmProbes = null, dsProbe = null, dsProbeState = null
 const DEPTH_SIDE = { [THREE.FrontSide]: THREE.BackSide, [THREE.BackSide]: THREE.FrontSide, [THREE.DoubleSide]: THREE.DoubleSide }
 let rigProbe = null, rigProbeSig = ''
 function rigWarmProbe(only) {
-  const specs = [...CHARS, ...BOTS].filter(C => MODELS[C.model || 'man']?.kind === 'rig' && MODELS[C.model || 'man'].proto && (!only || MODELS[C.model || 'man'] === only))
+  const extra = Object.entries(MODELS).filter(([k, M]) => M?.kind === 'rig' && M.proto && !CHARS.some(C => (C.model || 'man') === k)).map(([model]) => ({ model }))
+  const specs = [...CHARS, ...BOTS, ...extra].filter(C => MODELS[C.model || 'man']?.kind === 'rig' && MODELS[C.model || 'man'].proto && (!only || MODELS[C.model || 'man'] === only))
   const sig = specs.map(C => C.model || 'man').join()
   if (!only && rigProbe && sig === rigProbeSig) return rigProbe
   const grp = new THREE.Group(); grp.name = 'rig probe'
   if (!only) { rigProbeSig = sig; rigProbe = grp }
-  const seen = new Set()
+  const seen = new Set(), bareSeen = new Set()
   for (const C of specs) {
     const M = MODELS[C.model || 'man'], B = bonesOf(C), key = (C.model || 'man') + '|' + JSON.stringify(B ?? null) + '|' + JSON.stringify(C.rig ?? null)
     if (seen.has(key)) continue
@@ -24419,12 +24492,47 @@ function rigWarmProbe(only) {
       mesh.add(inst)
       if (C.rig) rigDress(mesh, inst, rigParts(inst, P).bones, C.rig)
       inst.traverse(n => { if (n.isMesh) for (let a = n; a && a !== inst.parent; a = a.parent) a.visible = true })
-      mesh.traverse(n => { const m = n.material; if (!m || Array.isArray(m)) return; if (!m.userData.ghostDither) ghostMaterial(m); if (soft && ![...rigAcc.mat.values()].includes(m)) { m.transparent = true; m.depthWrite = false } })
+      inkPrepare(mesh)
+      mesh.traverse(n => { const m = n.material; if (!m || Array.isArray(m)) return; if (!m.userData.ghostDither) ghostMaterial(m, n); if (soft && ![...rigAcc.mat.values()].includes(m)) { m.transparent = true; m.depthWrite = false } })
       mesh.traverse(n => { if (n.isMesh) n.castShadow = true })
       grp.add(mesh)
     } catch (e) { failN[24]++ }
+    const bKey = !!M.cape?.length + ':' + (M.file === RIG_FILES.blue_freak)
+    if (!bareSeen.has(bKey)) try {
+      bareSeen.add(bKey)
+      const bare = cloneSkinned(M.proto)
+      bare.traverse(n => { if (n.isMesh && !Array.isArray(n.material)) { n.material = n.material.clone(); n.castShadow = n.receiveShadow = true; for (let a = n; a && a !== bare.parent; a = a.parent) a.visible = true } })
+      grp.add(bare)
+    } catch (e) { failN[24]++ }
   }
   return grp
+}
+function dsWarmProbe() {
+  if (renderHeadless || serving || !scene || !objGroup) return null
+  if (typeof dsFxKit === 'function' && !dsFx) dsFxKit()
+  if (typeof dsFallenKit === 'function' && !dsFallen) dsFallenKit()
+  if (typeof dsGeyKit === 'function' && !dsGey) { try { dsGeyKit() } catch (e) { console.warn('hydrant geyser kit', e) } }
+  if (typeof dsLampPieceWarm === 'function') dsLampPieceWarm()
+  if (typeof goreInit === 'function' && !goreSt) goreInit()
+  if (dsProbe && dsProbeState === faustState) return dsProbe
+  dsProbeState = faustState
+  dsProbe = new THREE.Group(); dsProbe.name = 'destruction probe'
+  if (typeof dsWetTex === 'function') {
+    dsProbe.add(new THREE.Mesh(new THREE.CircleGeometry(1, 8), new THREE.MeshStandardMaterial({ color: 0x06080b, roughness: 0.12, metalness: 0, transparent: true, opacity: 0, depthWrite: false, polygonOffset: true, polygonOffsetFactor: -2, alphaMap: dsWetTex() })))
+    dsProbe.add(new THREE.Mesh(new THREE.CylinderGeometry(1, 1, 1, 8, 1, true), new THREE.MeshStandardMaterial({ color: 0xd6ecff, roughness: 0.2, metalness: 0, side: THREE.DoubleSide, emissive: 0x2a4c70, transparent: true, opacity: 0.14, depthWrite: false })))
+  }
+  for (const [vc, rs] of [[true, true], [true, false], [false, false], [false, true]]) {
+    const g = new THREE.BoxGeometry(0.1, 0.1, 0.1)
+    if (vc) g.setAttribute('color', new THREE.Float32BufferAttribute(new Float32Array(g.attributes.position.count * 3).fill(1), 3))
+    const gm = new THREE.MeshStandardMaterial({ vertexColors: vc }), m = new THREE.Mesh(g, gm)
+    inkPrepare(m); ghostMaterial(gm, m); m.receiveShadow = rs; dsProbe.add(m)
+  }
+  const gbm = new THREE.MeshBasicMaterial({ color: 0xffffff, toneMapped: false }), gbMesh = new THREE.Mesh(new THREE.BoxGeometry(0.1, 0.1, 0.1), gbm)
+  inkPrepare(gbMesh); ghostMaterial(gbm, gbMesh); dsProbe.add(gbMesh)
+  if (typeof faustCivicGlowMesh === 'function' && faustState?.materials) dsProbe.add(faustCivicGlowMesh({ p: [0, 0, 0, 1, 0, 0, 0, 1, 0], c: [1, 1, 1, 1, 1, 1, 1, 1, 1] }))
+  if (typeof screenMeshes === 'function') dsProbe.add(screenMeshes([{ x: 0, y: 5, z: 0, w: 2, h: 1, yaw: 0, framed: false, ground: 0 }]))
+  if (faustState?.beamMaterial) dsProbe.add(new THREE.Mesh(new THREE.CylinderGeometry(1, 1, 1, 8, 1, true), faustState.beamMaterial))
+  return dsProbe
 }
 function interiorWarmProbe() {
   if (interiorProbe || !LV?.faust || typeof inMaterials !== 'function') return interiorProbe
@@ -24443,7 +24551,7 @@ function interiorWarmProbe() {
   }
   return interiorProbe
 }
-const lookKey = name => (name === 'plain' ? [name, settings.quality, settings.shadows, graphics.lost] : [name, settings.quality, settings.shadows, innerWidth, innerHeight, devicePixelRatio, GOV_LEVELS[govLevel].d, graphics.lost]).join('/')
+const lookKey = name => (name === 'plain' ? [name, settings.quality, settings.shadows, graphics.lost] : [name, settings.quality, settings.shadows, innerWidth, innerHeight, devicePixelRatio, graphics.lost]).join('/')
 function gpuState(target, fn) {
   const old = renderer.getRenderTarget(), face = renderer.getActiveCubeFace(), mip = renderer.getActiveMipmapLevel()
   const clear = renderer.autoClear, tone = renderer.toneMapping, xr = renderer.xr.enabled
@@ -24501,10 +24609,11 @@ function warmSetup(name, target, R, normal = false, sky = false) {
     const oldTarget = renderer.getRenderTarget()
     renderer.setRenderTarget(target)
     put(inkUniforms.inkEnabled, 'value', name === 'ink')
-    if (normal) put(o, 'material', o.userData.normalMaterial || inkPost?.normalMaterial || (inkWarmNormal ||= new THREE.MeshNormalMaterial({ toneMapped: false })))
+    if (normal) { put(o, 'material', o.userData.normalMaterial || inkPost?.normalMaterial || (inkWarmNormal ||= new THREE.MeshNormalMaterial({ toneMapped: false }))); if (o.userData.normalMaterial) put(scene, 'fog', null) }
     else if (name === 'realistic' && R?.env) {
       const orig = o.material
       if (orig && !Array.isArray(orig)) {
+        if (R.ready && (o.fxKind === 'box' || o.fxKind === 'orb' || o.fxSolid)) realFxPatch(orig)
         let m = R.swaps.get(orig)
         if (m === undefined) R.swaps.set(orig, m = realSwapFor(R, orig, o))
         if (m && m !== 'beam') {
@@ -24514,6 +24623,7 @@ function warmSetup(name, target, R, normal = false, sky = false) {
           if (!sky) inkPrepare({ traverse: fn => fn(o) })
         }
       }
+      put(realFx.night, 'value', 1)
       put(scene, 'fog', R.fog); put(scene, 'environment', R.env.texture)
       if (faustState?.skyScene) put(faustState.skyScene, 'environment', R.env.texture)
       const hemi = scene.children.find(n => n.isHemisphereLight)
@@ -24568,7 +24678,7 @@ function* realBoxesWarm(root) {
 }
 function* warmSceneSteps(name, roots = null) {
   if (renderHeadless || !renderer || !camera || !scene.fog) return
-  const all = roots || [interiorWarmProbe(), scene, faustState?.skyScene, fxWarmed, rigWarmProbe()].filter(Boolean), R = realState
+  const all = roots || [interiorWarmProbe(), dsWarmProbe(), scene, faustState?.skyScene, fxWarmed, rigWarmProbe(), ...(periodFleet?.warmRoots || []), ...(mcWarmProbes || []), slBabyKit?.pool?.[0]?.o].filter(Boolean), R = realState
   const target = name === 'realistic' ? R?.t?.hdr || null : name === 'ink' ? inkPost?.target || null : null
   for (const root of all) {
     const part = 'warm ' + name + ' ' + (root === scene ? 'scene' : root === faustState?.skyScene ? 'sky' : root.name || 'part')
@@ -24577,7 +24687,7 @@ function* warmSceneSteps(name, roots = null) {
     inkPrepare(root)
     yield* uploadTextures(root)
     background.mark(part + ' compile')
-    const sky = root === faustState?.skyScene, cam = sky ? faustState.skyCamera : camera, targetScene = sky ? root : scene
+    const sky = root === faustState?.skyScene || !!root.userData?.skyWarm, cam = sky && faustState?.skyCamera ? faustState.skyCamera : camera, targetScene = sky && faustState?.skyScene ? faustState.skyScene : scene
     yield* compileObjects(root, cam, targetScene, warmSetup(name, target, R, false, sky))
     if (name === 'ink' && settings.quality === 'high' && !IS_TOUCH)
       yield* compileObjects(root, cam, targetScene, warmSetup(name, inkPost?.separateNormals ? inkPost.normalTarget : (inkWarmTarget ||= new THREE.WebGLRenderTarget(1, 1, { depthBuffer: true })), R, true))
@@ -24596,14 +24706,14 @@ function* warmSceneSteps(name, roots = null) {
         for (const s of mat.userData.periodDepth ? new Set([side, THREE.FrontSide, THREE.BackSide, THREE.DoubleSide]) : [side]) variants.push([o, m, mat, s])
       }
       for (const [o, m, mat, side] of variants) {
-        const key = [mat.uuid, o.type, side, !!m.map, !!m.alphaMap, m.alphaTest > 0, !!(m.displacementMap && m.displacementScale !== 0)].join('/')
+        const key = [mat.uuid, mat.customProgramCacheKey?.() || '', o.type, !!o.isInstancedMesh, o.geometry?.morphAttributes.position?.length || 0, side, !!m.map, !!m.alphaMap, m.alphaTest > 0, !!(m.displacementMap && m.displacementScale !== 0)].join('/')
         if (seen.has(key)) continue
         seen.add(key)
         yield* compileObjects(o, camera, scene, () => {
-          const undo = [[o, 'material', o.material]], old = renderer.getRenderTarget()
+          const undo = [[o, 'material', o.material], [scene, 'fog', scene.fog]], old = renderer.getRenderTarget()
           for (const k of ['side', 'alphaMap', 'alphaTest', 'map', 'displacementMap', 'displacementScale', 'displacementBias']) undo.push([mat, k, mat[k]])
           Object.assign(mat, { side, alphaMap: m.alphaMap, alphaTest: m.alphaTest, map: m.map, displacementMap: m.displacementMap, displacementScale: m.displacementScale, displacementBias: m.displacementBias })
-          o.material = mat; renderer.setRenderTarget(shadowTarget)
+          o.material = mat; scene.fog = null; renderer.setRenderTarget(shadowTarget)
           return () => { for (let i = undo.length; i--;) { const [x, k, v] = undo[i]; x[k] = v } renderer.setRenderTarget(old) }
         }, lights)
         if (realNow() - t0 > 2) { yield; t0 = realNow() }
@@ -24642,17 +24752,21 @@ function* realPrepSteps(w, h, ratio) {
     } catch (e) { R.failed = true; realStats.error = String(e.message || e) }
   }
   background.mark('real fx')
-  if (R.ready) for (const o of [...effectPool, ...boxPool, ...orbPool]) if (o.material && (o.fxKind === 'box' || o.fxKind === 'orb' || !o.fxKind)) realFxPatch(o.material)
+  if (R.ready) {
+    for (const o of [...effectPool, ...boxPool, ...orbPool, ...(fxWarmed?.children || []).filter(c => c.fxKind === 'box' || c.fxKind === 'orb' || c.fxSolid)]) if (o.material && (o.fxKind === 'box' || o.fxKind === 'orb' || o.fxSolid || !o.fxKind)) realFxPatch(o.material)
+    if (fxWarmed && activeLook && activeLook !== 'realistic') yield* warmSceneSteps(activeLook, [fxWarmed])
+  }
   background.mark('real targets')
   const T = realTargets(R, w, h, tier)
   for (const t of T.all) { renderer.initRenderTarget(t); yield 'frame' }
   background.mark('real post')
-  for (const m of Object.values(R.pass)) {
+  for (const [k, m] of Object.entries(R.pass)) {
     R.quad.material = m
-    yield* compileObjects(R.quad, R.postCam, R.post, warmSetup('plain', T.comp || T.hdr, R))
+    yield* compileObjects(R.quad, R.postCam, R.post, warmSetup('plain', k === 'fxaa' || k === 'final' && tier.msaa ? null : k === 'final' ? T.ldr : T.comp || T.hdr, R))
   }
   background.mark('real dome')
-  yield* compileObjects(R.dome, camera, faustState?.skyScene || scene, warmSetup('realistic', T.hdr, R))
+  inkPrepare(R.dome)
+  yield* compileObjects(R.dome, faustState?.skyCamera || camera, faustState?.skyScene || scene, warmSetup('realistic', T.hdr, R, false, !!faustState?.skyScene))
 }
 function* inkPostDrawOnce() {
   const P = inkPost
@@ -24667,6 +24781,7 @@ function* inkPostDrawOnce() {
   }
 }
 const compileTimes = []
+let compileDrawing = false
 function* compileStep() {
   if (renderHeadless || !renderer || !camera || !scene.fog) return
   const t0 = realNow(), counts = () => renderer.info.programs.length
@@ -24684,7 +24799,8 @@ function* compileStep() {
     yield (lookPending?.promise || requestLook(settings.look)).catch(e => frameFailed('look preparation', e))
   }
   next('first frame'); background.mark('compile draw')
-  try { renderer.render(scene, camera) } catch (e) { frameFailed('compile draw', e) }
+  compileDrawing = true
+  try { if (!serving && (isHost ? players.has(0) : !!predicted)) draw(0, now()); renderer.render(scene, camera) } catch (e) { frameFailed('compile draw', e) } finally { compileDrawing = false }
   yield 'frame'
   next('done')
   } finally { clearInterval(ticker) }
@@ -24764,6 +24880,7 @@ function inkPrepare(root) {
     if (!o.material) return
     for (const m of Array.isArray(o.material) ? o.material : (inkOne[0] = o.material, inkOne)) {
       if (!m || inkPatched.has(m)) continue
+      if (m.userData?.geoWarm || m.isMeshDepthMaterial || m.isMeshDistanceMaterial || m.isMeshNormalMaterial) continue
       if (m.onBeforeCompile?.inkHook) { inkPatched.add(m); continue }
       if (!(m.isMeshStandardMaterial || m.isMeshLambertMaterial || m.isMeshPhongMaterial || m.isMeshBasicMaterial || m.isSpriteMaterial)) {
         inkPatched.add(m)
@@ -24963,6 +25080,7 @@ THREE.Object3D.prototype.add = function (...objects) {
     if (top === faustState?.skyScene) inkPrepare(top); else for (const o of objects) inkPrepare(o)
   }
   if (activeLook !== 'ink' && avatarGroup) { let p = this; while (p && p !== avatarGroup) p = p.parent; if (p) for (const o of objects) inkPrepare(o) }
+  if (activeLook !== 'ink' && (scene || faustState?.skyScene)) { let top = this; while (top.parent) top = top.parent; if (top === faustState?.skyScene) inkPrepare(top); else if (top === scene) for (const o of objects) inkPrepare(o) }
   return result
 }
 function inkTouch(s, m, o) {
@@ -25842,6 +25960,7 @@ function realGlobeMaterial(orig) {
 const realFx = { night: { value: 0 } }, realFxPatched = new WeakSet()
 function realFxPatch(m) {
   if (realFxPatched.has(m) || !m.isMeshBasicMaterial || m.blending !== THREE.NormalBlending || m.toneMapped === false) return
+  if (!inkPatched.has(m)) inkPrepare({ traverse: fn => fn({ material: m }) })
   realFxPatched.add(m)
   const before = m.onBeforeCompile, key = m.customProgramCacheKey()
   m.onBeforeCompile = function (shader, r) {
@@ -26389,7 +26508,7 @@ const gateOk = (m, o) => {
   if (mm?.isMeshDepthMaterial || mm?.isMeshDistanceMaterial) return true
   if (!o || o.isSkinnedMesh) return false
   if (o.isSprite || o.isPoints) return true
-  for (let p = o, i = 0; p && i < 5; p = p.parent, i++) if (/^(interiors|plane:towers|faust_neck|rain)/.test(p.name)) return true
+  for (let p = o, i = 0; p && i < 5; p = p.parent, i++) if (p.userData?.cell || /^(interiors|plane:towers|faust_neck|rain|parked stand-ins|destruction-|hydrant-|gore-|street life|monorail)/.test(p.name)) return true
   return false
 }
 const gateName = (m, o) => [(Array.isArray(m) ? m[0] : m)?.type, (Array.isArray(m) ? m[0] : m)?.name, o?.type, o?.name, o?.parent?.name, o?.isInstancedMesh ? 'inst' : '', o?.isSkinnedMesh ? 'skin' : ''].join(':')
@@ -26503,11 +26622,17 @@ function initGraphicsLifecycle() {
       wrap('activeTexture', (f, a) => { unit = a[0] - gl.TEXTURE0; return f(...a) })
       wrap('bindTexture', (f, a) => { if (a[0] === gl.TEXTURE_2D) units[unit] = a[1]; return f(...a) })
       wrap('pixelStorei', (f, a) => { unpack[a[0]] = a[1]; return f(...a) })
+      let defer = null
       const tex = () => units[unit]
-      for (const name of ['texImage2D', 'texStorage2D', 'compressedTexImage2D', 'copyTexSubImage2D', 'copyTexImage2D', 'generateMipmap']) wrap(name, (f, a) => { if (a[0] === gl.TEXTURE_2D && tex()) ranges.delete(tex()); return f(...a) })
+      glSliceHooks = { begin() { return defer = { mips: false, calls: [] } }, end() { const d = defer; defer = null; return d }, bind(t) { const prev = units[unit] || null; gl.bindTexture(gl.TEXTURE_2D, t); return () => gl.bindTexture(gl.TEXTURE_2D, prev) }, unpack }
+      for (const name of ['texImage2D', 'texStorage2D', 'compressedTexImage2D', 'copyTexSubImage2D', 'copyTexImage2D', 'generateMipmap']) wrap(name, (f, a) => { if (a[0] === gl.TEXTURE_2D && tex()) ranges.delete(tex()); if (defer && name === 'generateMipmap' && a[0] === gl.TEXTURE_2D) { defer.mips = true; return } return f(...a) })
       wrap('framebufferTexture2D', (f, a) => { if (a[3]) noCompare.add(a[3]); return f(...a) })
       wrap('texSubImage2D', (f, a) => {
         const t = tex()
+        if (defer && a[0] === gl.TEXTURE_2D && t) {
+          const src = a.length === 7 ? a[6] : a.length >= 9 && !ArrayBuffer.isView(a[8]) ? a[8] : null
+          if (src?.width > 0 && src?.height > 0) { ranges.delete(t); defer.calls.push({ glTex: t, format: a.length === 7 ? a[4] : a[6], type: a.length === 7 ? a[5] : a[7], src }); return }
+        }
         if (a[0] === gl.TEXTURE_2D && t && !noCompare.has(t) && a.length >= 9 && ArrayBuffer.isView(a[8])) {
           const b = bytesOf(a[8], a[9] || 0)
           const key = [a[1], a[2], a[3], a[4], a[5], a[6], a[7], unpack[gl.UNPACK_FLIP_Y_WEBGL], unpack[gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL], unpack[gl.UNPACK_ALIGNMENT]].join(':')
@@ -26561,7 +26686,7 @@ function buildWorld() {
   scene.onBeforeRender = (r, s, cam) => { cullView(cam); inkSweep(s) }
   const render = rawRender = renderer.render.bind(renderer)
   for (const k of ['intersectsObject', 'intersectsSprite']) { const f = THREE.Frustum.prototype[k]; THREE.Frustum.prototype[k] = function (o) { gpuView.who = o; return f.call(this, o) } }
-  if (renderer.renderBufferDirect) { const rbd = renderer.renderBufferDirect; renderer.renderBufferDirect = function (c, s, g, m, o, gr) { gpuView.who = o; if (activeLook === 'ink') inkTouch(s, m, o); programGate = phase === 'playing'; gateMat = m; gateObj = o; try { return rbd.call(this, c, s, g, m, o, gr) } catch (e) { if (e === PROGRAM_WAIT) return; throw e } finally { programGate = false } } }
+  if (renderer.renderBufferDirect) { const rbd = renderer.renderBufferDirect; renderer.renderBufferDirect = function (c, s, g, m, o, gr) { gpuView.who = o; if (s === scene || s === faustState?.skyScene) inkTouch(s, m, o); programGate = phase === 'playing'; gateMat = m; gateObj = o; try { return rbd.call(this, c, s, g, m, o, gr) } catch (e) { if (e === PROGRAM_WAIT) return; throw e } finally { programGate = false } } }
   renderer.render = (s, cam) => {
     if (renderer.getContext().isContextLost()) { graphicsLost(); return }
     if (graphics.state === 'lost') return
@@ -26572,7 +26697,7 @@ function buildWorld() {
         if (t - fpsDrawnAt < 1000 / fpsCap - 2) return
         fpsDrawnAt = t
       }
-      if ((landingBusy() || startingGame) && s === scene) { loadingScene ||= new THREE.Scene(); loadingScene.background = scene.background; render(loadingScene, cam); return }
+      if ((landingBusy() || startingGame && !compileDrawing) && s === scene) { loadingScene ||= new THREE.Scene(); loadingScene.background = scene.background; render(loadingScene, cam); return }
       if (graphics.rebuild && s === scene) rebuildGraphics()
       const programsBefore = renderer.info.programs.length
       background.sec(s === scene ? 'pre-render' : null)
@@ -26929,7 +27054,8 @@ function ghostShader(shader, nearFade) {
       if (opacity <= (level + 0.5) / 64.0) discard;
     }`)
 }
-function ghostMaterial(material) {
+function ghostMaterial(material, o = null) {
+  if (!inkPatched.has(material)) inkPrepare({ traverse: fn => fn(o || { material }) })
   const before = material.onBeforeCompile, key = material.customProgramCacheKey()
   material.userData.ghostDither = true
   const nearFade = material.userData.nearFade ||= { value: false }
@@ -26950,7 +27076,7 @@ function ghost(obj, prot, fade, cameraFade = false) {
   obj.userData.ghostOp = op; obj.userData.ghostSoft = soft
   obj.traverse(n => {
     if (!n.material) return
-    if (op < 1 && !n.material.userData.ghostDither) ghostMaterial(n.material)
+    if (op < 1 && !n.material.userData.ghostDither) ghostMaterial(n.material, n)
     if (n.material.userData.nearFade) n.material.userData.nearFade.value = soft
     if (n.material.transparent !== soft) { n.material.transparent = soft; n.material.needsUpdate = true }
     n.material.opacity = op
@@ -27190,7 +27316,8 @@ function* avatarSteps(id, cid, cap, body) {
     mesh.castShadow = true
   }
   yield
-  mesh.traverse(n => { if (n.material && !Array.isArray(n.material) && !n.material.userData.ghostDither) ghostMaterial(n.material) })
+  inkPrepare(mesh)
+  mesh.traverse(n => { if (n.material && !Array.isArray(n.material) && !n.material.userData.ghostDither) ghostMaterial(n.material, n) })
   avatarGroup.add(mesh)
   mesh.traverse(cullSkin)
   avatars.set(id, { mesh, cid, spec: C, stand: standOf(C), mixer, actions, prof, drop, walkDrop, sprintDrop, ankle, turned, anim: -1, fast: false, v: 0, model: built || !!M.proto,
@@ -30218,8 +30345,12 @@ function periodSetup(gltf) {
   }
   if (renderer?.compileAsync && scene) {
     const probe = new THREE.Group(), body = new THREE.Mesh(geo.sedan_lod2, base); body.castShadow = body.receiveShadow = true; periodDepth(body); probe.add(body)
+    const standMat = base.clone(); standMat.emissiveIntensity = 0; standMat.name = 'vehicle-period-stand'; standMat.userData.vehicleLamps = true; standMat.userData.periodAttribute = true
+    const standGeo = geo.sedan_lod2.clone(); standGeo.setAttribute('periodFadeRange', new THREE.BufferAttribute(new Float32Array(standGeo.attributes.position.count * 2), 2))
+    const standMesh = new THREE.Mesh(standGeo, standMat); standMesh.castShadow = false; standMesh.receiveShadow = true; standMesh.name = 'parked stand-ins'
     const instProbe = F.inst ? [...F.inst.meshes.values()].slice(0, 1) : []
-    background.run('period warm', function* () { yield* warmSceneSteps(activeLook || 'plain', [probe, ...instProbe, ...Object.values(F.wheels), carWarmProbe()]) }, { gpu: true })
+    F.warmRoots = [probe, standMesh, ...instProbe, ...Object.values(F.wheels), carWarmProbe()]
+    background.run('period warm', function* () { yield* warmSceneSteps(activeLook || 'plain', F.warmRoots) }, { gpu: true, priority: 2 })
       .catch(e => frameFailed('vehicle preparation', e))
   }
 }
@@ -30276,7 +30407,7 @@ function periodInstInit(F) {
       meshes.set(sk + ':' + lod, im)
     }
   }
-  F.inst = { mat, tiles, meshes, queue: [], n: 0 }
+  F.inst = { mat, tiles, meshes, queue: [], n: 0, counts: new Map() }
 }
 function periodInstPush(F, P, o, H, r, dark, coverage, state, d) {
   const I = F.inst, tile = I.tiles.get((P.paint ? P.paint.join(',') : '') + (dark ? ':1' : ':0'))
@@ -30285,6 +30416,14 @@ function periodInstPush(F, P, o, H, r, dark, coverage, state, d) {
   const r1 = coverage * a, r2 = coverage * b, r3 = coverage
   const sk = P.style + ':' + P.wheels + ':' + P.shape
   if (!I.meshes.has(sk + ':2')) return false
+  for (let lod = 0; lod < 3; lod++) {
+    const lo = lod === 0 ? 0 : lod === 1 ? r1 : r2, hi = lod === 0 ? r1 : lod === 1 ? r2 : r3
+    if (hi > lo && (I.counts.get(sk + ':' + lod) || 0) >= PERIOD_INST_CAP) return false
+  }
+  for (let lod = 0; lod < 3; lod++) {
+    const lo = lod === 0 ? 0 : lod === 1 ? r1 : r2, hi = lod === 0 ? r1 : lod === 1 ? r2 : r3
+    if (hi > lo) I.counts.set(sk + ':' + lod, (I.counts.get(sk + ':' + lod) || 0) + 1)
+  }
   let q = I.queue[I.n]
   if (!q) I.queue[I.n] = q = { sk: '', x: 0, y: 0, z: 0, qx: 0, qy: 0, qz: 0, qw: 1, hx: 0, hy: 0, hz: 0, r: 4, tx: 0, ty: 0, r1: 0, r2: 0, r3: 0 }
   I.n++
@@ -30680,7 +30819,8 @@ function drawObjects(list, wheelsAt = () => null, byId = null) {
   objCounts.fill(0)
   for (const m of objPool) m.visible = false
   wheelN = 0; parkedLiveN = 0
-  if (periodFleet?.inst) periodFleet.inst.n = 0
+  if (periodFleet?.inst) { periodFleet.inst.n = 0; periodFleet.inst.counts.clear() }
+  const chainCrackedIds = new Set(); for (const cm of isHost ? chainMarks : chainMarksRemote) if (cm[12] >= 0) chainCrackedIds.add(cm[12])
   objListedSet.clear(); objLimbSeen.clear(); objHeldSet.clear()
   for (let i = 0; i < list.length; i++) objListedSet.add(list[i].id ?? list[i])
   const selfC = selfChar(), mineId = selfC && (seatOf(selfC)?.[0]?.id ?? selfC.ride?.[0])
@@ -30701,13 +30841,11 @@ function drawObjects(list, wheelsAt = () => null, byId = null) {
         const posed = wheelsAt(o), keep = o.id === mineId ? 0 : 24
         const rolling = !!posed && periodWheelFits(P, W.at.length, keep)
         const roll = rolling ? periodBlend(state, 'rolling', d, WHEELS_NEAR / (1 + PERIOD.fade * 0.5 + PERIOD.hysteresis)) : 0
-        if (roll <= 0 && d > PARKED.shadow) {
-          const lensF = lensFade(o)
-          if (lensF >= 0.999) {
-            const dark = parkedDark(o), coverage = dark ? parkedLiveFadeAt(o.x, o.z, d, state) : 1
-            if (dark) parkedLiveNote(o.x, o.z, coverage)
-            if (coverage <= 0 || periodInstPush(F, P, o, H, objR(K) + 1.8, dark, coverage, state, d)) continue
-          }
+        if (roll <= 0 && d > PARKED.shadow && !chainCrackedIds.has(o.id)) {
+          const lensF = lensFade(o), dark = parkedDark(o), baseCov = dark ? parkedLiveFadeAt(o.x, o.z, d, state) : 1
+          if (dark) parkedLiveNote(o.x, o.z, baseCov)
+          const coverage = baseCov * lensF
+          if (coverage <= 0 || periodInstPush(F, P, o, H, objR(K) + 1.8, dark, coverage, state, d)) continue
         }
       }
       const m = hullView(key, objHeldSet, () => Object.assign(new THREE.Group(), { matrixAutoUpdate: false }))
@@ -31221,6 +31359,8 @@ function goreInit() {
     goreS.set(0, 0, 0); goreM.compose(goreP.set(0, -999, 0), goreQ.identity(), goreS)
     for (let i = 0; i < C.cap; i++) { mesh.setMatrixAt(i, goreM); mesh.setColorAt(i, goreC.setHex(0)) }
     mesh.instanceColor.setUsage(THREE.DynamicDrawUsage)
+    if (typeof inkPrepare === 'function') inkPrepare(mesh)
+    renderer.initTexture(mat.map)
     objGroup.add(mesh)
     st[k] = { mesh, ent: new Array(C.cap).fill(null), head: 0 }
   }
@@ -31594,7 +31734,7 @@ function fxMesh(pool, make, hex, alpha) {
   m.fxKey = fxKey; m.material.color.setHex(hex); m.material.opacity = alpha
   return m
 }
-const fxSolid = g => new THREE.Mesh(g, new THREE.MeshBasicMaterial({ ...FX }))
+const fxSolid = g => Object.assign(new THREE.Mesh(g, new THREE.MeshBasicMaterial({ ...FX })), { fxSolid: true })
 function fxBox(x1, y1, z1, x2, y2, z2, w, hex, alpha) {
   const m = fxMesh(boxPool, () => fxSolid(new THREE.BoxGeometry(1, 1, 1)), hex, alpha)
   fxDir.set(x2 - x1, y2 - y1, z2 - z1)
@@ -37351,7 +37491,7 @@ function startHost() {
     { const sb = el('#set-bots'); if (sb && sb.value !== '') BOT_COUNT = clamp(+sb.value | 0, 0, regulars()) }
     background.mark('bots'); for (const i of foesWanted()) { addBot(i); yield }
     markStart('bots')
-    if (!serving) { background.mark('hostIn'); hostIn(); yield; background.mark('avatar'); { const c = players.get(0); if (c) yield* avatarSteps(0, looksCid(c), c.cap | 0) } yield; for (const [id, c] of [...players]) if (id !== 0 && players.get(id) === c) { yield* avatarSteps(id, looksCid(c), c.cap | 0); yield; const a = avatars.get(id); if (a?.animate) { background.mark('pose'); a.animate(a, 0, 0, now()); yield } background.mark('avatar') } background.mark('draw0'); background.sec(null); draw(0, now()); yield }
+    if (!serving) { background.mark('hostIn'); hostIn(); yield; background.mark('avatar'); { const c = players.get(0); if (c) yield* avatarSteps(0, looksCid(c), c.cap | 0) } yield; for (const [id, c] of [...players]) if (id !== 0 && players.get(id) === c) { yield* avatarSteps(id, looksCid(c), c.cap | 0); yield; const a = avatars.get(id); if (a?.animate) { background.mark('pose'); a.animate(a, 0, 0, now()); yield } background.mark('avatar') } background.mark('props'); for (const k of new Set(objs.map(o => o.k))) if (!OBJECTS[k]?.drive || !periodFleet?.ready) yield* propSteps('object', k, false); background.mark('draw0'); background.sec(null); draw(0, now()); yield }
     loadingText(TEXT.loading.view)
     background.mark('effects'); warmEffects()
     yield* compileStep()
@@ -44055,7 +44195,7 @@ function* slKitSteps([anims, street, ...rest]) {
   inkPrepare(root)
   yield* uploadTextures(root)
   yield* warmSceneSteps(activeLook || 'plain', [root])
-  scene.add(root); slKit = kit
+  scene.add(root); slKit = kit; slBabyLoad()
 }
 const SL_STRIP = { period: 150, at: [0.22, 0.5, 0.78], sets: [[0.2, 1.45, 1.0], [1.5, 1.2, 0.25], [1.5, 1.45, 1.55], [0.25, 0.5, 1.5], [1.5, 0.4, 0.4], [0.2, 1.45, 1.55]] }
 const SL_DUR = { stage_sway: 6, floor_work: 16, pole_spin: 3.6, pole_climb: 7 }
@@ -46528,6 +46668,7 @@ function dsLampPieceWarm() {
   dsPieceWarmed = true
   for (const k of [LAMP_PIECE, LOG_PIECE, SIG_PIECE]) if (k > 0) {
     const m = objMesh[k] || (objMesh[k] = objLook(OBJECTS[k]))
+    if (typeof inkPrepare === 'function') inkPrepare(m)
     if (!m.parent) objGroup.add(m)
     m.count = 1
     try { renderer.compileAsync(m, camera, scene)?.catch?.(() => {}) } finally { m.count = 0 }
@@ -48259,13 +48400,10 @@ function slBabyLoad() {
       pool.push({ o, lods, mixer, act, s2: o.getObjectByName('spine_02'), s3: o.getObjectByName('spine_03'), id: null, yaw: 0, pitch: 0, w: 0, kick: 0 })
     }
     slKit.root.add(root)
-    if (activeLook === 'ink' && typeof inkPrepare === 'function') inkPrepare(root)
+    inkPrepare(root)
     const kit = { root, pool, hip, tracerSeen: new WeakSet() }
     if (!renderer?.compileAsync) { slBabyKit = kit; return }
-    pool[0].o.visible = true
-    const done = renderer.compileAsync(pool[0].o, camera, scene)
-    pool[0].o.visible = false
-    return done.then(() => { slBabyKit = kit }, () => { slBabyKit = kit })
+    return background.run('baby-warm', function* () { yield* uploadTextures(root); yield* warmSceneSteps(activeLook || 'plain', [pool[0].o]); slBabyKit = kit }, { gpu: true, priority: 1 }).catch(() => { slBabyKit = kit })
   }).catch(e => { slBabyJob = 'failed'; console.warn('street life: the baby did not load:', e && e.message) })
 }
 function slBabySeen(ag, p, x, z, d, T) {
@@ -55347,9 +55485,11 @@ function mcLoad() {
   rigFetch(MCAR.file).then(g => {
     mcProto = mcParts(g.scene)
     if (renderer?.compileAsync && scene) {
-      const a = mcView(false).root, b = mcView(true).root
+      const va = mcView(false), vb = mcView(true); va.seatAtRest.add(va.seat)
+      const a = va.root, b = vb.root
       for (const r of [a, b]) { r.name = 'maniak-car-probe'; r.traverse(n => { if (n.isMesh) n.visible = true }) }
-      background.run('maniak-car warm', function* () { yield* warmSceneSteps(activeLook || 'plain', [a, b]) }, { gpu: true }).catch(() => {})
+      mcWarmProbes = [a, b]
+      background.run('maniak-car warm', function* () { yield* warmSceneSteps(activeLook || 'plain', mcWarmProbes) }, { gpu: true, priority: 2 }).catch(() => {})
     }
   }).catch(e => console.warn('his car failed, keeping its plain look:', e && e.message))
 }
@@ -57817,8 +57957,9 @@ function programWhy(p, fresh) {
   try {
     const a = String(p.cacheKey).split(',')
     let best = null
+    const matchName = renderer.info.programs.some(q => q !== p && !fresh.has(q) && q.name === p.name)
     for (const q of renderer.info.programs) {
-      if (q === p || fresh.has(q) || q.name !== p.name) continue
+      if (q === p || fresh.has(q) || (matchName ? q.name !== p.name : q.type !== p.type)) continue
       const b = String(q.cacheKey).split(','), d = []
       for (let i = 0, n = Math.max(a.length, b.length); i < n && d.length < 6; i++) if (a[i] !== b[i]) d.push(i)
       if (!best || d.length < best.d.length) best = { d, b }
