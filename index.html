@@ -41044,6 +41044,14 @@ function pieceHit(o) {
   o.pieceHp = (o.pieceHp ?? o.K.hp) - 1
   if (o.pieceHp <= 0 && typeof o.K.breaks === 'function') try { o.K.breaks(o) } catch (e) { console.warn('piece breaks', e) }
 }
+function partsHostile(c, h) {
+  if (!h || h === c || mateOf(c, h) || h.owner === c.id || c.owner === h.id) return false
+  if (!h.bot) return !sideOf(c) || sideOf(h) !== sideOf(c)
+  if (h.ai?.passive || h.storyFlee || (h.still && !h.stillTest)) return false
+  if (h.bot.busk && !(h.ai?.busk?.mad > 0)) return false
+  if (h.bot.deal && !((h.ai?.tgt ?? -1) >= 0 || (h.ai?.hunt ?? -1) >= 0)) return false
+  return true
+}
 function partsPick(c, out) {
   out.sort((a, b) => a.gap - b.gap)
   if (out.length < 2) return out
@@ -41064,17 +41072,17 @@ function partsPick(c, out) {
   }
   const fx = -Math.sin(c.yaw || 0), fz = -Math.cos(c.yaw || 0), info = new Map()
   const rh = r ? Math.hypot(r.dx, r.dz) || 1 : 1, rfx = r ? r.dx / rh : fx, rfz = r ? r.dz / rh : fz
-  let bestCharBa = Infinity, aimedChar = false
+  let bestCharBa = Infinity, aimedChar = false, bestHostBa = Infinity, aimedHost = false
   for (const g of out) {
     let px, pz
     if (g.src === 'street') {
       const p = g.ref?.pose
-      if (!p || !Number.isFinite(p.x) || !Number.isFinite(p.z)) { info.set(g, [9, 9]); continue }
+      if (!p || !Number.isFinite(p.x) || !Number.isFinite(p.z)) { info.set(g, [9, 9, false]); continue }
       if (g.ref.what) { px = p.x + Math.sin(p.yaw) * STREET.pramBack; pz = p.z + Math.cos(p.yaw) * STREET.pramBack }
       else { px = p.x; pz = p.z }
     } else {
       const p = g.src === 'object' ? g.ref : g.at ? { x: g.at[0], z: g.at[2] } : g.ref
-      if (!p || !Number.isFinite(p.x) || !Number.isFinite(p.z)) { info.set(g, [9, 9]); continue }
+      if (!p || !Number.isFinite(p.x) || !Number.isFinite(p.z)) { info.set(g, [9, 9, false]); continue }
       px = p.x; pz = p.z
     }
     const dx0 = px - c.x, dz0 = pz - c.z, d0 = Math.hypot(dx0, dz0)
@@ -41084,12 +41092,21 @@ function partsPick(c, out) {
       const dx = px - r.x, dz = pz - r.z, n = Math.hypot(dx, dz) || 1
       ca = Math.acos(clamp((dx * rfx + dz * rfz) / n, -1, 1))
     }
-    info.set(g, [ba, ca])
-    if (g.src === 'char') { if (ba < bestCharBa) bestCharBa = ba; if (ba <= 0.95 && ca <= 0.42) aimedChar = true }
+    const host = g.src === 'char' && partsHostile(c, g.ref)
+    info.set(g, [ba, ca, host])
+    if (g.src === 'char') {
+      if (ba < bestCharBa) bestCharBa = ba
+      if (ba <= 0.95 && ca <= 0.42) aimedChar = true
+      if (host) { if (ba < bestHostBa) bestHostBa = ba; if (ba <= 0.95 && ca <= 0.42) aimedHost = true }
+    }
   }
   const score = g => {
-    const [ba, ca] = info.get(g), inCone = ba <= 0.95 && ca <= 0.42
-    if (g.src === 'char') return inCone ? g.gap * 0.35 + ba * 1.1 + ca * 0.9 : 4 + g.gap + ba * 0.5
+    const [ba, ca, host] = info.get(g), inCone = ba <= 0.95 && ca <= 0.42
+    if (g.src === 'char') {
+      if (host) return inCone ? g.gap * 0.35 + ba * 1.1 + ca * 0.9 : 4 + g.gap + ba * 0.5
+      if (inCone && (!aimedHost || (ba <= 0.25 && ca <= 0.14 && bestHostBa > ba + 0.32))) return g.gap * 0.35 + ba * 1.1 + ca * 0.9 + (aimedHost ? 0.05 : 0)
+      return inCone ? 2.2 + g.gap * 0.45 + ba + ca * 0.8 : 4.8 + g.gap + ba * 0.5
+    }
     if (g.src === 'street') {
       if (ba <= 0.35 && ca <= 0.2 && (!aimedChar || bestCharBa > ba + 0.3)) return g.gap * 0.35 + ba * 1.1 + ca * 0.9
       return inCone ? (aimedChar ? 3 : 0.5) + g.gap * 0.5 + ba + ca * 0.8 : 6 + g.gap + ba * 0.5
@@ -41117,15 +41134,17 @@ function partsNear(c, verb, reach = GRAB.reach) {
       if (castRay(c.x, c.y + c.h * 0.55, c.z, ...partsUnit(h.x - c.x, h.y - c.y, h.z - c.z), Math.hypot(h.x - c.x, h.y - c.y, h.z - c.z)) < 1) continue
       out.push({ kind: 'person', src: 'char', ref: h, gap, R: h.r, mass: PARTS.person.mass })
     }
-    if (slState && LV.faust) slAround(c.x, c.z, reach + 2.5, tickAt || now(), (ag, p) => {
+    if (slState && LV.faust) slAround(c.x, c.z, reach + 4.5, tickAt || now(), (ag, p) => {
       if (p.down && !p.dead || p.hidden || p.scale < 0.6 || ag.kind === SL_K.exit && !p.dead || ag.kind === SL_K.cyclist && p.rec && !p.dead) return
       if (p.rec && p.rec.kind !== 2 && p.rec.kind !== 5 && p.rec.kind !== 11) return
-      const dog = ag.kind === SL_K.stray, R = dog ? 0.3 : 0.32
-      const gap = Math.hypot(p.x - c.x, p.z - c.z) - c.r - R
-      if (gap <= reach && Math.abs(c.y - c.h - c.r - (p.y || 0)) < 1.2) out.push({ kind: dog ? 'dog' : 'passerby', src: 'street', ref: { ag, pose: { ...p }, what: 0 }, gap, R, mass: PARTS[dog ? 'dog' : 'passerby'].mass })
-      if (ag.kind === SL_K.pram && !p.dead && !(GAME.streetLife?.gone?.(ag.id))) {
-        const px = p.x + Math.sin(p.yaw) * STREET.pramBack, pz = p.z + Math.cos(p.yaw) * STREET.pramBack, g2 = Math.hypot(px - c.x, pz - c.z) - c.r - 0.45
-        if (g2 <= reach) out.push({ kind: 'pram', src: 'street', ref: { ag, pose: { ...p }, what: 1 }, gap: g2, R: 0.45, mass: PARTS.pram.mass })
+      const nn = !slAvOff(p) && slState.nudge ? slState.nudge.get(ag.id) : null
+      const useN = !!(nn && slState.frame - nn.f <= SL_NUDGE.offFrames), px0 = p.x + (useN ? nn.x : 0), pz0 = p.z + (useN ? nn.z : 0)
+      const dog = ag.kind === SL_K.stray, R = dog ? 0.3 : 0.32, yOk = Math.abs(c.y - c.h - c.r - (p.y || 0)) < 1.2
+      const gap = Math.hypot(px0 - c.x, pz0 - c.z) - c.r - R
+      if (gap <= reach && yOk) out.push({ kind: dog ? 'dog' : 'passerby', src: 'street', ref: { ag, pose: { ...p, x: px0, z: pz0 }, what: 0 }, gap, R, mass: PARTS[dog ? 'dog' : 'passerby'].mass })
+      if (ag.kind === SL_K.pram && yOk && !p.dead && !(GAME.streetLife?.gone?.(ag.id))) {
+        const px = px0 + Math.sin(p.yaw) * STREET.pramBack, pz = pz0 + Math.cos(p.yaw) * STREET.pramBack, g2 = Math.hypot(px - c.x, pz - c.z) - c.r - 0.45
+        if (g2 <= reach) out.push({ kind: 'pram', src: 'street', ref: { ag, pose: { ...p, x: px0, z: pz0 }, what: 1 }, gap: g2, R: 0.45, mass: PARTS.pram.mass })
       }
     })
   }
@@ -41142,8 +41161,13 @@ const partsUnit = (x, y, z) => { const n = Math.hypot(x, y, z) || 1; return [x /
 function partsHoldAt(x, y, z, yaw, C, grip, R, out = [0, 0, 0]) {
   if (grip === 'side') { const k = C.r / 0.48; out[0] = x + (Math.cos(yaw) * 0.5 - Math.sin(yaw) * 0.1) * k; out[1] = y - 0.25 * k; out[2] = z + (-Math.sin(yaw) * 0.5 - Math.cos(yaw) * 0.1) * k; return out }
   const fx = -Math.sin(yaw), fz = -Math.cos(yaw), k = C.r / 0.48
-  const f = (grip === 'scruff' ? 0.6 : 0.42 + R * 0.3) * k, up = (grip === 'scruff' ? 0.24 : 0.32) * k
-  out[0] = x + fx * f; out[1] = y + up; out[2] = z + fz * f
+  if (grip === 'scruff') {
+    const f = (0.64 + R * 0.25) * k, lat = 0.54 * k
+    out[0] = x + fx * f + Math.cos(yaw) * lat; out[1] = y + 0.3 * k; out[2] = z + fz * f - Math.sin(yaw) * lat
+    return out
+  }
+  const f = (0.42 + R * 0.3) * k
+  out[0] = x + fx * f; out[1] = y + 0.32 * k; out[2] = z + fz * f
   return out
 }
 const slamHit = []
@@ -41834,12 +41858,12 @@ function partsStreetPose(ag, r, t, o) {
     o.rec = d; slDetached(ag, d, t, o); o.rec = r; o.down = true; return
   }
   if (r.kind === 8) {
-    const h = partsHolder(r.by, partsHolderTmp)
-    if (!h) { o.x = r.x; o.z = r.z; o.y = 0; o.yaw = r.yaw; o.clip = dog ? 'flinch' : 'cower'; o.ct = tau; o.pramAt = ag.kind === SL_K.pram ? [r.x, r.z, r.yaw] : null; return }
+    const h = partsHolder(r.by, partsHolderTmp), y0 = ag.y || 0, hLift = dog ? H : 0.62
+    if (!h) { o.x = r.x; o.z = r.z; o.y = y0; o.yaw = r.yaw; o.clip = dog ? 'flinch' : 'cower'; o.ct = tau; o.pramAt = ag.kind === SL_K.pram ? [r.x, r.z, r.yaw] : null; return }
     const C = { r: 0.48, h: 0.5 }, p = partsCarryAt(r.by, h.x, h.y, h.z, h.yaw, C, dog ? 'chest' : 'scruff', dog ? 0.3 : 0.32, [0, 0, 0])
     const yw = h.yaw + (dog ? Math.PI / 2 : 0), dy = partsWrap(yw - r.yaw), e = partsEase(tau / PARTS_REL.T)
     const sx = r.x + (r.hx === undefined ? 0 : h.x - r.hx), sz = r.z + (r.hz === undefined ? 0 : h.z - r.hz)
-    o.x = sx + (p[0] - sx) * e; o.z = sz + (p[2] - sz) * e; o.y = Math.max(0, p[1] - H) * e; o.yaw = r.yaw + dy * partsEase(tau / partsTurnS(dy))
+    o.x = sx + (p[0] - sx) * e; o.z = sz + (p[2] - sz) * e; o.y = y0 + (Math.max(y0, p[1] - hLift) - y0) * e; o.yaw = r.yaw + dy * partsEase(tau / partsTurnS(dy))
     o.clip = dog ? 'flinch' : 'cower'; o.ct = dog ? 0.25 : tau; o.pitch = dog ? 0 : -0.15 * e
     if (!dog && partsActOf(r.by)[0] === 7) {
       const th = partsHeldTilt(r.by, h.x, h.y, h.z, h.yaw, C, 0.32), sn = Math.sin(th), cs = Math.cos(th)
@@ -42053,6 +42077,17 @@ function partsRig(a, R, M, t) {
   if (hold && !code) {
     const clip = rigClip(M, hold.grip === 'scruff' ? PARTS_CLIPS.scruff : hold.grip === 'overhead' ? PARTS_CLIPS.over : PARTS_CLIPS.hold)
     if (clip) rigPose(R, clip, (t / 1000) % clip.duration, 1, RIG_UPPER)
+    if (hold.grip === 'scruff' && R.lod < 2 && a.mesh) {
+      const m = a.mesh, ry = m.rotation.y, fx = -Math.sin(ry), fz = -Math.cos(ry), rx = Math.cos(ry), rz = -Math.sin(ry), k = (a.spec?.r || 0.48) / 0.48
+      const [, , , , , , , , goal, pole, s0] = armV, sh = R.bones.get('upperarm_r')
+      if (sh) {
+        m.updateMatrixWorld(true); sh.getWorldPosition(s0)
+        const fg = (0.46 + (hold.R || 0.34) * 0.2) * k, lat = 0.48 * k
+        goal.set(m.position.x + fx * fg + rx * lat, m.position.y + 0.76 * k, m.position.z + fz * fg + rz * lat)
+        pole.set(s0.x + rx * 0.38 - fx * 0.14, s0.y - 0.22, s0.z + rz * 0.38 - fz * 0.14)
+        armReach(R, 'upperarm_r', 'lowerarm_r', 'hand_r', goal, pole, 0.95)
+      }
+    }
   }
   const name = code === 1 ? PARTS_CLIPS.punt : code === 2 || code === 5 ? PARTS_CLIPS.throw : code === 3 ? PARTS_CLIPS.pull : code === 4 ? PARTS_CLIPS.grab : code === 7 ? PARTS_CLIPS.slam : null
   const clip = name && rigClip(M, name)
@@ -46632,6 +46667,7 @@ function slAvoidIndex(frame) {
     e.f = frame; e.bx = p.x; e.bz = p.z
     const nn = slState.nudge?.get(ag.id), ox = nn && frame - nn.f <= 2 ? nn.x : 0, oz = nn && frame - nn.f <= 2 ? nn.z : 0
     slAvoidAdd(e.pt, p.x + ox, py, p.z + oz, vx, vz, grp, idle)
+    if (ag.storyFolk && !p.rec && !(typeof storyFolkOn === 'object' && storyFolkOn.has(ag.id) && !slState.byId.has(ag.id))) slLooseStory(ag.id, p.x + ox, py, p.z + oz)
     if (ag.kind === SL_K.pram && !(typeof slPramGone === 'function' && slPramGone(ag, slNow()))) { e.two = true; slAvoidAdd(e.pt2, p.x + ox + Math.sin(p.yaw) * STREET.pramBack, py, p.z + oz + Math.cos(p.yaw) * STREET.pramBack, vx, vz, grp, idle) }
     if (own && own.f === frame) { own.dogF = frame; own.dogX = p.x - own.bx; own.dogZ = p.z - own.bz }
   }
@@ -46738,6 +46774,16 @@ function slObbPush(x, z, r, cx, cz, ux0, uz0, hl, hw, out) {
   out[0] = lu * ux0 - lv * uz0; out[1] = lu * uz0 + lv * ux0
   return pen
 }
+function slLooseStory(id, x, y, z) {
+  const S = SL_SOLID, B = S.bucket, m = S.margin, cr = S.body
+  const c = slLoosePool[slLooseN] || (slLoosePool[slLooseN] = { grp: -1, vx: 0, vz: 0, sp: 0 }); slLooseN++
+  c.so = true; c.id = id; c.prop = false; c.veh = false; c.obb = false; c.car = false; c.ped = true; c.idle = true; c.still = true
+  c.x = x; c.y = y || 0; c.z = z; c.cr = cr; c.ex = cr; c.ez = cr; c.r = Math.max(0.82, cr + S.avoid)
+  for (let i = Math.floor((x - cr - m) / B), i1 = Math.floor((x + cr + m) / B); i <= i1; i++)
+    for (let j = Math.floor((z - cr - m) / B), j1 = Math.floor((z + cr + m) / B); j <= j1; j++) {
+      const k = slAvKey(i, j); let L = slLooseGrid.get(k); if (!L) slLooseGrid.set(k, L = []); L.push(c); slLooseAny = true
+    }
+}
 function slLooseUpdate(obl, near, R, pushers) {
   const st = slState, seen = st.looseSeen || (st.looseSeen = new Map()), S = SL_SOLID, h = Math.max(st.dtLast || 0.017, 1e-3), B = S.bucket, m = S.margin
   if (slLooseAny) { for (const arr of slLooseGrid.values()) arr.length = 0; slLooseAny = false }
@@ -46750,8 +46796,8 @@ function slLooseUpdate(obl, near, R, pushers) {
       : (o.vx !== undefined ? Math.hypot(o.vx || 0, o.vy || 0, o.vz || 0) * h : st.frame <= 1 ? 0 : 1)
     if (!q) seen.set(o.id, q = { x: o.x, y: o.y || 0, z: o.z, f: st.frame })
     else { q.x = o.x; q.y = o.y || 0; q.z = o.z; q.f = st.frame }
-    const H = K.half, hMax = H ? Math.max(H[0], H[1], H[2]) : 0.55
-    if (moved > S.rest * h || (o.y || 0) - hMax > 0.9) continue
+    const H = K.half
+    if (moved > S.rest * h) continue
     let obb = false, ux0 = 1, uz0 = 0, hl = 0.55, hw = 0.55
     if (H) {
       const q0 = o.q || [0, 0, 0, 1], qa = q0[0], qb = q0[1], qc = q0[2], qw = q0[3]
@@ -46767,7 +46813,7 @@ function slLooseUpdate(obl, near, R, pushers) {
       obb = hl > 1.35 * Math.max(hw, 0.04)
     }
     const c = slLoosePool[slLooseN] || (slLoosePool[slLooseN] = { grp: -1, vx: 0, vz: 0, sp: 0 }); slLooseN++
-    c.so = false; c.prop = true; c.veh = false; c.x = o.x; c.y = o.y || 0; c.z = o.z
+    c.so = false; c.id = -1; c.prop = true; c.veh = false; c.x = o.x; c.y = (o.y || 0) - (H ? Math.min(H[0], H[1], H[2]) : 0.35); c.z = o.z
     if (obb) {
       c.obb = true; c.car = true; c.ped = false; c.idle = true; c.still = true
       c.ux = ux0; c.uz = uz0; c.hl = hl; c.hw = hw
@@ -46784,9 +46830,9 @@ function slLooseUpdate(obl, near, R, pushers) {
       }
   }
   if (pushers) for (let n = 0; n < pushers.length; n++) {
-    const u = pushers[n]; if (u.veh || (u.y || 0) < -1.2 || (u.y || 0) > 1.8 || (u.car && !u.still)) continue
+    const u = pushers[n]; if (u.veh || (u.car && !u.still)) continue
     const c = slLoosePool[slLooseN] || (slLoosePool[slLooseN] = { grp: -1, vx: 0, vz: 0, sp: 0 }); slLooseN++
-    c.so = true; c.prop = false; c.x = u.x; c.y = u.y || 0; c.z = u.z
+    c.so = true; c.id = -1; c.prop = false; c.x = u.x; c.y = u.y || 0; c.z = u.z
     if (u.car) {
       const ux0 = u.fx, uz0 = u.fz, hl = u.hl, hw = u.hw
       c.obb = true; c.car = true; c.ped = false; c.ux = ux0; c.uz = uz0; c.hl = hl; c.hw = hw
@@ -46800,9 +46846,11 @@ function slLooseUpdate(obl, near, R, pushers) {
         const k = slAvKey(i, j); let L = slLooseGrid.get(k); if (!L) slLooseGrid.set(k, L = []); L.push(c); slLooseAny = true
       }
   }
+  if (typeof storyFolkOn === 'object' && storyFolkOn.size) for (const ag of storyFolkOn.values())
+    if (near(ag.x, ag.z, R) && !st.byId.has(ag.id)) slLooseStory(ag.id, ag.x, ag.y || 0, ag.z)
   if (st.frame % 120 === 0) for (const [id, q] of seen) if (st.frame - q.f > 60) seen.delete(id)
 }
-function slSolidPush(x, z, r, rects, out, lo) {
+function slSolidPush(x, z, r, rects, out, lo, py = 0, skipId = -1) {
   let best = 0
   const vac = typeof parkedState === 'object' && parkedState ? parkedState.vacated : null
   for (let i = 0; i < rects.length; i++) {
@@ -46826,7 +46874,8 @@ function slSolidPush(x, z, r, rects, out, lo) {
   }
   const L = lo && slLooseAny ? (Array.isArray(lo) ? lo : slLooseGrid.get(slAvKey(Math.floor(x / SL_SOLID.bucket), Math.floor(z / SL_SOLID.bucket)))) : null
   if (L) for (let i = 0; i < L.length; i++) {
-    const c = L[i], dx = x - c.x, dz = z - c.z
+    const c = L[i]; if (c.id === skipId || Math.abs(py - (c.y || 0)) >= 2.2) continue
+    const dx = x - c.x, dz = z - c.z
     if (dx > c.ex + r || dx < -c.ex - r || dz > c.ez + r || dz < -c.ez - r) continue
     if (c.obb) {
       const pen = slObbPush(x, z, r, c.x, c.z, c.ux, c.uz, c.hl, c.hw, slObbTmp)
@@ -46838,34 +46887,43 @@ function slSolidPush(x, z, r, rects, out, lo) {
   }
   return best
 }
-function slColFree(x, z, r0, bx, bz, rects, lo) {
+function slColFree(x, z, r0, bx, bz, rects, lo, py = 0, skipId = -1) {
   if (!rects.length && !(lo && slLooseAny)) return true
   const E = SL_SOLID.eps
-  if (slSolidPush(x, z, r0, rects, slPushTmp, lo) > E) return false
-  return (!bx && !bz) || slSolidPush(x + bx, z + bz, SL_SOLID.pram, rects, slPushTmp, lo) <= E
+  if (slSolidPush(x, z, r0, rects, slPushTmp, lo, py, skipId) > E) return false
+  return (!bx && !bz) || slSolidPush(x + bx, z + bz, SL_SOLID.pram, rects, slPushTmp, lo, py, skipId) <= E
 }
-function slCellFree(cell, x, z, kerbOk, bodyTight) {
+function slCellFree(cell, x, z, kerbOk, bodyTight, elev) {
+  if (elev) return elev.some(r => x >= r[0] && x <= r[2] && z >= r[1] && z <= r[3])
   if (!cell?.rings) return true
   if (bodyTight ? cell.rings.some(g => slInside(g.body, x, z, 0.05)) : slInBody(cell, x, z)) return false
   return kerbOk || !slKerbHit(cell, x, z)
 }
-function slColOut(x, z, r0, bx, bz, rects, cell, kerbOk, lo, out, bodyTight) {
+function slColOut(x, z, r0, bx, bz, rects, cell, kerbOk, lo, out, bodyTight, py = 0, skipId = -1, elev = null) {
   const S = SL_SOLID, o = slPushTmp
   let qx = x, qz = z
   for (let i = 0; i < 5; i++) {
-    let pen = slSolidPush(qx, qz, r0, rects, o, lo)
+    let pen = slSolidPush(qx, qz, r0, rects, o, lo, py, skipId)
     if (pen > S.eps) { qx += o[0] * (pen + S.eps); qz += o[1] * (pen + S.eps); continue }
-    if (bx || bz) { pen = slSolidPush(qx + bx, qz + bz, S.pram, rects, o, lo); if (pen > S.eps) { qx += o[0] * (pen + S.eps); qz += o[1] * (pen + S.eps); continue } }
+    if (bx || bz) { pen = slSolidPush(qx + bx, qz + bz, S.pram, rects, o, lo, py, skipId); if (pen > S.eps) { qx += o[0] * (pen + S.eps); qz += o[1] * (pen + S.eps); continue } }
     break
   }
-  if (slColFree(qx, qz, r0, bx, bz, rects, lo) && slCellFree(cell, qx, qz, kerbOk, bodyTight)) { out[0] = qx; out[1] = qz; return out }
+  if (slColFree(qx, qz, r0, bx, bz, rects, lo, py, skipId) && slCellFree(cell, qx, qz, kerbOk, bodyTight, elev)) { out[0] = qx; out[1] = qz; return out }
   for (let d = S.search[0]; d <= S.search[1]; d += S.search[0]) for (let k = 0; k < 16; k++) {
     const a = (k / 16 + (d * 7 % 1)) * 6.283185, nx = x + Math.sin(a) * d, nz = z + Math.cos(a) * d
-    if (slColFree(nx, nz, r0, bx, bz, rects, lo) && slCellFree(cell, nx, nz, kerbOk, bodyTight)) { out[0] = nx; out[1] = nz; return out }
+    if (slColFree(nx, nz, r0, bx, bz, rects, lo, py, skipId) && slCellFree(cell, nx, nz, kerbOk, bodyTight, elev)) { out[0] = nx; out[1] = nz; return out }
   }
   out[0] = qx; out[1] = qz; return out
 }
-function slBlockNormal(cell, x, z, out) {
+function slBlockNormal(cell, x, z, out, elev = null) {
+  if (elev) {
+    let best = 1e9
+    for (const r of elev) {
+      const cx = clamp(x, r[0], r[2]), cz = clamp(z, r[1], r[3]), dx = cx - x, dz = cz - z, d2 = dx * dx + dz * dz
+      if (d2 > 1e-12 && d2 < best) { const d = Math.sqrt(d2); best = d2; out[0] = dx / d; out[1] = dz / d }
+    }
+    return best < 1e9
+  }
   let best = 1e9
   if (cell?.rings) for (const g of cell.rings) {
     const b = g.body, pad = SL_CLEAR.r
@@ -46884,10 +46942,12 @@ function slAvoidPrep(e, cell, frame) {
   const st = slState, ag = e.ag, p = e.p, S = SL_SOLID, B = S.bucket
   if (e.prepF === frame && e.prepId === ag.id && e.prepSt === st) return
   e.prepF = frame; e.prepId = ag.id; e.prepSt = st
+  e.elev = ag.elev || null
   e.cell = cell?.rings ? cell : null
-  e.sit = (ag.kind === SL_K.idle && p.clip === 'sit') || (!!ag.storyFolk && !p.rec) || !!ag.carrier || !!ag.elev || (p.y || 0) > 0.2 || ag.venue === 'prison'
+  e.sit = (ag.kind === SL_K.idle && p.clip === 'sit') || (!!ag.storyFolk && !p.rec) || !!ag.carrier || ag.venue === 'prison'
   e.r0 = ag.kind === SL_K.stray ? S.dog : ag.kind === SL_K.cyclist ? S.bike : S.r
-  if (e.sit) { e.rects = SL_EMPTY; e.lo = false; e.kerb0 = true; return }
+  if (e.sit) { e.rects = SL_EMPTY; e.lo = false; e.kerb0 = true; e.bodyT = false; return }
+  if (e.elev || Math.abs(p.y || 0) > 0.2) { e.cell = null; e.rects = SL_EMPTY; e.lo = true; e.kerb0 = true; e.bodyT = false; return }
   const wx = ag._pf === frame - 1 ? ag._px : p.x, wz = ag._pf === frame - 1 ? ag._pz : p.z
   const bi = Math.floor(wx / B), bj = Math.floor(wz / B)
   let rl = ag._cbL
@@ -46932,12 +46992,12 @@ function slAvoidList(ag, p, base) {
 }
 function slSepStep(m, ux, uz, want) {
   if (m.sit || want <= 1e-4) return 0
-  const ag = m.ag, p = m.p, pram = ag.kind === SL_K.pram && !(typeof slPramGone === 'function' && slPramGone(ag, slNow()))
+  const ag = m.ag, p = m.p, py = p.y || 0, skipId = ag.id, pram = ag.kind === SL_K.pram && !(typeof slPramGone === 'function' && slPramGone(ag, slNow()))
   const bx = pram ? Math.sin(p.yaw) * STREET.pramBack : 0, bz = pram ? Math.cos(p.yaw) * STREET.pramBack : 0
-  const rects = m.rects || SL_EMPTY, lo = m.lo, cell = m.cell, kerbOk = m.kerb0, bodyT = m.bodyT
+  const rects = m.rects || SL_EMPTY, lo = m.lo, cell = m.cell, kerbOk = m.kerb0, bodyT = m.bodyT, elev = m.elev
   for (const f of [1, 0.5, 0.25]) {
     const h = want * f, nx = p.x + ux * h, nz = p.z + uz * h
-    if (slColFree(nx, nz, m.r0 || 0.3, bx, bz, rects, lo) && slCellFree(cell, nx, nz, kerbOk, bodyT)) return h
+    if (slColFree(nx, nz, m.r0 || 0.3, bx, bz, rects, lo, py, skipId) && slCellFree(cell, nx, nz, kerbOk, bodyT, elev)) return h
   }
   return 0
 }
@@ -47015,11 +47075,11 @@ function slAvoidCollide(frame, dt) {
     const pram = ag.kind === SL_K.pram && !(typeof slPramGone === 'function' && slPramGone(ag, slNow())), r0 = e.r0
     const bx = pram ? Math.sin(p.yaw) * STREET.pramBack : 0, bz = pram ? Math.cos(p.yaw) * STREET.pramBack : 0
     const hasPrev = ag._pf === frame - 1 && (e.bx - ag._pbx) * (e.bx - ag._pbx) + (e.bz - ag._pbz) * (e.bz - ag._pbz) < 25
-    const rects = e.rects, lo = e.lo, cell = e.cell, kerbOk = !cell || e.kerb0, bodyT = e.bodyT
+    const rects = e.rects, lo = e.lo, cell = e.cell, kerbOk = !cell || e.kerb0, bodyT = e.bodyT, elev = e.elev, py = p.y || 0, skipId = ag.id
     let x = p.x, z = p.z
     if (!hasPrev) {
-      if (!slColFree(x, z, r0, bx, bz, rects, lo) || ((x !== e.bx || z !== e.bz) && !slCellFree(cell, x, z, kerbOk, bodyT))) {
-        slColOut(x, z, r0, bx, bz, rects, cell, kerbOk, lo, slOutTmp, bodyT)
+      if (!slColFree(x, z, r0, bx, bz, rects, lo, py, skipId) || ((x !== e.bx || z !== e.bz) && !slCellFree(cell, x, z, kerbOk, bodyT, elev))) {
+        slColOut(x, z, r0, bx, bz, rects, cell, kerbOk, lo, slOutTmp, bodyT, py, skipId, elev)
         x = slOutTmp[0]; z = slOutTmp[1]
       }
       ag._side = 0; ag._still = 0; ag._pyaw = p.yaw
@@ -47029,21 +47089,21 @@ function slAvoidCollide(frame, dt) {
       const k = L > maxD ? maxD / L : 1, nx = px + dx * k, nz = pz + dz * k
       const onBase = nx === e.bx && nz === e.bz
       let colOk = false
-      if (slColFree(nx, nz, r0, bx, bz, rects, lo) && (onBase || slCellFree(cell, nx, nz, kerbOk, bodyT))) {
+      if (slColFree(nx, nz, r0, bx, bz, rects, lo, py, skipId) && (onBase || slCellFree(cell, nx, nz, kerbOk, bodyT, elev))) {
         x = nx; z = nz; colOk = true
-        if (ag._side && k === 1 && (onBase || slColFree(e.bx, e.bz, r0, bx, bz, rects, lo))) ag._side = 0
+        if (ag._side && k === 1 && (onBase || slColFree(e.bx, e.bz, r0, bx, bz, rects, lo, py, skipId))) ag._side = 0
       } else {
         x = px; z = pz
-        let p1 = slSolidPush(nx, nz, r0, rects, slPushTmp, lo), ux = slPushTmp[0], uz = slPushTmp[1], wallHit = false
-        if (pram) { const p2 = slSolidPush(nx + bx, nz + bz, S.pram, rects, slPushTmp2, lo); if (p2 > p1) { p1 = p2; ux = slPushTmp2[0]; uz = slPushTmp2[1] } }
-        if (p1 <= S.eps) { wallHit = true; if (slBlockNormal(cell, nx, nz, slPushTmp)) { ux = slPushTmp[0]; uz = slPushTmp[1] } else if (L > 1e-6) { ux = -dx / L; uz = -dz / L } else { ux = 1; uz = 0 } }
+        let p1 = slSolidPush(nx, nz, r0, rects, slPushTmp, lo, py, skipId), ux = slPushTmp[0], uz = slPushTmp[1], wallHit = false
+        if (pram) { const p2 = slSolidPush(nx + bx, nz + bz, S.pram, rects, slPushTmp2, lo, py, skipId); if (p2 > p1) { p1 = p2; ux = slPushTmp2[0]; uz = slPushTmp2[1] } }
+        if (p1 <= S.eps) { wallHit = true; if (slBlockNormal(cell, nx, nz, slPushTmp, elev)) { ux = slPushTmp[0]; uz = slPushTmp[1] } else if (L > 1e-6) { ux = -dx / L; uz = -dz / L } else { ux = 1; uz = 0 } }
         const tx_ = -uz, tz_ = ux
         if (!wallHit && !ag._side) {
           const openS = sgn => {
             const sx1 = px + tx_ * sgn * 0.85, sz1 = pz + tz_ * sgn * 0.85
-            if (slColFree(sx1, sz1, r0, bx, bz, rects, lo) && slCellFree(cell, sx1, sz1, kerbOk, bodyT)) return true
+            if (slColFree(sx1, sz1, r0, bx, bz, rects, lo, py, skipId) && slCellFree(cell, sx1, sz1, kerbOk, bodyT, elev)) return true
             const sx2 = px + (tx_ * sgn * 0.75 + ux * 0.55) * 0.7, sz2 = pz + (tz_ * sgn * 0.75 + uz * 0.55) * 0.7
-            return slColFree(sx2, sz2, r0, bx, bz, rects, lo) && slCellFree(cell, sx2, sz2, kerbOk, bodyT)
+            return slColFree(sx2, sz2, r0, bx, bz, rects, lo, py, skipId) && slCellFree(cell, sx2, sz2, kerbOk, bodyT, elev)
           }
           const oP = openS(1), oM = openS(-1)
           if (oP !== oM) ag._side = oP ? 1 : -1
@@ -47063,7 +47123,7 @@ function slAvoidCollide(frame, dt) {
             for (const sc of [1, 0.55, 0.25]) {
               if (pass === 1 && sc < 0.5) continue
               const mx = px + dirX * sd * sc, mz = pz + dirZ * sd * sc
-              if (slColFree(mx, mz, r0, bx, bz, rects, lo) && slCellFree(cell, mx, mz, kerbOk, bodyT)) {
+              if (slColFree(mx, mz, r0, bx, bz, rects, lo, py, skipId) && slCellFree(cell, mx, mz, kerbOk, bodyT, elev)) {
                 x = mx; z = mz; moved = true; colOk = true; if (!wallHit && pass === 1) ag._side = sgn; break
               }
             }
@@ -47071,26 +47131,26 @@ function slAvoidCollide(frame, dt) {
           }
         }
         if (!moved) {
-          if (Math.abs(nx - px) > 1e-5 && slColFree(nx, pz, r0, bx, bz, rects, lo) && slCellFree(cell, nx, pz, kerbOk, bodyT)) { x = nx; colOk = true }
-          else if (Math.abs(nz - pz) > 1e-5 && slColFree(px, nz, r0, bx, bz, rects, lo) && slCellFree(cell, px, nz, kerbOk, bodyT)) { z = nz; colOk = true }
+          if (Math.abs(nx - px) > 1e-5 && slColFree(nx, pz, r0, bx, bz, rects, lo, py, skipId) && slCellFree(cell, nx, pz, kerbOk, bodyT, elev)) { x = nx; colOk = true }
+          else if (Math.abs(nz - pz) > 1e-5 && slColFree(px, nz, r0, bx, bz, rects, lo, py, skipId) && slCellFree(cell, px, nz, kerbOk, bodyT, elev)) { z = nz; colOk = true }
           else ag._side = 0
         }
       }
-      if (!colOk && !slColFree(x, z, r0, bx, bz, rects, lo)) {
-        slColOut(x, z, r0, bx, bz, rects, cell, kerbOk, lo, slOutTmp, bodyT)
+      if (!colOk && !slColFree(x, z, r0, bx, bz, rects, lo, py, skipId)) {
+        slColOut(x, z, r0, bx, bz, rects, cell, kerbOk, lo, slOutTmp, bodyT, py, skipId, elev)
         const ox = slOutTmp[0], oz = slOutTmp[1], dm = Math.hypot(ox - px, oz - pz)
         if (dm <= maxD) { x = ox; z = oz }
         else {
           const cx = px + (ox - px) * (maxD / dm), cz = pz + (oz - pz) * (maxD / dm)
-          if (slColFree(cx, cz, r0, bx, bz, rects, lo) && slCellFree(cell, cx, cz, kerbOk, bodyT)) { x = cx; z = cz } else { x = ox; z = oz }
+          if (slColFree(cx, cz, r0, bx, bz, rects, lo, py, skipId) && slCellFree(cell, cx, cz, kerbOk, bodyT, elev)) { x = cx; z = cz } else { x = ox; z = oz }
         }
       }
       const qx = px - ag._pbx, qz = pz - ag._pbz, ox0 = x - e.bx, oz0 = z - e.bz, q2 = qx * qx + qz * qz
       if (q2 > 0.0025 && ox0 * ox0 + oz0 * oz0 > 0.0022 && ox0 * qx + oz0 * qz < 0) {
         const dot = (ox0 * qx + oz0 * qz) / q2 * 1.02, cx = e.bx + ox0 - dot * qx, cz = e.bz + oz0 - dot * qz
-        if (Math.hypot(cx - px, cz - pz) <= maxD && slColFree(cx, cz, r0, bx, bz, rects, lo) && slCellFree(cell, cx, cz, kerbOk, bodyT)) { x = cx; z = cz }
-        else if (Math.hypot(e.bx - px, e.bz - pz) <= maxD && slColFree(e.bx, e.bz, r0, bx, bz, rects, lo) && slCellFree(cell, e.bx, e.bz, kerbOk, bodyT)) { x = e.bx; z = e.bz }
-        else if ((px - e.bx) * qx + (pz - e.bz) * qz >= 0 && slColFree(px, pz, r0, bx, bz, rects, lo)) { x = px; z = pz }
+        if (Math.hypot(cx - px, cz - pz) <= maxD && slColFree(cx, cz, r0, bx, bz, rects, lo, py, skipId) && slCellFree(cell, cx, cz, kerbOk, bodyT, elev)) { x = cx; z = cz }
+        else if (Math.hypot(e.bx - px, e.bz - pz) <= maxD && slColFree(e.bx, e.bz, r0, bx, bz, rects, lo, py, skipId) && slCellFree(cell, e.bx, e.bz, kerbOk, bodyT, elev)) { x = e.bx; z = e.bz }
+        else if ((px - e.bx) * qx + (pz - e.bz) * qz >= 0 && slColFree(px, pz, r0, bx, bz, rects, lo, py, skipId)) { x = px; z = pz }
       }
       const mvx = x - px, mvz = z - pz, mv = Math.hypot(mvx, mvz)
       if ((p.v || 0) > 0.2) {
@@ -47102,7 +47162,7 @@ function slAvoidCollide(frame, dt) {
           if (Math.hypot(x - e.bx, z - e.bz) > 0.08 && mv > 0.35 * h) {
             const wy = Math.atan2(mvx, mvz), prevY = ag._pyaw ?? p.yaw, dy = slWrap(wy - prevY), lim = 4.5 * h
             const ny = slWrap(prevY + (Math.abs(dy) > lim ? Math.sign(dy) * lim : dy))
-            if (!pram || slColFree(x, z, r0, Math.sin(ny) * STREET.pramBack, Math.cos(ny) * STREET.pramBack, rects, lo)) p.yaw = ny
+            if (!pram || slColFree(x, z, r0, Math.sin(ny) * STREET.pramBack, Math.cos(ny) * STREET.pramBack, rects, lo, py, skipId)) p.yaw = ny
           }
         }
       } else ag._still = 0
@@ -47203,9 +47263,10 @@ function slNudge(ag, p, pushers, cell, dt) {
   const dg = !pram && av && av.dogF === st.frame && av.f === st.frame, two = pram || dg, aIdle = !(pv > SL_AVOID.still_v)
   const bx = pram ? Math.sin(p.yaw) * STREET.pramBack : dg ? av.dogX : 0, bz = pram ? Math.cos(p.yaw) * STREET.pramBack : dg ? av.dogZ : 0, bl = Math.hypot(bx, bz)
   let tx = ox, tz = oz, near = false, car = false, prop = false, fast = 0, hum = false, kb = -1
-  const sBlk = (x, z) => av && av.rects && !av.sit && !slColFree(x, z, av.r0, pram ? bx : 0, pram ? bz : 0, av.rects, av.lo)
+  const py0 = p.y || 0
+  const sBlk = (x, z) => av && av.rects && !av.sit && !slColFree(x, z, av.r0, pram ? bx : 0, pram ? bz : 0, av.rects, av.lo, py0, ag.id)
   const wBlk = (x, z) => slInBody(cell, x, z) || sBlk(x, z)
-  const blk = (x, z) => ag.elev ? !ag.elev.some(r => x >= r[0] && x <= r[2] && z >= r[1] && z <= r[3]) : wBlk(x, z) || kb !== 0 && (kb < 0 && (kb = slKerbHit(cell, p.x, p.z) ? 0 : 1), kb === 1) && slKerbHit(cell, x, z)
+  const blk = (x, z) => ag.elev ? (!ag.elev.some(r => x >= r[0] && x <= r[2] && z >= r[1] && z <= r[3]) || sBlk(x, z)) : (Math.abs(py0) > 0.2 ? sBlk(x, z) : wBlk(x, z) || kb !== 0 && (kb < 0 && (kb = slKerbHit(cell, p.x, p.z) ? 0 : 1), kb === 1) && slKerbHit(cell, x, z))
   for (const c of pushers) {
     if (c.veh && ag.kind === SL_K.cyclist) continue
     const dx = qx + (c.ped ? tx - ox : 0) - c.x, dz = qz + (c.ped ? tz - oz : 0) - c.z
@@ -58018,7 +58079,7 @@ function faceFire(f, at) {
   if (f[11] !== 1) { c.faceShotAt = at; c.faceShotGun = f[6] }
 }
 function faceHeld(id, c) {
-  return (c.grab | 0) > 0 || !!seatOf(c) || c.web > 0 || diving(c) || !!flightOf(c) || objs.some(o => o.heldBy === id)
+  return (c.grab | 0) > 0 || c.grabBy !== undefined || !!partsHeld(c) || partsHoldsDrawn.has(id) || c.parts?.act > 0 || !!seatOf(c) || c.web > 0 || diving(c) || !!flightOf(c) || objs.some(o => o.heldBy === id)
 }
 function punchTurning(c, all) {
   const G = GUNS[c.gun]
