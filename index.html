@@ -1756,7 +1756,7 @@ function boatHalf(S, z) {
   if (S.counter && s > S.counter) return b * Math.sqrt(Math.max(0, 1 - ((s - S.counter) / (1 - S.counter)) ** 2))
   return s < S.bow ? b * Math.sin(Math.PI / 2 * s / S.bow) : b * (1 - (1 - S.transom) * ((s - S.bow) / (1 - S.bow)) ** 2)
 }
-function boatHull(S) {
+function boatHull(S, withDeck = !S.deck?.length || !!S.round || S === BOAT_SHAPES.Barge) {
   const pts = [], n = S.round ? 16 : 10
   for (let i = 0; i <= n; i++) {
     const z = -S.l / 2 + S.l * i / n, h = boatHalf(S, z), s = i / n, sheer = S.sweep ? S.d + S.sweep * (1 - s) ** 1.6 : S.d + 0.06 * S.d * Math.max(0, 1 - i / 3)
@@ -1772,7 +1772,7 @@ function boatHull(S) {
     pts.push([-h, sheer, z], [h, sheer, z], [-h * 0.92, up(S.vee), z], [h * 0.92, up(S.vee), z])
     if (i > 0) pts.push([0, up(0), z])
   }
-  for (const [x0, y0, z0, x1, y1, z1] of S.deck) for (const x of [x0, x1]) for (const y of [y0, y1]) for (const z of [z0, z1]) pts.push([x, y, z])
+  if (withDeck) for (const [x0, y0, z0, x1, y1, z1] of S.deck) for (const x of [x0, x1]) for (const y of [y0, y1]) for (const z of [z0, z1]) pts.push([x, y, z])
   return pts
 }
 function boatProbes(S) {
@@ -19663,6 +19663,7 @@ function hijackOf(c, o, i) {
   return !i && o.riders[0] === undefined && !o.crew ? 1 : 0
 }
 function sit(c, o, i) {
+  if (!c.bot && !i && o.K?.boat && boatContested(o)) { if (isHost && o.crew) boatCrewWake(o, c); return }
   const jack = isHost ? hijackOf(c, o, i) : 0
   if (isHost && o.traffic) trafficDetach(o)
   o.riders[i] = c.id; c.seat = [o, i]
@@ -48978,7 +48979,7 @@ function squadRemove(o) {
   if (pi >= 0) epPlanes.splice(pi, 1)
   if (o.squadKind === 'plane') { const pv = planeViews.get(o.id); if (pv) { pv.root.removeFromParent(); planeViews.delete(o.id) } }
   o.ep = null; o.aiIn = null
-  if (o.squadKind === 'launch') GAME.boats?.cancel?.(o.id)
+  if (o.K?.boat) boatRetire(o)
   for (const id of o.riders || []) { const e = id !== undefined && players.get(id); if (e?.bot?.enforcer) enforcerDrop(e) }
   trafficDetach(o, false)
   const idx = objs.indexOf(o); if (idx >= 0) { dropObject(o); objs.splice(idx, 1) }
@@ -51542,13 +51543,93 @@ function boatDeckPose(o) {
   const fw = rotq([q.x(), q.y(), q.z(), q.w()], [0, 0, -1])
   return { x: p.x(), y: p.y(), z: p.z(), yaw: Math.atan2(-fw[0], -fw[2]), vx: v.x(), vy: v.y(), vz: v.z(), w: w.y() }
 }
+function boatCarrierVol(S, H) {
+  const top = Math.max(S.d, ...S.deck.map(d => Math.max(d[1], d[4]))), y0 = Math.min(S.d - 0.15, S.draft + 0.25), y1 = top + 3.2
+  return [[-H.at[0], (y0 + y1) / 2 - H.at[1], -H.at[2], S.b / 2 + 0.3, (y1 - y0) / 2, S.l / 2 + 0.3]]
+}
+const boatTopY = (S, z) => S.d + (S.sweep || 0.06 * S.d) * (1 - clamp((z + S.l / 2) / S.l, 0, 1))
+function boatHullPose(o) {
+  if (!o.body) return [o.x, o.y, o.z, o.q]
+  const tr = o.body.getWorldTransform(), p = tr.getOrigin(), r = tr.getRotation()
+  return [p.x(), p.y(), p.z(), [r.x(), r.y(), r.z(), r.w()]]
+}
+function boatHullLocal(o, H, x, y, z) {
+  const [ox, oy, oz, q] = boatHullPose(o), v = rotq([-q[0], -q[1], -q[2], q[3]], [x - ox, y - oy, z - oz])
+  return [v[0] + H.at[0], v[1] + H.at[1], v[2] + H.at[2]]
+}
+function boatHullWorld(o, H, hx, hy, hz) {
+  const [ox, oy, oz, q] = boatHullPose(o), v = rotq(q, [hx - H.at[0], hy - H.at[1], hz - H.at[2]])
+  return [ox + v[0], oy + v[1], oz + v[2]]
+}
+function boatCorpseClean(cid) {
+  for (let i = botCorpses.length - 1; i >= 0; i--) {
+    const e = botCorpses[i]
+    if (e.ck?.[0] !== cid) continue
+    botCorpses.splice(i, 1); botCorpseByKey.delete(e.k)
+    const rec = botCorpseAv.get(e.k)
+    if (rec) { disposeAvatarObj(rec.a); botCorpseAv.delete(e.k) }
+  }
+}
+function boatCabinPush(o, list) {
+  const S = BOAT_SHAPES[o.K.model || o.K.name], H = S?.deck?.length && !S.round && S !== BOAT_SHAPES.Barge && !boatSunk(o) ? hullOf(o.K) : null
+  if (!H || !list?.length) return
+  let P = null
+  for (const c of list) {
+    if (!c?.body || c.dead > 0 || seatOf(c) || c.grabBy !== undefined || Math.abs(c.x - o.x) > S.l || Math.abs(c.z - o.z) > S.l) continue
+    let [hx, hy, hz] = boatHullLocal(o, H, c.x, c.y, c.z), moved = false, roof = false
+    for (const [x0, y0, z0, x1, y1, z1] of S.deck) {
+      if (y1 - S.d <= 0.6) continue
+      const feet = hy - c.h - c.r, top = hy + c.h + c.r
+      if (feet >= y1 + 0.05 || top <= y0 + 0.05) continue
+      const ox0 = hx - (x0 - c.r), ox1 = x1 + c.r - hx, oz0 = hz - (z0 - c.r), oz1 = z1 + c.r - hz
+      if (ox0 <= 0 || ox1 <= 0 || oz0 <= 0 || oz1 <= 0) continue
+      if (feet >= y1 - 0.32 && (c.vy || 0) <= 0.6) { hy = y1 + c.h + c.r; roof = moved = true; continue }
+      const m = Math.min(ox0, ox1, oz0, oz1)
+      if (m === ox0) hx = x0 - c.r; else if (m === ox1) hx = x1 + c.r; else if (m === oz0) hz = z0 - c.r; else hz = z1 + c.r
+      moved = true
+    }
+    if (!moved) continue
+    P ||= boatDeckPose(o)
+    const w = boatHullWorld(o, H, hx, hy, hz), v = c.body.getLinearVelocity()
+    c.x = w[0]; c.y = w[1]; c.z = w[2]
+    const vy = roof ? Math.max(v.y(), P.vy) : v.y()
+    if (roof) { c.grounded = true; c.vy = vy }
+    teleportBody(c.body, c.x, c.y, c.z, null, [v.x(), vy, v.z()])
+  }
+}
+function boatSwimBoard(o, list, inputFor) {
+  const S = BOAT_SHAPES[o.K.model || o.K.name], H = S && !S.round && S.d - S.draft <= 2.4 && !boatSunk(o) ? hullOf(o.K) : null
+  if (!H || !list?.length || !inputFor) return
+  let P = null
+  for (const c of list) {
+    if (!c?.body || c.bot || c.dead > 0 || !(c.water > 0) || seatOf(c) || c.grabBy !== undefined) continue
+    if (!inputFor(c)?.j || Math.abs(c.x - o.x) > S.l || Math.abs(c.z - o.z) > S.l) continue
+    const [hx, , hz] = boatHullLocal(o, H, c.x, c.y, c.z)
+    if (Math.abs(hz) > S.l / 2 + 1.1) continue
+    const hw = boatHalf(S, clamp(hz, -S.l / 2, S.l / 2))
+    if (Math.abs(hx) > hw + c.r + 1.1) continue
+    const zMin = S.sweep ? -0.35 + c.r : -(S.l / 2 - c.r - 0.18), zMax = S.l / 2 - c.r - 0.18
+    let tz = clamp(hz, zMin, zMax)
+    for (const [x0, , z0, x1, y1, z1] of S.deck) {
+      if (y1 - S.d <= 0.6 || tz <= z0 - c.r || tz >= z1 + c.r || Math.abs(hx) >= x1 + c.r) continue
+      tz = Math.abs(tz - z1) <= Math.abs(tz - z0) ? Math.min(zMax, z1 + c.r + 0.12) : Math.max(zMin, z0 - c.r - 0.12)
+    }
+    const limX = Math.max(0.12, boatHalf(S, clamp(tz, -S.l / 2, S.l / 2)) - c.r - 0.08), tx = clamp(hx, -limX, limX)
+    P ||= boatDeckPose(o)
+    const w = boatHullWorld(o, H, tx, boatTopY(S, tz) + c.h + c.r + 0.06, tz), cv = carrierPointV(P, w[0], w[2])
+    c.water = 0; c.grounded = true; c.springT = c.airT = 0; c.jAir = c.jLock = true; c.jUsed = true
+    c.useT = Math.max(c.useT || 0, 0.15); c.warp = (c.warp || 0) + 1
+    restoreChar(c, w[0], w[1], w[2], cv[0], cv[1] + 0.35, cv[2])
+    if (isHost && o.crew && !o.crew.hot) boatCrewWake(o, c)
+  }
+}
 function boatCarry(o) {
   const id = 'zboat:' + o.id
   if (carriers.has(id)) return
-  const S = BOAT_SHAPES[o.K.model || o.K.name]
-  if (!S) return
-  const top = Math.max(S.d, ...S.deck.map(d => Math.max(d[1], d[4]))), hy = (top + 3.5) / 2
-  carrierAdd({ id, pose: () => boatDeckPose(o), volume: [[0, hy - 1, 0, S.b / 2 + 0.4, hy, S.l / 2 + 0.4]], parts: [], radius: S.l / 2 + 6, boat: o.id })
+  const S = BOAT_SHAPES[o.K.model || o.K.name], H = hullOf(o.K)
+  if (!S || !H) return
+  const k = carrierAdd({ id, pose: () => boatDeckPose(o), volume: boatCarrierVol(S, H), parts: [], radius: S.l / 2 + 6, boat: o.id })
+  carrierLoad(k)
 }
 const boatTrisCache = new Map()
 function boatDeckTris(K) {
@@ -51583,32 +51664,35 @@ function boatTrackPose(id, t) {
 function boatCarryTracks() {
   const live = new Set()
   for (const [id, tr] of objTracks) {
-    const K = OBJECTS[tr[tr.length - 1]?.p[0]]
-    if (!K || !K.boat || !K.drive || !BOAT_SHAPES[K.model || K.name]) continue
+    const K = OBJECTS[tr[tr.length - 1]?.p[0]], S = K?.boat && BOAT_SHAPES[K.model || K.name]
+    if (!S || boatSunk({ K, floodT: boatFloods.get(id) })) continue
     const cid = 'zboat:' + id
     live.add(cid)
     if (carriers.has(cid)) continue
-    const S = BOAT_SHAPES[K.model || K.name], top = Math.max(S.d, ...S.deck.map(d => Math.max(d[1], d[4]))), hy = (top + 3.5) / 2, H = hullOf(K)
-    carrierAdd({ id: cid, pose: t => boatTrackPose(id, t) || { x: 0, y: -999, z: 0, yaw: 0, vx: 0, vy: 0, vz: 0, w: 0 }, volume: [[-H.at[0], hy - 1 - H.at[1], -H.at[2], S.b / 2 + 0.4, hy, S.l / 2 + 0.4]], parts: [{ tris: boatDeckTris(K) }], radius: S.l / 2 + 6, boat: id })
+    const H = hullOf(K)
+    carrierAdd({ id: cid, pose: t => boatTrackPose(id, t) || { x: 0, y: -999, z: 0, yaw: 0, vx: 0, vy: 0, vz: 0, w: 0 }, volume: boatCarrierVol(S, H), parts: [{ tris: boatDeckTris(K) }], radius: S.l / 2 + 6, boat: id })
   }
-  for (const [cid, k] of [...carriers]) if (k.boat !== undefined && !live.has(cid)) carrierDel(cid)
+  for (const [cid, k] of [...carriers]) if (k.boat !== undefined && !live.has(cid)) { carrierDel(cid); boatCorpseClean(cid) }
 }
 function boatCarrySweep() {
   if (!isHost) return
-  const live = new Set(objs.filter(o => o.body && o.K.boat && o.K.drive).map(o => 'zboat:' + o.id))
-  for (const [id, k] of [...carriers]) if (k.boat !== undefined && !live.has(id)) carrierDel(id)
+  const live = new Set(objs.filter(o => o.body && o.K.boat && !boatSunk(o)).map(o => 'zboat:' + o.id))
+  for (const [id, k] of [...carriers]) if (k.boat !== undefined && !live.has(id)) { carrierDel(id); boatCorpseClean(id) }
 }
 function waterTick(list, inputFor, dt) {
   if (!isHost) boatCarryTracks()
   const W = floatWater()
   if (!W?.at || !objs.length) return
   const t = carrierT
+  if (isHost) boatCrewClean(t)
   if (carrierTick % 60 === 7) boatCarrySweep()
   for (const o of objs) {
     if (!o.body || o.heldBy !== undefined || o.away) continue
     const F = floatOf(o.K)
     if (!F) continue
-    if (isHost && o.K.boat && o.K.drive) boatCarry(o)
+    if (o.K.boat) { if (isHost && !boatSunk(o)) boatCarry(o); boatSwimBoard(o, list, inputFor); boatCabinPush(o, list) }
+    if (isHost && o.K.boat && o.crew) boatCrewTick(o, dt, t)
+    if (isHost && o.V?.sail && !o.V.sail.dive && boatSunk(o)) o.riders.forEach((rid, i) => { const r = rid !== undefined && players.get(rid); if (r) leave(r, o, i) })
     const p = o.body.getWorldTransform().getOrigin(), at = W.at(p.x(), p.z(), floatRec)
     if (!at || p.y() - o.R > at.level + 2) { if (isHost && F.wet && o.floodT !== undefined) o.floodT = undefined; continue }
     if (isHost && o.floodT === undefined && o.K.boat && o.K.model && !o.K.drive) o.floodT = t
@@ -51625,7 +51709,6 @@ function waterTick(list, inputFor, dt) {
     }
     if (isHost && o.tow !== undefined) boatTow(o)
     if (isHost && o.V?.sail) boatHijackTick(o)
-    if (isHost && o.crew) boatCrewTick(o)
   }
 }
 function boatHold(o, dt) {
@@ -51823,12 +51906,188 @@ function boatHoled(o, lp) {
   if (o.floodT === undefined) o.floodT = carrierT || tickAt || now()
 }
 const BOAT_CREW = { hp: 60, share: 0.5 }
-const boatCrewNew = o => ({ hp: BOAT_CREW.hp, dead: false, was: o.hp })
+const BOATC = { near: 65, far: 130, swim: 28,
+  pools: [['thug', 'thug_guard', 'freak', 'brute_guard'], ['thug_guard', 'thug', 'thug_rush', 'freak']],
+  posts: { Tug: [[-0.85, 0, 2.7], [0.85, 0, 3.9]], 'Police launch': [[-0.55, 0, 1.9], [0.55, 0, 3.0]],
+    Speedboat: [[0, 0, 1.65]], 'River launch': [[0, 0, 1.65]], Rowboat: [[0, 0, 0.55]] },
+  altPost: { Speedboat: [0, 0, 0.25], 'River launch': [0, 0, 0.25], Rowboat: [0, 0, -0.55] } }
+const boatCrewGone = []
+const boatCrewNew = o => { if (o?.K?.boat) o.hadCrew = true; return { hp: BOAT_CREW.hp, dead: false, was: o.hp, ids: [], hot: false, spawned: false, deckSpawned: false, braked: false, cleared: false } }
+const boatCrewLive = C => C ? C.ids.map(id => players.get(id)).filter(c => c && !(c.dead > 0)) : []
+const boatEnemyRider = o => !!o?.riders?.some((id, i) => i > 0 && id !== undefined && (r => r?.bot && !(r.dead > 0))(players.get(id)))
+function boatCrewState(o) {
+  if (!o?.K?.boat || boatSunk(o) || !o.V) return 0
+  const C = o.crew
+  if (C?.hot) return boatCrewLive(C).length || boatEnemyRider(o) ? 3 : 0
+  if (C && !C.cleared && !C.spawned) return C.dead ? 2 : 1
+  if (boatEnemyRider(o)) return 3
+  if (!C || C.cleared) return 0
+  return boatCrewLive(C).length ? 3 : 0
+}
+function boatContested(o) {
+  const st = isHost ? boatCrewState(o) : (boatCrews.get(o.id) || 0)
+  return st === 1 || st === 3
+}
+function boatOnDeck(c, o) {
+  const S = BOAT_SHAPES[o.K.model || o.K.name], H = S && hullOf(o.K)
+  if (!S || !H) return false
+  const [hx, hy, hz] = boatHullLocal(o, H, c.x, c.y, c.z), feet = hy - c.h - c.r
+  const top = Math.max(boatTopY(S, hz), ...S.deck.map(d => d[4]))
+  return Math.abs(hx) <= S.b / 2 + 0.55 && Math.abs(hz) <= S.l / 2 + 0.55 && feet >= S.d - 0.55 && feet <= top + 0.55
+}
+function boatAboard(c, o) {
+  if (!c?.body || c.dead > 0 || c.water > 0) return false
+  if (seatOf(c)?.[0] === o || c.carryOn && c.carryId === 'zboat:' + o.id) return true
+  if (!c.bot && !c.grounded) return false
+  return boatOnDeck(c, o)
+}
+function boatCrewDropLater(id, T, wait) {
+  if (!boatCrewGone.some(e => e.id === id)) boatCrewGone.push({ id, at: T + wait * 1000, max: T + 65000 })
+}
+function boatCrewClean(T) {
+  if (!boatCrewGone.length) return
+  const all = [...players.values()]
+  for (let i = boatCrewGone.length - 1; i >= 0; i--) {
+    const g = boatCrewGone[i], c = players.get(g.id)
+    if (!c) { boatCrewGone.splice(i, 1); continue }
+    if (T < g.at || T < g.max && !(c.dead > 0) && botKeepNear(c, all, 35, 140)) continue
+    dropBot(c); boatCrewGone.splice(i, 1)
+    if (conns.size) pushRoster()
+  }
+}
+function boatCrewSpawn(o, T = carrierT || tickAt || now(), full = true, by = null) {
+  const C = o.crew, S = BOAT_SHAPES[o.K.model || o.K.name], H = hullOf(o.K)
+  if (!C || C.dead || C.spawned || !full && C.deckSpawned || !o.V?.sail || !S || !H || boatSunk(o)) return false
+  const raw = BOATC.posts[o.K.name] || [[0, 0, Math.min(1.5, S.l * 0.2)]]
+  if (!full && raw.length < 2) return false
+  boatCarry(o)
+  const P = boatDeckPose(o)
+  let list
+  if (!full) list = [[raw[1], 1]]
+  else if (C.deckSpawned) list = boatEnemyRider(o) ? [] : [[raw[0], 0]]
+  else {
+    const use = boatEnemyRider(o) && raw.length > 1 ? raw.slice(0, 1) : raw
+    list = use.map((p, n) => [p, n])
+  }
+  const alt = BOATC.altPost[o.K.name]
+  let added = false
+  for (let [post, n] of list) {
+    if (by && alt && list.length === 1) {
+      const a0 = boatHullWorld(o, H, post[0], post[1] || boatTopY(S, post[2]), post[2])
+      const a1 = boatHullWorld(o, H, alt[0], alt[1] || boatTopY(S, alt[2]), alt[2])
+      if (Math.hypot(a0[0] - by.x, a0[2] - by.z) < 1.35 && Math.hypot(a1[0] - by.x, a1[2] - by.z) > Math.hypot(a0[0] - by.x, a0[2] - by.z)) post = alt
+    }
+    const pool = BOATC.pools[n % BOATC.pools.length]
+    let row
+    for (const nm of pool) { row = HAUNT_ROWS[nm]?.find(r => !players.has(BOT_ID0 + r)); if (row !== undefined) break }
+    if (row === undefined) continue
+    const py = post[1] || boatTopY(S, post[2]), [wx, wy, wz] = boatHullWorld(o, H, post[0], py, post[2])
+    const face = by ? Math.atan2(-(by.x - wx), -(by.z - wz)) : P.yaw
+    ENFORCER_AT = [wx, wy + 0.9, wz, face]
+    const ok = addBot(row)
+    ENFORCER_AT = null
+    if (!ok) continue
+    const c = players.get(BOT_ID0 + row), cv = carrierPointV(P, wx, wz)
+    c.prot = 0
+    c.bot = { ...c.bot, atk: ['Jab', 'Cross', 'Hook', 'Overhand'], far: undefined, hurl: undefined, role: n ? 'guard' : undefined, jumpy: 0 }
+    c.gun = gunNamed('Jab')
+    c.yaw = face
+    c.warp = (c.warp || 0) + 1
+    restoreChar(c, wx, wy + c.h + c.r + 0.04, wz, cv[0], cv[1], cv[2])
+    c.grounded = true
+    if (!full) c.still = { mode: 'stand', yaw: P.yaw, hp: c.hp }
+    Object.assign(c.ai, { pin: !full, passive: !full, lurk: 0, yaw: face, boatCrew: o.id, boatPost: post, hp0: c.hp })
+    C.ids.push(c.id); added = true
+  }
+  if (!full) C.deckSpawned = added
+  else if (C.ids.length || boatEnemyRider(o)) C.spawned = true
+  if (added && conns.size) pushRoster()
+  return added
+}
+function boatCrewUnseatGunner(o) {
+  const S = BOAT_SHAPES[o.K.model || o.K.name], H = hullOf(o.K)
+  if (!S || !H) return
+  o.squadGunnerWait = false
+  for (let i = 1; i < (o.riders?.length || 0); i++) {
+    const g = o.riders[i] !== undefined && players.get(o.riders[i])
+    if (!g?.bot || g.dead > 0) continue
+    leave(g, o, i)
+    const P = boatDeckPose(o), gz = S.l < 7 ? 0.35 : Math.min(2.6, S.l * 0.25), [wx, wy, wz] = boatHullWorld(o, H, 0.35, boatTopY(S, gz), gz)
+    const cv = carrierPointV(P, wx, wz)
+    g.bot = { ...g.bot, atk: ['Jab', 'Cross', 'Hook', 'Overhand'], far: undefined, hurl: undefined, jumpy: 0 }
+    g.gun = gunNamed('Jab')
+    restoreChar(g, wx, wy + g.h + g.r + 0.04, wz, cv[0], cv[1], cv[2])
+    g.grounded = true
+    if (o.crew && !o.crew.ids.includes(g.id)) o.crew.ids.push(g.id)
+  }
+}
+function boatCrewWake(o, by = null) {
+  const C = o.crew
+  if (!isHost || !C || C.dead) return
+  C.hot = true
+  o.boatAI = null
+  if (!C.braked && o.body) {
+    C.braked = true
+    const v = o.body.getLinearVelocity()
+    velVec.setValue(v.x() * 0.2, v.y(), v.z() * 0.2); o.body.setLinearVelocity(velVec)
+  }
+  boatCrewUnseatGunner(o)
+  if (!C.spawned) boatCrewSpawn(o, carrierT || tickAt || now(), true, by)
+  for (const c of boatCrewLive(C)) {
+    c.still = undefined
+    Object.assign(c.ai, { passive: false, lurk: 0, ...(by && !by.bot ? { tgt: by.id, hunt: by.id } : {}) })
+  }
+}
+function boatCrewKeepDeck(o, S, H, P, c, tgt) {
+  if (!c.body || c.dead > 0 || c.knT > 0 || c.punted || c.grabBy !== undefined || c.water > 0) return
+  const v = c.body.getLinearVelocity(), cv = carrierPointV(P, c.x, c.z)
+  const s = Math.sin(P.yaw), k = Math.cos(P.yaw), rvx = v.x() - cv[0], rvz = v.z() - cv[2]
+  let vx = k * rvx - s * rvz, vz = s * rvx + k * rvz
+  let [hx, hy, hz] = boatHullLocal(o, H, c.x, c.y, c.z)
+  const topY = boatTopY(S, hz), feet = hy - c.h - c.r
+  if (tgt && feet < topY + 0.6) {
+    const [, , thz] = boatHullLocal(o, H, tgt.x, tgt.y, tgt.z)
+    for (const [x0, , z0, x1, y1, z1] of S.deck) {
+      if (y1 <= S.d + 0.6 || S.b / 2 - x1 < 0.42) continue
+      const between = hz > z1 - 0.25 && thz < z1 || hz < z0 + 0.25 && thz > z0
+      if (between && Math.abs(hx) < x1 + c.r * 0.7) {
+        const side = hx >= 0 ? 1 : -1, sp = (c.speed || 6) * 0.85
+        vx = side * sp; vz = Math.sign(thz - hz) * sp * 0.35
+      } else if (hz > z0 - 0.3 && hz < z1 + 0.3 && Math.abs(hx) < x1 + c.r * 0.5) {
+        vx = (hx >= 0 ? 1 : -1) * (c.speed || 6) * 0.8
+      }
+    }
+  }
+  const zMin = S.sweep ? -0.4 + c.r : -(S.l / 2 - c.r - 0.12), zMax = Math.max(0.35, S.l / 2 - c.r - 0.12)
+  const xLim = Math.max(0.14, boatHalf(S, clamp(hz, -S.l / 2, S.l / 2)) - c.r - 0.04)
+  if (hx > xLim && vx > 0) vx = 0
+  if (hx < -xLim && vx < 0) vx = 0
+  if (hz > zMax && vz > 0) vz = 0
+  if (hz < zMin && vz < 0) vz = 0
+  const chx = clamp(hx, -xLim, xLim), chz = clamp(hz, zMin, zMax)
+  const w = carrierTurn(P, vx, 0, vz), plant = feet > S.d - 0.2 && feet < topY + 0.28 && v.y() <= P.vy + 0.5
+  if (plant) c.grounded = true
+  const vy = plant ? Math.min(v.y(), P.vy) : v.y()
+  if (chx !== hx || chz !== hz) {
+    const cw = boatHullWorld(o, H, chx, hy, chz)
+    c.x = cw[0]; c.z = cw[2]
+    teleportBody(c.body, c.x, c.y, c.z, null, [cv[0] + w[0], vy, cv[2] + w[2]])
+  } else {
+    velVec.setValue(cv[0] + w[0], vy, cv[2] + w[2]); c.body.setLinearVelocity(velVec)
+  }
+}
 function boatCrewHit(o, dmg, by) {
   const C = o.crew
   if (!isHost || !C || C.dead || !(dmg > 0)) return
+  if (C.hot || C.spawned) { if (by && !by.bot) boatCrewWake(o, by); return }
+  if (by && !by.bot && Math.hypot(by.x - o.x, by.z - o.z) < BOATC.near) {
+    if (o.K?.boat) heatCrime(by, 'hurt', o.x, o.z, 1, true)
+    boatCrewWake(o, by)
+    return
+  }
   C.hp -= dmg
   if (C.hp <= 0) { C.dead = true; C.hp = 0; C.by = by?.id; o.boatAI = null }
+  if (by && !by.bot && o.K?.boat) heatCrime(by, C.dead ? 'kill' : 'hurt', o.x, o.z, 1, true)
 }
 function boatHijackTick(o) {
   const id = o.riders?.[0]
@@ -51836,20 +52095,139 @@ function boatHijackTick(o) {
   const p = players.get(id)
   if (!p || p.bot || o.jackedBy === id) return
   o.jackedBy = id
-  heatCrime(p, 'hijack', o.x, o.z, 1, !!(o.crew && !o.crew.dead))
+  heatCrime(p, 'hijack', o.x, o.z, 1, !!o.hadCrew)
 }
 function boatSunk(o) {
   const F = floatOf(o.K)
   return o.floodT !== undefined && !!F && (carrierT - o.floodT) / 1000 > F.float + F.sink
 }
-function boatCrewTick(o) {
+function boatCrewTick(o, dt = TICK, T = carrierT || tickAt || now()) {
   const C = o.crew
   if (!C) return
-  if (o.riders?.[0] !== undefined) { boatCrewBody(o, 6, C.dead ? 1000 : 20, players.get(o.riders[0])); o.crew = null; return }
   if (o.V && o.hp < C.was) boatCrewHit(o, (C.was - o.hp) * BOAT_CREW.share, o.by !== undefined ? players.get(o.by) : null)
   C.was = o.hp
   const sunk = boatSunk(o)
-  if (!o.V || sunk) { if (!C.dead) { C.dead = true; C.hp = 0 } boatCrewBody(o, !o.V ? 5 : 6); o.crew = null }
+  if (!o.V || sunk) {
+    if (C.ids.length) {
+      for (const id of [...C.ids]) {
+        const b = players.get(id)
+        if (!b) continue
+        b.still = undefined; b.deadCk = null; b.boatDeadLoc = null
+        if (!(b.dead > 0)) { Object.assign(b.ai, { pin: false, passive: false }); boatCrewDropLater(b.id, T, BOATC.swim) }
+      }
+      C.ids.length = 0; C.dead = true
+    } else {
+      if (!C.dead) { C.dead = true; C.hp = 0 }
+      if (!o.V) boatCrewBody(o, 5, 1000)
+    }
+    o.crew = null
+    return
+  }
+  if (o.riders?.[0] !== undefined && !C.hot && !C.spawned) {
+    if (!C.cleared) { C.cleared = true; C.dead = true; boatCrewBody(o, 6, 1000, players.get(o.riders[0])) }
+    return
+  }
+  if (C.dead && !C.ids.length) return
+  const viewers = [...players.values()].filter(c => !c.bot && c.id < BOT_ID0 && c.body), humans = viewers.filter(c => !(c.dead > 0))
+  const aboard = humans.filter(h => boatAboard(h, o)), near = humans.filter(h => Math.hypot(h.x - o.x, h.z - o.z) < BOATC.near)
+  if (aboard.length && !C.hot) boatCrewWake(o, aboard[0])
+  if (!C.hot && !C.deckSpawned && near.length) boatCrewSpawn(o, T, false)
+  const S = BOAT_SHAPES[o.K.model || o.K.name], H = hullOf(o.K), P = boatDeckPose(o)
+  if (!C.hot) {
+    if (C.deckSpawned && !viewers.some(h => Math.hypot(h.x - o.x, h.z - o.z) < BOATC.far) && C.ids.every(id => { const b = players.get(id); return !b || !(b.dead > 0) })) {
+      for (const id of C.ids) { const b = players.get(id); if (b && !b.bot?.enforcer) dropBot(b) }
+      C.ids.length = 0; C.deckSpawned = false
+      if (conns.size) pushRoster()
+      return
+    }
+    if (C.ids.some(id => { const b = players.get(id); return b && !(b.dead > 0) && (b.hp < (b.ai.hp0 ?? b.hp) - 0.01 || b.knT > 0 || b.punted || b.grabBy !== undefined) })) {
+      boatCrewWake(o, near[0] || null)
+    }
+  }
+  if (!C.hot) {
+    for (const id of [...C.ids]) {
+      const b = players.get(id)
+      if (!b) { C.ids.splice(C.ids.indexOf(id), 1); continue }
+      if (b.dead > 0) continue
+      const post = b.ai.boatPost || [0, 0, 0.2], [wx, wy0, wz] = boatHullWorld(o, H, post[0], post[1] || boatTopY(S, post[2]), post[2])
+      const wy = wy0 + b.h + b.r + 0.03, cv = carrierPointV(P, wx, wz)
+      b.x = wx; b.y = wy; b.z = wz; b.grounded = true
+      if (b.still) b.still.yaw = P.yaw
+      b.yaw = b.ai.yaw = P.yaw
+      teleportBody(b.body, wx, wy, wz, null, cv)
+    }
+    return
+  }
+  for (const id of [...C.ids]) {
+    const b = players.get(id)
+    if (!b) { C.ids.splice(C.ids.indexOf(id), 1); continue }
+    if (b.dead > 0) {
+      b.still = undefined
+      if (b.water > 0 || deadWater(b)) { b.deadCk = null; b.boatDeadLoc = null; C.ids.splice(C.ids.indexOf(id), 1); continue }
+      if (!(b.knT > 0) && !b.punted && b.grabBy === undefined) {
+        if (b.boatDeadLoc || b.grounded && boatOnDeck(b, o)) {
+          b.boatDeadLoc ||= boatHullLocal(o, H, b.x, b.y, b.z)
+          const w = boatHullWorld(o, H, ...b.boatDeadLoc), cv = carrierPointV(P, w[0], w[2])
+          b.x = w[0]; b.y = w[1]; b.z = w[2]; b.deadCk = ['zboat:' + o.id, ...carrierLocal(P, w[0], w[1], w[2])]
+          if (b.body && !b.deadSettled) teleportBody(b.body, w[0], w[1], w[2], null, cv)
+        } else if (b.grounded) { b.deadCk = null; C.ids.splice(C.ids.indexOf(id), 1) }
+      }
+      continue
+    }
+    const over = b.grabBy === undefined && (b.water > 0 || b.y < o.y - 2.2 || !boatAboard(b, o) && Math.hypot(b.x - o.x, b.z - o.z) > Math.max(S.b, S.l) / 2 + 1.1)
+    if (over) {
+      b.still = undefined
+      Object.assign(b.ai, { pin: false, passive: false })
+      if (!b.bot?.enforcer) boatCrewDropLater(b.id, T, BOATC.swim)
+      C.ids.splice(C.ids.indexOf(id), 1)
+    }
+  }
+  const live = boatCrewLive(C)
+  if (!live.length && !boatEnemyRider(o)) { C.dead = true; o.boatAI = null; return }
+  o.boatAI = null
+  if (aboard.length && boatEnemyRider(o)) boatCrewUnseatGunner(o)
+  const foes = aboard.length ? aboard : near
+  for (const b of boatCrewLive(C)) {
+    b.still = undefined
+    const tgt = foes.length ? foes.reduce((a, q) => Math.hypot(q.x - b.x, q.z - b.z) < Math.hypot(a.x - b.x, a.z - b.z) ? q : a) : null
+    if (tgt) Object.assign(b.ai, { pin: !aboard.length, passive: false, lurk: 0, tgt: tgt.id, hunt: tgt.id })
+    else b.ai.pin = true
+    boatCrewKeepDeck(o, S, H, P, b, aboard.length ? tgt : null)
+  }
+}
+function boatContestedUse(c) {
+  const boat = objs.filter(s => s.K.boat && s.V?.sail && !s.fuse && (boatAboard(c, s) || objGap(c, s) <= 1.5 && inSight(c, s))).sort((a, b) => objGap(c, a) - objGap(c, b))[0]
+  if (!boat) return false
+  if (!boatContested(boat)) {
+    if (!boatAboard(c, boat) || objGap(c, boat) <= 1.5 && inSight(c, boat)) return false
+    const i = boat.riders.findIndex((r, k) => r === undefined && fits(c, boat, k))
+    if (i >= 0) { sit(c, boat, i); c.useT = Math.max(USE_S, 0.45) }
+    return true
+  }
+  if (isHost && boat.crew) boatCrewWake(boat, c)
+  const g = GAME.parts.near(c, 'grab')[0]
+  if (g) {
+    partsTake(c, g)
+    if (g.src === 'char' && g.ref) g.ref.still = undefined
+    if (c.parts && (g.src === 'char' || g.src === 'street' && g.kind === 'passerby')) { c.parts.rip = 0; c.parts.ripGrab = true }
+    return true
+  }
+  return true
+}
+function boatRetire(o) {
+  o.boatAI = null
+  const C = o.crew
+  if (C?.ids?.length) {
+    let dropped = false
+    for (const id of C.ids) { const b = players.get(id); if (b && !b.bot?.enforcer) { dropBot(b); dropped = true } }
+    C.ids.length = 0
+    if (dropped && conns.size) pushRoster()
+  }
+  o.crew = null
+  const cid = 'zboat:' + o.id
+  if (carriers.has(cid)) carrierDel(cid)
+  boatCorpseClean(cid)
+  boatViewDrop(o.id)
 }
 function boatCrewBody(o, cause, dmg = 1000, thrower = null) {
   const S = BOAT_SHAPES[o.K.model || o.K.name], rt = rotq(o.q, [1, 0, 0]), n = Math.hypot(rt[0], rt[2]) || 1, ux = rt[0] / n, uz = rt[2] / n, b = (S?.b ?? 2) / 2 + 0.8
@@ -51912,6 +52290,7 @@ function boatMoor(k, body, dock, side = 1) {
   return null
 }
 function boatDrop(o) {
+  boatRetire(o)
   dropObject(o); objs.splice(objs.indexOf(o), 1)
   if (trafficState) trafficState.departures.push({ id: o.id, until: trafficClock() + 12 })
   for (const sent of objSent.values()) sent.delete(o.id)
@@ -52015,7 +52394,7 @@ function boatLook(o) {
   boatLoad()
   let v = boatViews.get(key)
   const file = !!boatFleet?.ready
-  if (v && (v.k !== o.k || v.file !== file || v.sq !== squadIds.has(o.id))) { v.root.removeFromParent(); if (v.trail?.mesh) { v.trail.mesh.removeFromParent(); v.trail.mesh.geometry.dispose(); v.trail.mesh.material.dispose() } boatViews.delete(key); v = null }
+  if (v && (v.k !== o.k || v.file !== file || v.sq !== squadIds.has(o.id))) { boatViewDrop(key, v); v = null }
   if (!v) {
     const M = boatModel(o, K, H), root = new THREE.Group()
     root.add(M.root); root.matrixAutoUpdate = false
@@ -52043,9 +52422,18 @@ function boatLook(o) {
   boatRope(o, K, v)
   return true
 }
+function boatViewDrop(key, v = boatViews.get(key)) {
+  if (!v) return
+  v.root.removeFromParent()
+  v.rope?.removeFromParent()
+  v.crew?.root.removeFromParent()
+  v.crew?.mixer.stopAllAction()
+  if (v.trail?.mesh) { v.trail.mesh.removeFromParent(); v.trail.mesh.geometry.dispose(); v.trail.mesh.material.dispose() }
+  boatViews.delete(key)
+}
 function boatCrewDraw(o, K, v) {
-  const live = objs.find(x => x.id === o.id), st = isHost ? live?.crew && (live.crew.dead ? 2 : 1) : boatCrews.get(o.id), M = MODELS.trafficDriver, V = vehicleOf(K)
-  if (!st || !M?.proto || !V) { if (v.crew) v.crew.root.visible = false; return }
+  const live = objs.find(x => x.id === o.id), st = isHost ? (live ? boatCrewState(live) : 0) : (boatCrews.get(o.id) || 0), M = MODELS.trafficDriver, V = vehicleOf(K)
+  if ((st !== 1 && st !== 2) || boatSunk(live || o) || !M?.proto || !V) { if (v.crew) v.crew.root.visible = false; return }
   if (!v.crew) {
     const root = new THREE.Group(), inst = cloneSkinned(M.proto); fitToCapsule(inst, 1.72, M.height, M.footY, M.yaw || 0)
     rigLods(inst).forEach((m, i) => { if (m) { m.visible = i === 2; m.castShadow = false; m.frustumCulled = false } }); root.add(inst)
@@ -52163,11 +52551,12 @@ function boatViewsTick() {
   boatFrame++
   if (subScopeEl && subScopeSeen < boatFrame - 1 && subScopeEl.style.display !== 'none') subScope(false)
   for (const [key, v] of boatViews) if (v.seen < boatFrame - 1) { v.root.visible = false; if (v.crew) v.crew.root.visible = false; if (v.rope) v.rope.visible = false; if (v.trail?.mesh) v.trail.mesh.visible = false
-    if (v.seen < boatFrame - 600) { v.root.removeFromParent(); v.rope?.removeFromParent(); v.crew?.root.removeFromParent(); v.crew?.mixer.stopAllAction(); if (v.trail?.mesh) { v.trail.mesh.removeFromParent(); v.trail.mesh.geometry.dispose(); v.trail.mesh.material.dispose() } boatViews.delete(key) } }
+    if (v.seen < boatFrame - 600) boatViewDrop(key, v) }
 }
 function boatWireOut() {
   const fl = objs.filter(o => o.floodT !== undefined && floatOf(o.K)).map(o => [o.id, Math.round(o.floodT)])
-  const bh = objs.filter(o => o.crew).map(o => [o.id, o.crew.dead ? 2 : 1])
+  const bh = []
+  for (const o of objs) { const st = boatCrewState(o); if (st) bh.push([o.id, st]) }
   return { ...fl.length ? { fl } : {}, ...bh.length ? { bh } : {} }
 }
 const boatFloods = new Map()
@@ -52176,7 +52565,7 @@ let boatWireT = -Infinity, boatWireAt = -Infinity
 function boatWireIn(d) {
   if (isHost) return
   if (Number.isFinite(d.t)) { const r = now(); if (d.t < boatWireT && boatWireT - d.t < 2000 && r - boatWireAt < 5000) return; boatWireT = d.t; boatWireAt = r }
-  boatCrews.clear(); if (Array.isArray(d.bh)) for (const r of d.bh) if (Array.isArray(r) && Number.isInteger(r[0]) && (r[1] === 1 || r[1] === 2)) boatCrews.set(r[0], r[1])
+  boatCrews.clear(); if (Array.isArray(d.bh)) for (const r of d.bh) if (Array.isArray(r) && Number.isInteger(r[0]) && (r[1] === 1 || r[1] === 2 || r[1] === 3)) boatCrews.set(r[0], r[1])
   boatFloods.clear()
   if (Array.isArray(d.fl)) for (const r of d.fl) if (Array.isArray(r) && Number.isInteger(r[0]) && Number.isFinite(r[1])) boatFloods.set(r[0], r[1])
   for (const o of objs) if (floatOf(o.K)) o.floodT = boatFloods.get(o.id)
@@ -52194,6 +52583,7 @@ GAME.boats = { shapes: BOAT_SHAPES, config: BOATS,
     if (!isHost || !S || !H || !spot || id === null || id === undefined) return null
     return addObject(k, [spot.x, spot.level - S.draft + H.at[1] + 0.02, spot.z], id, spot.yaw) } }
 onHostBefore(t => { if (LV.faust) boatsHostTick(t) })
+GAME.parts.use(boatContestedUse)
 GAME.lifecycle.onSnapshot(boatWireOut)
 GAME.lifecycle.onTakeItems(boatWireIn)
 const planeDot = (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
