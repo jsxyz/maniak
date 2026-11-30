@@ -21699,9 +21699,19 @@ function initPickups() {
 
 const wallAt = staticRay
 
+const heatStrikeAt = new Map()
 function strikeObject(c, o, G, ux, uy, uz, px = o.x, py = o.y, pz = o.z) {
   inWorld(o)
-  if (o.V && isHost) { o.hp -= G.dmg * profDmg(c, G.name); o.by = c.id; if (!c.bot && !o.riders.includes(c.id)) heatCrime(c, squadIds.has(o.id) ? 'hurt' : 'property', o.x, o.z, 1, squadIds.has(o.id)) }
+  if (o.V && isHost) {
+    o.hp -= G.dmg * profDmg(c, G.name); o.by = c.id
+    const sq = squadIds.has(o.id), C = o.crew, crewed = o.K?.boat && !sq && C && !C.dead && !C.hot && !C.spawned
+    const tk = Math.round(tickAt || now()), key = c.id + ':' + (sq ? 'h' : 'p')
+    if (!c.bot && !o.riders.includes(c.id) && !(sq && o.hp <= 0) && !crewed && heatStrikeAt.get(c.id + ':o:' + o.id) !== tk && heatStrikeAt.get(key) !== tk) {
+      if (heatStrikeAt.size > 64) heatStrikeAt.clear()
+      heatStrikeAt.set(key, tk)
+      heatCrime(c, sq ? 'hurt' : 'property', o.x, o.z, 1, sq)
+    }
+  }
   const m = G.knock * o.K.hit
   impVec.setValue(ux * m, uy * m, uz * m); relVec.setValue(px - o.x, py - o.y, pz - o.z)
   o.body.activate(); o.body.applyImpulse(impVec, relVec)
@@ -21777,7 +21787,7 @@ function seatedShot(c, viewT, f) {
 }
 const PUNCH_EXTRA = 0.6
 const punchExtra = G => G.melee && !G.grip && (G.punch === 'jab' || G.punch === 'rise') ? PUNCH_EXTRA : 0
-function castPellet(shooter, targets, yaw, pitch, G, fx) {
+function castPellet(shooter, targets, yaw, pitch, G, fx, hitObjs, skipObj, slHits) {
   const [dx, dy, dz] = aimDir(yaw, pitch)
   const [ox, oy, oz] = eyeAt(shooter)
 
@@ -21798,13 +21808,18 @@ function castPellet(shooter, targets, yaw, pitch, G, fx) {
                    r2(ox + dx * best), r2(oy + dy * best), r2(oz + dz * best)])
   if (!obj && !victim && LV.faust && isHost) dsShot(ox, oy, oz, dx, dy, dz, best, reachOf(shooter, G), G)
   if (obj) {
-    strikeObject(shooter, obj, G, dx, dy, dz, ox + dx * best, oy + dy * best, oz + dz * best)
+    if (skipObj?.has(obj)) return null
+    hitObjs?.add(obj)
     const through = carBlow(shooter, obj, G, [ox + dx * best, oy + dy * best, oz + dz * best], [dx, dy, dz])
+    strikeObject(shooter, obj, G, dx, dy, dz, ox + dx * best, oy + dy * best, oz + dz * best)
     if (through) return through
   }
   if (!victim) return null
   const hit = victim.live || victim
-  strike(shooter, hit, G, dx, dy, dz)
+  if (slHits && hit.street && !hit.bird) {
+    const e = slHits.get(hit)
+    if (e) e.n++; else slHits.set(hit, { n: 1, dx, dy, dz })
+  } else strike(shooter, hit, G, dx, dy, dz)
   if (!G.bloodless && Number.isFinite(hit.x + hit.y + hit.z)) GAME.gore.emit(0, hit.x - dx * (hit.r || 0.4) * 0.6, hit.y + (hit.h || 0.5) * 0.2, hit.z - dz * (hit.r || 0.4) * 0.6, dx, 0.25, dz, clamp((G.dmg || 10) / 18, 0.4, 2), -1)
   return hit
 }
@@ -21874,7 +21889,7 @@ function resolveShot(shooter, targets, onKill, viewT, G, gunId) {
   const fx = []
   let hits = 0
   const hitPts = []
-  const shots = profPellets(shooter, G.name, G.pellets)
+  const shots = profPellets(shooter, G.name, G.pellets), hitObjs = shots > 1 ? new Set() : null, slHits = !G.melee && shots > 1 ? new Map() : null
   const [aimYaw, aimPitch] = assistAim(shooter, aimed, G)
   for (let i = 0; i < shots; i++) {
     const off = G.melee && shots > 1
@@ -21882,16 +21897,17 @@ function resolveShot(shooter, targets, onKill, viewT, G, gunId) {
       : (Math.random() - 0.5) * 2 * G.spread
     const yaw = aimYaw + off
     const pitch = aimPitch + (G.melee ? 0 : (Math.random() - 0.5) * 2 * G.spread)
-    const v = castPellet(shooter, aimed, yaw, pitch, G, fx)
+    const v = castPellet(shooter, aimed, yaw, pitch, G, fx, hitObjs, null, slHits)
     if (v) {
       hits++
       if (G.melee && fx.length) hitPts.push([v, fx[fx.length - 1].slice(3, 6)])
       if (downed(v) && onKill) onKill(v, G, profRoll(shooter, G))
     }
   }
+  if (slHits) for (const [h, e] of slHits) slStruck(shooter, h, G, e.dx, e.dy, e.dz, e.n)
   if (G.melee && shots % 2 === 0 && !hits) {
     const tmp = []
-    const v = castPellet(shooter, aimed, aimYaw, aimPitch, G, tmp)
+    const v = castPellet(shooter, aimed, aimYaw, aimPitch, G, tmp, null, hitObjs)
     if (v) {
       hits++
       if (tmp.length) hitPts.push([v, tmp[0].slice(3, 6)])
@@ -30626,16 +30642,23 @@ function carThrough(c, o, G, P, d) {
     const who = o.riders[i] !== undefined ? players.get(o.riders[i]) : !i && o.traffic?.driver ? 'traffic' : !i && o.crew && !o.crew.dead ? 'crew' : null
     if (who && g < bd) { bd = g; best = who }
   })
+  const skip = () => { if (!c?.bot) { if (heatStrikeAt.size > 64) heatStrikeAt.clear(); heatStrikeAt.set(c.id + ':o:' + o.id, Math.round(tickAt || now())) } }
   if (best === 'traffic') {
+    if (slState) skip()
     o.exitHit = { dmg: (G.dmg ?? 10) * profDmg(c, G.name) * (G.melee ? profPellets(c, G.name, G.pellets ?? 1) : 1), by: c, ux: d[0], uz: d[2], gun: GUNS.indexOf(G), cause: 1 }
     try { trafficDetach(o, true) } finally { o.exitHit = null }
     return null
   }
-  if (best === 'crew') { boatCrewHit(o, stat(c, 'give', G.dmg * profDmg(c, G.name)), c); return null }
+  if (best === 'crew') {
+    if (!squadIds.has(o.id) && o.crew && !o.crew.dead && !o.crew.hot && !o.crew.spawned) skip()
+    boatCrewHit(o, stat(c, 'give', G.dmg * profDmg(c, G.name)), c)
+    return null
+  }
   if (!best || best.dead > 0 || best.prot > 0) return null
   const h = best, was = hookHitOn && [h.hp, h.mark, h.markT]
   h.hp -= stat(h, 'take', stat(c, 'give', G.dmg * profDmg(c, G.name)))
   if (was && !hookHit(c, h, G.name, was)) return null
+  if (h.bot?.enforcer || h.ai?.airCrew || h.ai?.boatCrew || h.bot?.deal) skip()
   return h
 }
 function carAimed(c, range, yaws = [0]) {
@@ -30657,17 +30680,19 @@ function carFists(c, G, fx) {
   if (!CAR_BLOWS[G.name] || !isHost) return null
   const hit = carAimed(c, reachOf(c, G) - c.r * 0.5, [0, -G.spread, G.spread])
   if (!hit || carBlowSeen.get(c.id + ':' + hit.o.id) === (tickAt || now())) return null
+  const through = carBlow(c, hit.o, G, hit.p, hit.d)
   strikeObject(c, hit.o, G, ...hit.d, ...hit.p)
   if (fx) fx.push([r2(c.x), r2(hit.p[1]), r2(c.z), r2(hit.p[0]), r2(hit.p[1]), r2(hit.p[2])])
-  return carBlow(c, hit.o, G, hit.p, hit.d)
+  return through
 }
 function carArc(c, P, range, rode) {
   if (!CAR_BLOWS[P.name] || !isHost) return null
   const hit = carAimed(c, range, [0, -0.3, 0.3, -0.6, 0.6])
   if (!hit || rode.has(hit.o)) return null
   rode.add(hit.o)
+  const victim = carBlow(c, hit.o, P, hit.p, hit.d)
   strikeObject(c, hit.o, P, ...hit.d, ...hit.p)
-  return { ...hit, victim: carBlow(c, hit.o, P, hit.p, hit.d) }
+  return { ...hit, victim }
 }
 
 const carWorkerHas = new Set()
@@ -43523,7 +43548,7 @@ function slSwingDmg(c, h, G, T) {
   const d = (G?.dmg ?? 10) * profDmg(c, G?.name), n = G?.melee ? profPellets(c, G.name, G.pellets ?? 1) : 1
   if (n <= 1) return d
   const k = h.agent.id + ':' + (h.pram ? 'p' : 'm') + ':' + c.id + ':' + Math.round(T) + ':' + G.name
-  if (slSwings.has(k)) return 0
+  if (slSwings.has(k)) return -1
   slSwings.add(k); if (slSwings.size > 256) slSwings.delete(slSwings.values().next().value)
   return d * n
 }
@@ -43841,13 +43866,15 @@ function slAim(shooter, list, viewT, G) {
     hp: 1e9, dead: 0, prot: 0, axis: AXIS_UP, grounded: true, cid: 0 }))
   return add.length ? list.concat(add) : list
 }
-function slStruck(c, h, G, ux, uy, uz) {
+function slStruck(c, h, G, ux, uy, uz, mul = 1) {
   if (!isHost || !slState) return
-  if (h.agent?.venue === 'boxing') ringFoul(c, 'crowd', h.agent)
   if (h.bird) return slBirdKill(h.flock, h.i, c, ux, uz, tickAt || now())
-  const T = tickAt || now(), power = Math.max(1, (G?.knock ?? 6) * 0.35 + (G?.dmg ?? 10) * 0.03)
-  if (h.prOnly) return slPramStrike(h.agent, h.pose, c, T, slSwingDmg(c, h, G, T))
-  slHit.part = h.agent.kind === SL_K.pram ? (h.pram ? 'pram' : 'mother') : null; slHit.dmg = slSwingDmg(c, h, G, T)
+  const T = tickAt || now(), dmg = slSwingDmg(c, h, G, T)
+  if (dmg < 0) return
+  if (h.agent?.venue === 'boxing') ringFoul(c, 'crowd', h.agent)
+  const power = Math.max(1, (G?.knock ?? 6) * 0.35 + (G?.dmg ?? 10) * mul * 0.03)
+  if (h.prOnly) return slPramStrike(h.agent, h.pose, c, T, dmg * mul)
+  slHit.part = h.agent.kind === SL_K.pram ? (h.pram ? 'pram' : 'mother') : null; slHit.dmg = dmg * mul
   try { slKnock(h.agent, h.pose, ux, uz, power, c, T, undefined, undefined, undefined, h.pram ? 0 : slHit.dmg, GUNS.indexOf(G), G?.kind === 'radius' ? 5 : G?.name === 'Cinderblock' ? 4 : 1) } finally { slHit.part = null; slHit.dmg = Infinity }
 }
 const slRoadFuture = SL_POSE()
@@ -48527,7 +48554,7 @@ function heatNote(c, kind, n, T, no, who = null) {
   if (heatLog.length > 64) heatLog.shift()
   return !no
 }
-function heatReset() { heatClear(myId); const H = heat.get(myId); if (H) H.at = {}; heatLog.length = 0 }
+function heatReset() { heatClear(myId); const H = heat.get(myId); if (H) H.at = {}; heatLog.length = 0; heatStrikeAt.clear() }
 function heatCrime(c, kind, x = c?.x, z = c?.z, n = 1, sure = false, who = null) {
   if (!isHost || !LV.faust || !c || c.bot || c.id >= BOT_ID0) return false
   if (c.dead > 0 || !enforcersEnabled()) return heatNote(c, kind, n, tickAt || now(), c.dead > 0 ? 'dead' : 'enforcers off', who)
@@ -52092,13 +52119,13 @@ function boatCrewHit(o, dmg, by) {
   if (!isHost || !C || C.dead || !(dmg > 0)) return
   if (C.hot || C.spawned) { if (by && !by.bot) boatCrewWake(o, by); return }
   if (by && !by.bot && Math.hypot(by.x - o.x, by.z - o.z) < BOATC.near) {
-    if (o.K?.boat) heatCrime(by, 'hurt', o.x, o.z, 1, true)
+    if (o.K?.boat && !squadIds.has(o.id)) heatCrime(by, 'hurt', o.x, o.z, 1, true)
     boatCrewWake(o, by)
     return
   }
   C.hp -= dmg
   if (C.hp <= 0) { C.dead = true; C.hp = 0; C.by = by?.id; o.boatAI = null }
-  if (by && !by.bot && o.K?.boat) heatCrime(by, C.dead ? 'kill' : 'hurt', o.x, o.z, 1, true)
+  if (by && !by.bot && o.K?.boat && !squadIds.has(o.id)) heatCrime(by, C.dead ? 'kill' : 'hurt', o.x, o.z, 1, true)
 }
 function boatHijackTick(o) {
   const id = o.riders?.[0]
