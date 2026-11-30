@@ -10755,7 +10755,7 @@ function faustNearPriority(c, viewPoint, spawnPoint) {
     const dx = Math.max(Math.abs(c.ci * 96 - ARENA + 48 - p[0]) - 48, 0), dz = Math.max(Math.abs(c.cj * 96 - ARENA + 48 - p[1]) - 48, 0), d = Math.hypot(dx, dz)
     return (d < 60 ? hi : d < 150 ? mid : lo) - Math.min(d, 400) * 0.0004
   }
-  return spawnPoint ? Math.max(at(viewPoint, 2.5, 1.2, 0.2), at(spawnPoint, 2.2, 1.1, 0.15)) : at(viewPoint, 2.5, 1.2, 0.2)
+  return spawnPoint ? Math.max(at(viewPoint, 1.9, 1.15, 0.25), at(spawnPoint, 1.7, 1.08, 0.2)) : at(viewPoint, 1.9, 1.15, 0.25)
 }
 function faustStream(points, viewPoint) {
   const F = faustState, t = realNow(), cell = v => Math.floor((v + ARENA) / 96)
@@ -10768,7 +10768,7 @@ function faustStream(points, viewPoint) {
   if (F.selection?.signature !== signature) {
     const spawnPts = isHost ? [...players.values()].flatMap(c => c.dead > 0 && c.spawnPick ? [[c.spawnPick[0], c.spawnPick[2]]] : []) : mySpawn ? [mySpawn] : []
     const core = faustRange(points, FAUST.physics), nearby = faustRange(mySpawn ? [...points, mySpawn] : points, 2), keep = faustRange(spawnPts.length ? [...points, ...spawnPts] : points, FAUST.retain)
-    const drawn = renderHeadless || !worldGroup ? new Set() : faustRange(mySpawn ? [viewPoint, mySpawn] : [viewPoint], detail)
+    const drawn = renderHeadless || !worldGroup ? new Set() : new Set([...faustRange([viewPoint], detail), ...(mySpawn ? faustRange([mySpawn], FAUST.detail) : [])])
     const wanted = [...new Set([...nearby, ...drawn])].map(key => faustGet(...key.split(' ').map(Number)))
     wanted.sort((a, b) => {
       const sq = (q, p) => (q.ci * 96 - ARENA + 48 - p[0]) ** 2 + (q.cj * 96 - ARENA + 48 - p[1]) ** 2
@@ -11420,11 +11420,23 @@ function faustLampGrid(plans = FAUST_NIGHT.grid.plans) {
   const hk = activeLook === 'realistic' ? [1, 1] : H.plain; hero[0].set(H.fillColor).multiplyScalar(H.fill * hk[0]); hero[1].set(H.rimColor).multiplyScalar(H.rim * hk[1])
   U.faustHeroFill.value.set(hero[0].r, hero[0].g, hero[0].b, H.wrap); U.faustHeroRim.value.set(hero[1].r, hero[1].g, hero[1].b, H.rimPower)
   if (sunLight) sunLight.shadow.intensity = look.shadow
-  const n = G.n, k = G.k, cell = G.cell, cx = Math.floor(camera.position.x / cell), cz = Math.floor(camera.position.z / cell)
-  if (S.city === F && S.built && S.look === activeLook && Math.abs(cx - S.cx) < 2 && Math.abs(cz - S.cz) < 2) return
-  const t = performance.now(), ox = (cx - n / 2) * cell, oz = (cz - n / 2) * cell, span = n * cell
-  if (S.city !== F) { S.city = F; S.built = false; S.sites.clear(); U.faustLampArea.value.w = 0 }
+  const n = G.n, k = G.k, cell = G.cell, cx = Math.floor(camera.position.x / cell), cz = Math.floor(camera.position.z / cell), span = n * cell
   const lo = v => Math.max(0, Math.floor((v - R - 9 + ARENA) / 96)), hi = v => Math.min(F.S - 1, Math.floor((v + R + 9 + ARENA) / 96))
+  if (S.city === F && S.built && S.look === activeLook && Math.abs(cx - S.cx) < 2 && Math.abs(cz - S.cz) < 2) {
+    if (F.spawnPoint && plans > 0) {
+      const sx = (Math.floor(F.spawnPoint[0] / cell) - n / 2) * cell, sz = (Math.floor(F.spawnPoint[1] / cell) - n / 2) * cell
+      for (let ci = lo(sx); ci <= hi(sx + span); ci++) for (let cj = lo(sz); cj <= hi(sz + span); cj++) {
+        const key = faustKey(ci, cj), plan = F.chunks.get(key)?.plan
+        if (S.sites.has(key)) continue
+        if (!plan && plans-- <= 0) return
+        S.sites.set(key, faustLamps(plan || faustPlan(F.seed, ci, cj, F.S)))
+      }
+    }
+    return
+  }
+  const t = performance.now(), ox = (cx - n / 2) * cell, oz = (cz - n / 2) * cell
+  if (S.city !== F) { S.city = F; S.built = false; S.sites.clear(); U.faustLampArea.value.w = 0 }
+  const jumped = U.faustLampArea.value.w === 0 || Math.max(Math.abs(cx - S.cx), Math.abs(cz - S.cz)) > 6
   let missing = false
   for (let ci = lo(ox); ci <= hi(ox + span); ci++) for (let cj = lo(oz); cj <= hi(oz + span); cj++) {
     const key = faustKey(ci, cj), plan = F.chunks.get(key)?.plan
@@ -11432,7 +11444,7 @@ function faustLampGrid(plans = FAUST_NIGHT.grid.plans) {
     if (!plan && plans-- <= 0) { missing = true; continue }
     S.sites.set(key, faustLamps(plan || faustPlan(F.seed, ci, cj, F.S)))
   }
-  if (missing) { S.stats.waits++; return }
+  if (missing && !jumped) { S.stats.waits++; return }
   if (!S.texture) {
     S.texture = new THREE.DataTexture(new Float32Array(n * k * n * 4), n * k, n, THREE.RGBAFormat, THREE.FloatType)
     S.texture.magFilter = S.texture.minFilter = THREE.NearestFilter; S.texture.generateMipmaps = false
@@ -11443,6 +11455,7 @@ function faustLampGrid(plans = FAUST_NIGHT.grid.plans) {
   let lamps = 0, cut = 0, cellMax = 0
   for (let ci = lo(ox); ci <= hi(ox + span); ci++) for (let cj = lo(oz); cj <= hi(oz + span); cj++) {
     const list = S.sites.get(faustKey(ci, cj))
+    if (!list) continue
     for (let q = 0; q < list.length; q += 4) {
       const x = list[q], y = list[q + 1], z = list[q + 2], I = list[q + 3] * (list[q + 3] === FAUST_ALLEY.light ? FAUST_ALLEY.look[activeLook] ?? 1 : 1)
       const i0 = Math.max(0, Math.floor((x - R - ox) / cell)), i1 = Math.min(n - 1, Math.floor((x + R - ox) / cell))
@@ -11463,7 +11476,7 @@ function faustLampGrid(plans = FAUST_NIGHT.grid.plans) {
       }
     }
   }
-  S.texture.needsUpdate = true; S.built = true; S.cx = cx; S.cz = cz; S.look = activeLook
+  S.texture.needsUpdate = true; S.built = !missing; S.cx = cx; S.cz = cz; S.look = activeLook
   U.faustLampGrid.value = S.texture; U.faustLampArea.value.set(ox, oz, 1 / cell, n); U.faustLampFade.value.x = G.fade[0]; U.faustLampFade.value.y = G.fade[1]
   Object.assign(S.stats, { builds: S.stats.builds + 1, lamps, cellMax, cut, ms: +(performance.now() - t).toFixed(2) })
 }
@@ -15683,9 +15696,9 @@ const background = (() => {
     if (!soft && fenceOn && signaledFrame < gateFrame && gateHeld < 120 && realNow() - gateAt < 100) { gateHeld++; stats.gated = (stats.gated || 0) + 1; return }
     gateHeld = 0
     let extraCap = 0
-    for (const j of [...jobs.values()]) if (!alive(j)) finish(j, false)
+    for (const j of [...jobs.values()]) if (!alive(j)) finish(j, false); else j._p = prio(j)
     while (realNow() - start < Math.max(cap, extraCap) || !steps) {
-      const list = [...jobs.values()].sort((a, b) => prio(b) - prio(a) || a.order - b.order)
+      const list = [...jobs.values()].sort((a, b) => (b._p ??= prio(b)) - (a._p ??= prio(a)) || a.order - b.order)
       let next = null
       for (const j of list) {
         if (!alive(j)) { finish(j, false); continue }
@@ -17482,8 +17495,7 @@ let spawnWarmAt = -1
 let spawnWarmMs = 0
 function spawnWarm(c) {
   if (!LV.faust || !isHost || !world || c.bot?.enforcer || c.bot?.deal || c.bot?.haunt || (c.bot && c.owner === undefined && !c.bot.squad && c.bot.rare)) return c.spawnOk = true
-  const hadPick = !!c.spawnPick, s = c.spawnPick ||= crewSpawn(c) || pickSpawn(c)
-  if (!hadPick && !c.bot && conns.get(c.id)?.open) conns.get(c.id).send(JSON.stringify({ k: 'spawnPick', x: Math.round(s[0] * 100) / 100, z: Math.round(s[2] * 100) / 100 }))
+  const s = c.spawnPick ||= crewSpawn(c) || pickSpawn(c)
   if (!faustState) faustReset()
   const F = faustState, keys = c.spawnKeys ||= [...faustRange([[s[0], s[2]]], FAUST.physics)]
   let cold = null
@@ -17498,7 +17510,7 @@ function spawnWarm(c) {
         const f = F.chunks.get(key)
         if (f && !f.physics) { faustPhysics(f); yield }
       }
-    }, { priority: 0.4, valid: () => isHost && faustState === F && !!world && players.get(c.id) === c && c.dead > 0 && !c.spawnOk }).catch(e => frameFailed('city', e))
+    }, { priority: 2.6, valid: () => isHost && faustState === F && !!world && players.get(c.id) === c && c.dead > 0 && !c.spawnOk }).catch(e => frameFailed('city', e))
     return false
   }
   if (last !== spawnWarmAt) { spawnWarmAt = last; spawnWarmMs = 0 }
@@ -37994,9 +38006,8 @@ const GUEST_MSGS = {
   }
   const mine = (d.P || []).find(p => p[GAME.schema.col.id] === myId)
   if (mine) { admitted ||= myId > 0; carrierSnapT = d.t; reconcile(mine) }
+  if (predicted) predicted.spawnPick = predicted.dead > 0 && Array.isArray(d.sp) && d.sp.length === 2 && d.sp.every(v => Number.isFinite(v) && Math.abs(v) <= WORLD) ? [d.sp[0], 0, d.sp[1]] : predicted.dead > 0 ? predicted.spawnPick : null
   } },
-  spawnPick: { validate: d => [d.x, d.z].every(v => Number.isFinite(v) && Math.abs(v) <= WORLD) ? d : null,
-    apply: d => { if (predicted) predicted.spawnPick = [d.x, 0, d.z] } },
 }
 function onGuestData(d) {
   if (!d) return
@@ -54006,10 +54017,11 @@ function sendSnapshot(s) {
     const exact = at ? [...sat ? [sat] : [], ...objs.filter(o => o !== sat && o.body.isActive() && far(o) < 15).sort((a, b) => far(a) - far(b)).slice(0, 6)] : []
     const ov = exact.length ? ',"ov":' + JSON.stringify(exact.map(o => [o.id, ...objState(o).map(v => +v.toPrecision(9))])) : ''
     const pv = me?.tie || me?.flung ? ',"pv":' + JSON.stringify([me.x, me.y, me.z, me.vx, me.vy, me.vz].map(v => +v.toPrecision(9))) : ''
+    const sp = me?.dead > 0 && me.spawnPick ? ',"sp":' + JSON.stringify([Math.round(me.spawnPick[0] * 100) / 100, Math.round(me.spawnPick[2] * 100) / 100]) : ''
     const vh = sat ? Math.round(Math.max(0, sat.hp)) : null
     const vhs = vh === null ? '' : repeatField(sent, 'vh', vh)
     const ot = repeatField(sent, 'tf', traffic) + repeatField(sent, 'or', tuned) + repeatField(sent, 'cb', JSON.stringify(chainMarks)) + dsWireFor(gid)
-    const withPk = pkSent.get(gid) !== pk, end = (ob.length ? ',"o":[' + ob + ']' : '') + oh + ot + ov + pv + vhs
+    const withPk = pkSent.get(gid) !== pk, end = (ob.length ? ',"o":[' + ob + ']' : '') + oh + ot + ov + pv + sp + vhs
     const msg = head + out.join(',') + (end ? tail(withPk).slice(0, -1) + end + '}' : tail(withPk))
     try { c.send(msg); bytesUp += msg.length; if (withPk) pkSent.set(gid, pk) } catch (e) { failN[182]++ }
   }
