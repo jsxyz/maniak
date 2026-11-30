@@ -29501,20 +29501,26 @@ function rigCape(a, R, dt) {
   capeGuard(R, S)
 }
 const capeShaded = new WeakSet()
+function capeTexChunk(chunk, map, uv) {
+  return THREE.ShaderChunk[chunk].replaceAll('texture2D( ' + map + ', ' + uv + ' )', 'capeTex( ' + map + ', ' + uv + ' )')
+}
 function capeShadeShader(shader, diffuse = 1) {
   shader.vertexShader = 'attribute vec2 capeMark;\nvarying vec2 vCapeMark;\n' + shader.vertexShader.replace('#include <begin_vertex>', '#include <begin_vertex>\n  vCapeMark = capeMark;')
   shader.fragmentShader = 'varying vec2 vCapeMark;\n' + shader.fragmentShader
-    .replace('#include <map_fragment>', '#include <map_fragment>\n  diffuseColor.rgb *= 1.0 - 0.25 * vCapeMark.y;')
+    .replace('#include <common>', '#include <common>\nvec4 capeTex(sampler2D s, vec2 u) { vec2 c = vCapeMark.x > 0.5 && vCapeMark.y < 0.5 && u.x > 0.258 && u.x < 0.305 && u.y > 0.027 && u.y < 0.038 ? vec2(u.x, u.y + 0.01171875) : u; return textureGrad(s, c, dFdx(u), dFdy(u)); }')
+    .replace('#include <map_fragment>', capeTexChunk('map_fragment', 'map', 'vMapUv') + '\n  diffuseColor.rgb *= 1.0 - 0.25 * vCapeMark.y;')
+    .replace('#include <roughnessmap_fragment>', capeTexChunk('roughnessmap_fragment', 'roughnessMap', 'vRoughnessMapUv'))
+    .replace('#include <normal_fragment_maps>', capeTexChunk('normal_fragment_maps', 'normalMap', 'vNormalMapUv'))
     .replace('#include <lights_physical_fragment>', '#include <lights_physical_fragment>\n  material.specularF90 = mix(material.specularF90, material.specularColor.g, vCapeMark.x);')
     .replace('#include <aomap_fragment>', '{ float capeSpec = 1.0 - 0.75 * vCapeMark.x - 0.15 * vCapeMark.y;\n    reflectedLight.directSpecular *= capeSpec; reflectedLight.indirectSpecular *= capeSpec; }\n' +
-      (diffuse < 1 ? `  { float capeDif = 1.0 - ${(1 - diffuse).toFixed(3)} * vCapeMark.x;\n    reflectedLight.directDiffuse *= capeDif; reflectedLight.indirectDiffuse *= capeDif; }\n` : '') + '  #include <aomap_fragment>')
+      (diffuse < 1 ? `  { float capeDif = 1.0 - ${(1 - diffuse).toFixed(3)} * vCapeMark.x;\n    reflectedLight.directDiffuse *= capeDif; reflectedLight.indirectDiffuse *= capeDif; }\n` : '') + '  ' + capeTexChunk('aomap_fragment', 'aoMap', 'vAoMapUv'))
 }
 function capeShadeMaterial(m) {
   if (!m?.isMeshStandardMaterial || capeShaded.has(m)) return m
   capeShaded.add(m)
   const prev = m.onBeforeCompile, key = m.customProgramCacheKey()
   m.onBeforeCompile = function (shader, r) { prev.call(this, shader, r); capeShadeShader(shader) }
-  m.customProgramCacheKey = () => key + '|cape-shade-3'
+  m.customProgramCacheKey = () => key + '|cape-shade-4'
   m.clone = function () { return capeShadeMaterial(Object.getPrototypeOf(this).clone.call(this)) }
   m.needsUpdate = true
   return m
@@ -36371,7 +36377,7 @@ Object.defineProperty(globalThis, 'gameHooks', { value: Object.freeze({
     const id = BOT_ID0 + i
     if (!players.has(id) && !addBot(i)) return null
     const c = players.get(id)
-    if (c.dead > 0) respawn(c)
+    if (c.dead > 0) { if (c.bot) botCorpseAdd(c); respawn(c) }
     const spot = clearAhead(me, dist, c.r, c.h)
     if (!spot) return null
     setCharPos(c, spot.x, spot.gy + c.h + c.r + 0.05, spot.z)
@@ -47605,11 +47611,12 @@ function botCorpseClaim(id, a) {
   return false
 }
 function botCorpseAdd(c) {
-  if (!isHost || !LV.faust || !c || ((c.goreMask | 0) & 12) === 12 || ![c.x, c.y, c.z].every(Number.isFinite) || c.y < -50) return null
+  const gm = (c?.gm ?? c?.goreMask) | 0
+  if (!isHost || !LV.faust || !c || (gm & 12) === 12 || ![c.x, c.y, c.z].every(Number.isFinite) || c.y < -50) return null
   const ry = avatars.get(c.id)?.mesh?.rotation.y ?? c.face ?? c.yaw ?? c.ai?.yaw ?? 0
-  const hit = carrierAt(c.x, c.y, c.z), ck = hit ? [hit.c.id, ...carrierLocal(hit.p, c.x, c.y, c.z).map(r2), +(ry - hit.p.yaw).toFixed(3)] : null
+  const hit = carrierAt(c.x, c.y, c.z), ck = hit ? [hit.c.id, ...carrierLocal(hit.p, c.x, c.y, c.z).map(r2), +(ry - hit.p.yaw).toFixed(3)] : c.deadCk ? [c.deadCk[0], r2(c.deadCk[1]), r2(c.deadCk[2]), r2(c.deadCk[3]), +(ry - (carriers.get(c.deadCk[0]) ? carrierPose(carriers.get(c.deadCk[0])).yaw : 0)).toFixed(3)] : null
   const test = !!(c.stillTest || hauntCrews.get(c.ai?.crew)?.env === 'test')
-  const e = { k: ++botCorpseSeq, id: c.id, cid: looksCid(c), cap: c.cap | 0, x: r2(c.x), y: r2(c.y), z: r2(c.z), ry: +ry.toFixed(3), gm: c.goreMask | 0, ck, t: Math.round(tickAt || now()), test }
+  const e = { k: ++botCorpseSeq, id: c.id, cid: looksCid(c), cap: c.cap | 0, x: r2(c.x), y: r2(c.y), z: r2(c.z), ry: +ry.toFixed(3), gm, ck, t: Math.round(tickAt || now()), test }
   botCorpses.push(e); botCorpseByKey.set(e.k, e); botCorpseOut.push({ e, n: 0 })
   botCorpseTrim()
   return e
@@ -47658,7 +47665,9 @@ function botCorpsesFrame() {
   const cx = camera.position.x, cz = camera.position.z, maxD = (STREET.draw?.ped || 140) + 20
   for (const e of botCorpses) {
     const [wx, wy, wz, wry] = botCorpseWorld(e), d = Math.hypot(wx - cx, wz - cz)
-    const vis = d < maxD && slFrus.intersectsSphere(slSph.set(slV.set(wx, wy, wz), 2.4))
+    const liveAv = !isHost && Math.abs(slNow() - e.t) < 600 ? avatars.get(e.id) : null
+    const waitLive = !!(liveAv?.mesh?.visible && liveAv.dying >= 0 && Math.hypot(liveAv.mesh.position.x - wx, liveAv.mesh.position.z - wz) < 1.5)
+    const vis = !waitLive && d < maxD && slFrus.intersectsSphere(slSph.set(slV.set(wx, wy, wz), 2.4))
     let rec = botCorpseAv.get(e.k)
     if (!rec && vis) {
       const M = modelFor(e.id, e.cid)
@@ -48557,7 +48566,7 @@ function teamUp(c, team) {
   else if (c.bot?.haunt) hauntDown(c)
   else if (c.bot && c.owner === undefined && !c.bot.squad && c.bot.rare) leaveRare(c)
   else {
-    for (const m of team.length ? team.filter(m => m.dead > 0 || m === c).sort((a, b) => !a.bot - !b.bot) : [c]) { m.downT = 0; if (isHost && !m.bot) rebalance(m); respawn(m); if (hooked.spawn) hookEmit('spawn', { who: hookWho(m) }) }
+    for (const m of team.length ? team.filter(m => m.dead > 0 || m === c).sort((a, b) => !a.bot - !b.bot) : [c]) { m.downT = 0; if (m.bot) botCorpseAdd(m); if (isHost && !m.bot) rebalance(m); respawn(m); if (hooked.spawn) hookEmit('spawn', { who: hookWho(m) }) }
     rollRare(c)
   }
 }
@@ -48605,7 +48614,7 @@ function spawnStill(name, mode) {
   const id = BOT_ID0 + i, shown = enemyName(BOTS[i].name)
   if (!players.has(id)) { if (!addBot(i)) return sysMsg(gameText('stillOff', { name: shown }), 'c'); if (conns.size) pushRoster() }
   const c = players.get(id)
-  if (c.dead > 0) respawn(c)
+  if (c.dead > 0) { if (c.bot) botCorpseAdd(c); respawn(c) }
   const yaw = input.yaw, spot = clearAhead(me, 5, c.r, c.h)
   if (!spot) return sysMsg('§cNo clear ground ahead.', 'c')
   const { x, z, gy } = spot
