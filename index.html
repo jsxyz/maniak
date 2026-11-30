@@ -11397,10 +11397,11 @@ const faustLamp = { texture: null, order: null, count: null, city: null, built: 
   stats: { builds: 0, lamps: 0, cellMax: 0, cut: 0, ms: 0, waits: 0 } }
 const faustLampUniforms = { faustLampGrid: { value: null }, faustLampArea: { value: new THREE.Vector4() },
   faustLampLight: { value: new THREE.Vector4() }, faustLampFade: { value: new THREE.Vector4() },
-  faustHeroFill: { value: new THREE.Vector4() }, faustHeroRim: { value: new THREE.Vector4() } }
+  faustHeroFill: { value: new THREE.Vector4() }, faustHeroRim: { value: new THREE.Vector4() },
+  faustAirCab: { value: [new THREE.Vector4(), new THREE.Vector4(), new THREE.Vector4(), new THREE.Vector4()] } }
 function faustLampGrid(plans = FAUST_NIGHT.grid.plans) {
   const F = faustState, G = FAUST_NIGHT.grid, L = FAUST_NIGHT.lamps, U = faustLampUniforms, S = faustLamp
-  if (!F || !camera || !LV.faust) { U.faustLampArea.value.w = 0; return }
+  if (!F || !camera || !LV.faust) { U.faustLampArea.value.w = 0; U.faustAirCab.value[0].w = 0; U.faustAirCab.value[2].w = 0; return }
   const look = FAUST_NIGHT.looks[activeLook] || FAUST_NIGHT.looks.other, colour = S.colour ||= new THREE.Color(L.color), R = L.range
   U.faustLampLight.value.set(colour.r * look.lamps, colour.g * look.lamps, colour.b * look.lamps, 1 / (R * R))
   U.faustLampFade.value.z = look.wet * (0.7 + 0.8 * weatherWetNow()); U.faustLampFade.value.w = weatherWetNow()
@@ -11455,7 +11456,37 @@ function faustLampGrid(plans = FAUST_NIGHT.grid.plans) {
   U.faustLampGrid.value = S.texture; U.faustLampArea.value.set(ox, oz, 1 / cell, n); U.faustLampFade.value.x = G.fade[0]; U.faustLampFade.value.y = G.fade[1]
   Object.assign(S.stats, { builds: S.stats.builds + 1, lamps, cellMax, cut, ms: +(performance.now() - t).toFixed(2) })
 }
-const FAUST_LAMP_PARS = 'uniform highp sampler2D faustLampGrid;\nuniform vec4 faustLampArea, faustLampLight, faustLampFade;\n'
+const FAUST_LAMP_PARS = 'uniform highp sampler2D faustLampGrid;\nuniform vec4 faustLampArea, faustLampLight, faustLampFade;\nuniform vec4 faustAirCab[4];\n'
+const FAUST_AIRCAB_GLSL = `
+if (faustAirCab[0].w > 0.0) {
+  vec3 cabWP = cameraPosition + geometryPosition * mat3(viewMatrix);
+  vec3 cabWN = geometryNormal * mat3(viewMatrix);
+  float cabTot = 0.0;
+  for (int k = 0; k < 2; k++) {
+    vec4 cabA = faustAirCab[k * 2];
+    if (cabA.w <= 0.0) break;
+    vec3 cabD = cabWP - cabA.xyz;
+    if (abs(cabD.y + 13.8) > 3.6 || dot(cabD.xz, cabD.xz) > 2950.0) continue;
+    vec2 cabSC = faustAirCab[k * 2 + 1].xy;
+    float cabLx = cabSC.y * cabD.x - cabSC.x * cabD.z, cabLy = cabD.y, cabLz = cabSC.x * cabD.x + cabSC.y * cabD.z;
+    if (abs(cabLx) > 8.2 || cabLy < -16.8 || cabLy > -11.15 || cabLz < -51.0 || cabLz > 21.0) continue;
+    vec3 cabN = vec3(cabSC.y * cabWN.x - cabSC.x * cabWN.z, cabWN.y, cabSC.x * cabWN.x + cabSC.y * cabWN.z);
+    float cabIn = (1.0 - smoothstep(5.65, 6.25, abs(cabLx))) * smoothstep(-16.65, -16.25, cabLy) * (1.0 - smoothstep(-11.45, -11.15, cabLy)) * smoothstep(-40.4, -39.4, cabLz) * (1.0 - smoothstep(19.4, 20.2, cabLz));
+    float cabGw = (1.0 - smoothstep(3.5, 4.2, abs(cabLx))) * smoothstep(-51.0, -47.5, cabLz) * (1.0 - smoothstep(-39.6, -38.4, cabLz)) * smoothstep(-16.5, -16.1, cabLy) * (1.0 - smoothstep(-12.6, -11.6, cabLy));
+    float cabDr = max(1.0 - smoothstep(1.5, 3.4, abs(cabLz + 25.0)), 1.0 - smoothstep(1.5, 3.4, abs(cabLz - 5.0))) * (1.0 - smoothstep(5.8, 7.8, abs(cabLx))) * smoothstep(-16.5, -16.1, cabLy) * (1.0 - smoothstep(-13.0, -12.1, cabLy));
+    float cabW = max(cabIn, max(cabGw * 0.45, cabDr * 0.55));
+    if (cabW <= 0.0) continue;
+    vec3 toSt = vec3((cabLx < 0.0 ? -3.2 : 3.2) - cabLx, -11.6 - cabLy, clamp(cabLz, -37.5, 17.5) - cabLz);
+    float dSt2 = max(dot(toSt, toSt), 1.6);
+    float stI = (0.46 + 0.54 * max(dot(cabN, toSt * inversesqrt(dSt2)), 0.0)) * 30.0 / (dSt2 + 4.0);
+    vec3 toWn = vec3((cabLx < 0.0 ? -5.7 : 5.7) - cabLx, -13.1 - cabLy, clamp(cabLz, -35.5, 15.5) - cabLz);
+    float dWn2 = max(dot(toWn, toWn), 2.2);
+    float wnI = (0.36 + 0.64 * max(dot(cabN, toWn * inversesqrt(dWn2)), 0.0)) * 14.0 / (dWn2 + 5.0);
+    cabTot += cabA.w * cabW * (stI + wnI + 0.68 + 0.24 * abs(cabN.z)) * 2.35;
+  }
+  if (cabTot > 0.0) reflectedLight.directDiffuse += cabTot * vec3(1.0, 0.78, 0.50) * BRDF_Lambert(material.diffuseColor);
+}
+`
 const faustLampGlsl = mode => mode === 'pbr' ? `
 if (faustLampArea.w > 0.0) {
   vec3 faustP = cameraPosition + geometryPosition * mat3(viewMatrix);
@@ -11509,7 +11540,7 @@ if (faustLampArea.w > 0.0) {
 function faustLampHook(shader, mode = false) {
   if (!shader.fragmentShader.includes('#include <lights_fragment_end>')) return
   Object.assign(shader.uniforms, faustLampUniforms)
-  shader.fragmentShader = FAUST_LAMP_PARS + shader.fragmentShader.replace('#include <lights_fragment_end>', '#include <lights_fragment_end>' + faustLampGlsl(mode))
+  shader.fragmentShader = FAUST_LAMP_PARS + shader.fragmentShader.replace('#include <lights_fragment_end>', '#include <lights_fragment_end>' + faustLampGlsl(mode) + FAUST_AIRCAB_GLSL)
 }
 THREE.Material.prototype.onBeforeCompile = function (shader) { faustLampHook(shader) }
 function faustHeroHook(shader) {
@@ -42093,7 +42124,7 @@ function slCarrierRec(ag, ck, r) {
 }
 function slTransit(cell, P, ci, cj) {
   const st = slState; if (!st || !P) return
-  const A = st.S * 48, rail = faustRail(st.seed, st.S)
+  const A = st.S * 48, rk = st.seed + ':' + st.S, rail = st.rail && st.railKey === rk ? st.rail : (st.railKey = rk, st.rail = faustRail(st.seed, st.S))
   for (const t of rail.stations) {
     const W = (al, ac) => t.dir === 'z' ? [t.c + ac, al] : [al, t.c + ac]
     const d = t.level + RAIL.car.floor, high = t.level > RAIL.level.low, V = RAIL.pav
@@ -42152,15 +42183,18 @@ function slTransit(cell, P, ci, cj) {
   }
   for (const lot of P.lots) if (lot.stop) {
     const x = lot.x, z = lot.z, y = lot.height + 0.4, rng = genRng(slHash(st.seed, ci, cj, 2733))
-    const base = SL_STOP_ID + (ci * 512 + cj) * 32, elev = [[x - 5.35, z - 5.35, x + 5.35, z + 5.35]]
+    const base = SL_STOP_ID + (ci * 512 + cj) * 32, lh = inLiftHouse(x, z, lot.height)[6]
+    const X0 = lh.cx - lh.ex - 0.42, X1 = lh.cx + lh.ex + 0.42, Z0 = lh.cz - lh.ez - 0.42, Z1 = lh.cz + lh.ez + 0.42
+    const elev = [[x - 4.85, z - 4.85, x - 0.85, z + 4.85], [x - 4.85, z - 4.85, x + 4.85, z - 0.85], [x - 4.85, Z1, x + 4.85, z + 4.85],
+      [X1, z - 4.85, x + 4.85, z + 4.85], [x - 4.85, z + 0.85, X0, z + 4.85], [x + 0.85, z - 4.85, x + 4.85, Z0]]
     const body = () => rng() * 5 | 0, tint = () => [0.82 + rng() * 0.3, 0.82 + rng() * 0.28, 0.82 + rng() * 0.26]
-    const loopPts = [[x - 4.2, z + 4.2], [x - 4.2, z - 4.2], [x + 4.3, z - 4.2], [x + 4.3, z - 1.8], [x - 1.8, z - 1.8], [x - 1.8, z + 4.2]]
+    const loopPts = [[x - 3.35, z + 4.1], [x - 3.35, z - 4.1], [x + 4.1, z - 4.1], [x + 4.1, z - 1.75], [x - 1.75, z - 1.75], [x - 1.75, z + 4.1]]
     const home = slLoop(loopPts, STREET.walk[0], 0)
     let n = 0
     cell.agents.push({ id: base + n++, kind: SL_K.idle, body: rng() < 0.5 ? 0 : 1, tint: [0.48, 0.54, 0.66], x: x - 1.35, z: z + 3.25, y, yaw: Math.atan2(-1, -0.45), clip: 'arms_folded', ph: rng(), venue: 'transit', role: 'attendant', elev, home })
-    cell.agents.push({ id: base + n++, kind: SL_K.idle, body: body(), tint: tint(), x: x - 4.55, z: z + 1.35, y, yaw: 0, clip: 'talk', ph: rng(), venue: 'transit', elev, home })
-    cell.agents.push({ id: base + n++, kind: SL_K.idle, body: body(), tint: tint(), x: x - 4.55, z: z + 2.45, y, yaw: Math.PI, clip: 'talk', ph: rng(), venue: 'transit', elev, home })
-    for (const [dx, dz, yw, cl] of [[-4.6, -2.3, -Math.PI / 2, 'phone'], [-2.0, -4.6, Math.PI, 'idle'], [2.1, -4.6, Math.PI, 'arms_folded'], [4.6, 1.8, Math.PI / 2, 'idle']])
+    cell.agents.push({ id: base + n++, kind: SL_K.idle, body: body(), tint: tint(), x: x - 4.45, z: z + 1.35, y, yaw: 0, clip: 'talk', ph: rng(), venue: 'transit', elev, home })
+    cell.agents.push({ id: base + n++, kind: SL_K.idle, body: body(), tint: tint(), x: x - 4.45, z: z + 2.45, y, yaw: Math.PI, clip: 'talk', ph: rng(), venue: 'transit', elev, home })
+    for (const [dx, dz, yw, cl] of [[-4.45, -2.3, -Math.PI / 2, 'phone'], [-2.0, -4.45, Math.PI, 'idle'], [2.1, -4.45, Math.PI, 'arms_folded'], [4.35, 1.8, Math.PI / 2, 'idle']])
       if (rng() < 0.88) cell.agents.push({ id: base + n++, kind: SL_K.idle, body: body(), tint: tint(), x: x + dx, z: z + dz, y, yaw: yw + (rng() - 0.5) * 0.25, clip: cl, ph: rng(), venue: 'transit', elev, home })
     for (let w = 0; w < 2; w++) {
       const pts = w ? loopPts.slice().reverse() : loopPts, v = STREET.walk[0] + rng() * (STREET.walk[1] - STREET.walk[0])
@@ -42179,7 +42213,7 @@ function slRideGroups() {
   for (const car of cars) {
     if (!car.carrier) continue
     const rng = genRng(slHash(st.seed, car.n, 2731)), base = SL_RIDE_ID + car.n * 32, ly = RAIL.car.floor
-    const lbox = [-0.64, -(car.end ? 4.35 : 5.35), 0.64, 5.35], aisle = slLoop([[0, -4.1], [0, 4.1]], STREET.walk[0], 0), agents = []
+    const lbox = [-0.36, -(car.end ? 4.25 : 4.95), 0.36, 4.95], aisle = slLoop([[0, -4.1], [0, 4.1]], STREET.walk[0], 0), agents = []
     const body = () => rng() * 5 | 0, tint = () => [0.82 + rng() * 0.3, 0.82 + rng() * 0.28, 0.82 + rng() * 0.26]
     let n = 0
     if (car.j === 0) agents.push({ id: base + n++, kind: SL_K.idle, body: 1, tint: [0.5, 0.54, 0.64], x: 0, z: -4.9, yaw: Math.PI, clip: 'sit', ph: rng(), rank: 0, venue: 'transit', role: 'motorman', carrier: car.key, ly, lbox })
@@ -42201,26 +42235,33 @@ function slRideGroups() {
     groups.push({ carrier: car.carrier, ly, span: 9, agents })
   }
   ships.forEach((c, si) => {
-    const rng = genRng(slHash(st.seed, si, 2732)), base = SL_RIDE_ID + 0x10000 + si * 32, ly = AIR.deck
-    const lbox = [-5.35, -34.5, 5.35, 18.8], aisleL = slLoop([[-3.55, -21.5], [-3.55, 16.5]], STREET.walk[0], 0), aisleR = slLoop([[3.55, 16.5], [3.55, -21.5]], STREET.walk[0], 0), agents = []
+    const rng = genRng(slHash(st.seed, si, 2732)), base = SL_RIDE_ID + 0x10000 + si * 64, ly = AIR.deck
+    const lbox = [-5.35, -35.2, 5.35, 18.8], aisleL = slLoop([[-3.45, -33.5], [-3.45, 17.0]], STREET.walk[0], 0), aisleR = slLoop([[3.45, 17.0], [3.45, -30.5]], STREET.walk[0], 0), agents = []
     const body = () => rng() * 5 | 0, tint = () => [0.82 + rng() * 0.3, 0.82 + rng() * 0.28, 0.82 + rng() * 0.26]
     let n = 0
-    const bzs = [-29.5, -20.2, -16.8, -12.8, -8.2, -4.2, 0.6, 9.2, 13.0, 16.2], seats = []
-    for (const s of [-1, 1]) for (const lz of bzs) seats.push([s * 1.88, lz, s * Math.PI / 2, s < 0 ? aisleL : aisleR])
-    for (let i = seats.length - 1; i > 0; i--) { const j = rng() * (i + 1) | 0; [seats[i], seats[j]] = [seats[j], seats[i]] }
-    const ns = 6 + (rng() * 3 | 0)
-    for (let i = 0; i < ns && i < seats.length; i++) {
-      const [lx, lz, lyw, hm] = seats[i]
-      agents.push({ id: base + n++, kind: SL_K.idle, body: body(), tint: tint(), x: lx, z: lz, yaw: lyw, clip: 'sit', ph: rng(), rank: 0, venue: 'transit', carrier: c.id, ly, lbox, home: hm })
+    for (const bay of [[-34.0, -31.5, -29.1], [-20.8, -18.2, -15.6, -13.0], [-8.8, -6.0, -3.2, -0.5, 1.6], [8.6, 11.1, 13.6, 16.2]]) {
+      const seats = []
+      for (const s of [-1, 1]) for (const lz of bay) seats.push([s * 1.88, lz, s * Math.PI / 2, s < 0 ? aisleL : aisleR])
+      for (let i = seats.length - 1; i > 0; i--) { const j = rng() * (i + 1) | 0; [seats[i], seats[j]] = [seats[j], seats[i]] }
+      const nb = 3 + (rng() * 2 | 0)
+      for (let i = 0; i < nb; i++) {
+        const [lx, lz, lyw, hm] = seats[i]
+        agents.push({ id: base + n++, kind: SL_K.idle, body: body(), tint: tint(), x: lx, z: lz, yaw: lyw, clip: 'sit', ph: rng(), rank: 0, venue: 'transit', carrier: c.id, ly, lbox, home: hm })
+      }
     }
-    agents.push({ id: base + n++, kind: SL_K.idle, body: body(), tint: tint(), x: 4.35, z: -6.4, yaw: 0, clip: 'talk', ph: rng(), rank: 0, venue: 'transit', carrier: c.id, ly, lbox, home: aisleR })
-    agents.push({ id: base + n++, kind: SL_K.idle, body: body(), tint: tint(), x: 4.35, z: -5.3, yaw: Math.PI, clip: 'talk', ph: rng(), rank: 0, venue: 'transit', carrier: c.id, ly, lbox, home: aisleR })
-    agents.push({ id: base + n++, kind: SL_K.idle, body: body(), tint: tint(), x: -4.45, z: 11.2, yaw: -Math.PI / 2, clip: ['idle', 'arms_folded', 'phone'][rng() * 3 | 0], ph: rng(), rank: 0, venue: 'transit', carrier: c.id, ly, lbox, home: aisleL })
-    for (const [lx, z0, z1, fy] of [[-3.55, -21.5, 16.5, -Math.PI / 2], [3.55, 16.5, -21.5, Math.PI / 2]]) {
+    agents.push({ id: base + n++, kind: SL_K.idle, body: body(), tint: tint(), x: 4.55, z: -6.4, yaw: 0, clip: 'talk', ph: rng(), rank: 0, venue: 'transit', carrier: c.id, ly, lbox, home: aisleR })
+    agents.push({ id: base + n++, kind: SL_K.idle, body: body(), tint: tint(), x: 4.55, z: -5.3, yaw: Math.PI, clip: 'talk', ph: rng(), rank: 0, venue: 'transit', carrier: c.id, ly, lbox, home: aisleR })
+    agents.push({ id: base + n++, kind: SL_K.idle, body: body(), tint: tint(), x: -4.55, z: 11.8, yaw: -Math.PI / 2, clip: ['idle', 'arms_folded', 'phone'][rng() * 3 | 0], ph: rng(), rank: 0, venue: 'transit', carrier: c.id, ly, lbox, home: aisleL })
+    agents.push({ id: base + n++, kind: SL_K.idle, body: body(), tint: tint(), x: 4.55, z: 13.8, yaw: Math.PI / 2, clip: ['idle', 'phone', 'arms_folded'][rng() * 3 | 0], ph: rng(), rank: 0, venue: 'transit', carrier: c.id, ly, lbox, home: aisleR })
+    for (const [lx, z0, z1, fy] of [[-3.45, -33.5, 17.0, -Math.PI / 2], [3.45, 17.0, -30.5, Math.PI / 2]]) {
       const v = 1.18 + rng() * 0.25, stops = new Map([[1, [4.5 + rng() * 5, 1, fy]]])
       agents.push({ id: base + n++, kind: SL_K.ped, body: body(), tint: tint(), rank: 0, venue: 'transit', carrier: c.id, ly, lbox, route: slLoop([[lx, z0], [lx, z1]], v, 0, stops, -rng() * 2e5) })
     }
-    groups.push({ carrier: c, ly, span: 42, agents })
+    const gwBox = [-3.35, -52.8, 3.35, -40.6], gwHome = slLoop([[-3.0, -51.2], [0, -41.0], [3.0, -51.2]], STREET.walk[0], 0)
+    agents.push({ id: base + n++, kind: SL_K.idle, body: 1, tint: [0.5, 0.56, 0.68], x: -2.65, z: -46.2, yaw: -Math.PI / 2 - 0.4, clip: 'arms_folded', ph: rng(), rank: 0, venue: 'transit', role: 'lookout', carrier: c.id, ly, lbox: gwBox, home: gwHome })
+    agents.push({ id: base + n++, kind: SL_K.idle, body: body(), tint: tint(), x: -6.45, z: -25.0, yaw: -Math.PI / 2, clip: ['idle', 'arms_folded', 'phone'][rng() * 3 | 0], ph: rng(), rank: 0, venue: 'transit', carrier: c.id, ly, lbox: [-15.2, -38.8, -6.35, 18.8], home: slLoop([[-7.2, -36.0], [-7.2, 16.0]], STREET.walk[0], 0) })
+    agents.push({ id: base + n++, kind: SL_K.idle, body: body(), tint: tint(), x: 6.45, z: 5.0, yaw: Math.PI / 2, clip: ['idle', 'phone', 'arms_folded'][rng() * 3 | 0], ph: rng(), rank: 0, venue: 'transit', carrier: c.id, ly, lbox: [6.35, -38.8, 15.2, 18.8], home: slLoop([[7.2, -36.0], [7.2, 16.0]], STREET.walk[0], 0) })
+    groups.push({ carrier: c, ly, span: 54, agents })
   })
   st.ridesKey = rk
   return st.rides = groups
@@ -42584,7 +42625,10 @@ function slPose(ag, t, o) {
   }
   if (amb) { slClip(ag, o, t); if (ag.venue === 'boxing') ringCrowd(ag, o, t) }
   if (ck && !worldRec) {
-    if (ag.lbox && !amb) { o.x = clamp(o.x, ag.lbox[0], ag.lbox[2]); o.z = clamp(o.z, ag.lbox[1], ag.lbox[3]) }
+    if (ag.lbox && !amb) {
+      o.x = clamp(o.x, ag.lbox[0], ag.lbox[2]); o.z = clamp(o.z, ag.lbox[1], ag.lbox[3])
+      if (o.down && ck.rail) { const dz = (r?.z1 ?? 0) - (r?.z ?? 0); o.yaw = (Math.abs(dz) > 0.05 ? dz >= 0 : slRnd(ag.id, 89) < 0.5 ? true : false) ? Math.PI + (slRnd(ag.id, 91) - 0.5) * 0.2 : (slRnd(ag.id, 91) - 0.5) * 0.2 }
+    }
     const P = ck.pose(t), w = carrierWorld(P, o.x, ag.ly + o.y, o.z)
     o.x = w[0]; o.y = w[1]; o.z = w[2]; o.yaw = slWrap(P.yaw + o.yaw); o.cv = carrierPointV(P, w[0], w[2])
   }
@@ -43848,12 +43892,16 @@ function slFrame(t, dt, obl) {
   for (const ag of lineR) slAvoidPose(ag, T)
   slAvoidIndex(st.frame)
   slAv.drawn.length = 0
-  for (const cell of cellsNear) for (const ag of cell.agents) {
-    const e = ag._av; if (!e) continue
-    const p = e.p; e.nd = null
-    const py = p.y || 0
-    if (p.hidden || p.scale <= 0.01 || Math.abs(py - cy) >= D.ped || !(ag.kind === SL_K.cyclist ? near(p.x, p.z, D.bike) && seen(p.x, py + 1, p.z, 2.4) : near(p.x, p.z, D.ped) && seen(p.x, py + 1, p.z, 2.2))) continue
-    e.nd = e.far ? slNudgeFar(ag, p, dt) : slNudge(ag, p, slAvoidList(ag, p, pushers), cell, dt); e.dr = st.frame; slAv.drawn.push(e)
+  for (const cell of cellsNear) {
+    const ornOk = !!faustState.chunks.get(cell.key)?.visual?.parent
+    for (const ag of cell.agents) {
+      const e = ag._av; if (!e) continue
+      const p = e.p; e.nd = null
+      const py = p.y || 0
+      if (!ornOk && ag.id >= SL_STOP_ID && ag.id < SL_RIDE_ID && py > 3) continue
+      if (p.hidden || p.scale <= 0.01 || Math.abs(py - cy) >= D.ped || !(ag.kind === SL_K.cyclist ? near(p.x, p.z, D.bike) && seen(p.x, py + 1, p.z, 2.4) : near(p.x, p.z, D.ped) && seen(p.x, py + 1, p.z, 2.2))) continue
+      e.nd = e.far ? slNudgeFar(ag, p, dt) : slNudge(ag, p, slAvoidList(ag, p, pushers), cell, dt); e.dr = st.frame; slAv.drawn.push(e)
+    }
   }
   for (const ag of lineR) {
     const e = ag._av, p = e.p; e.nd = null
@@ -43862,9 +43910,11 @@ function slFrame(t, dt, obl) {
   }
   slAvoidSeparate(st.frame, dt)
   for (const cell of cellsNear) {
+    const ornOk = !!faustState.chunks.get(cell.key)?.visual?.parent
     for (const ag of cell.agents) {
       if (ag.rank >= qn && !ag.venue && !st.byId.has(ag.id)) continue
       const p = ag._av.p
+      if (!ornOk && ag.id >= SL_STOP_ID && ag.id < SL_RIDE_ID && (p.y || 0) > 3) continue
       if (p.rec?.kind === 2 && T - p.rec.t > STREET.backS * 1000 - 8000 && !slHold.has(ag.id) && slHoldEval(ag, T, true)) slHoldSet(ag.id, { key: p.rec.key, ekey: null, ag, at: T, amb: true })
       slLieNote(ag, p, cx, cz, T)
       if (ag.kind === SL_K.cyclist) {
@@ -49381,6 +49431,7 @@ function airMaterial(m) {
   if (!m.isMeshStandardMaterial) return m
   m.fog = false
   m.onBeforeCompile = sh => {
+    faustLampHook(sh)
     sh.uniforms.airHaze = airHazeColor; sh.uniforms.airSky = airSkyColor
     sh.fragmentShader = 'uniform vec3 airHaze;\nuniform vec3 airSky;\n' + sh.fragmentShader.replace('#include <fog_fragment>', `#include <fog_fragment>
       float airD = length(vViewPosition);
@@ -49389,7 +49440,7 @@ function airMaterial(m) {
       gl_FragColor.rgb = mix(gl_FragColor.rgb, airSky, airF);
       if (airF > fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715))))) discard;`)
   }
-  m.customProgramCacheKey = () => 'air-haze-2'
+  m.customProgramCacheKey = () => 'air-haze-3'
   m.userData.shared = true
   return m
 }
@@ -49401,6 +49452,16 @@ function airKitLoad(kind = 'zep') {
   rigFetch(K.file).then(g => {
     const mats = new Map()
     g.scene.traverse(n => { if (!n.isMesh) return
+      if (kind === 'zep' && (n.name.startsWith('zep_lod0') || n.parent?.name === 'zep_lod0_body')) {
+        const P = n.geometry.attributes.position, U = n.geometry.attributes.uv
+        if (P && U) {
+          for (let i = 0; i < P.count; i++)
+            if (Math.abs(P.getY(i) + 0.224) < 0.001 && Math.abs(Math.abs(P.getX(i)) - 0.0215) < 0.012 && Math.abs(U.getY(i) - 0.344) < 0.02)
+              if (P.isInterleavedBufferAttribute) P.data.array[i * P.data.stride + P.offset + 1] -= P.normalized ? 16 : 0.0005
+              else P.array[i * P.itemSize + 1] -= P.normalized ? 16 : 0.0005
+          if (P.isInterleavedBufferAttribute) P.data.needsUpdate = true; else P.needsUpdate = true
+        }
+      }
       n.geometry.userData.shared = true; n.receiveShadow = true
       n.material = mats.get(n.material) || (mats.set(n.material, airMaterial(n.material)), n.material) })
     K.scene = g.scene
@@ -49495,8 +49556,10 @@ function airDraw() {
   if (V.far.parent !== faustState?.skyScene && faustState?.skyScene) faustState.skyScene.add(V.far)
   const cp = camera.position, bg = scene?.background
   airSkyColor.value.copy(bg?.isColor ? bg : airHazeColor.value)
+  let z0 = null, d0 = 190, z1 = null, d1 = 190
   for (const s of V.ships) {
     const p = s.pose(t), d = Math.hypot(p.x - cp.x, p.y - cp.y, p.z - cp.z), zep = s.kind === 'zep', R = zep ? AIR.lod : PLANE_LOOK.lods
+    if (zep && d < d1) { if (d < d0) { d1 = d0; z1 = z0; d0 = d; z0 = p } else { d1 = d; z1 = p } }
     s.root.visible = d < AIR.fade[1]
     if (!s.root.visible) continue
     s.root.position.set(p.x, p.y, p.z); s.root.rotation.set(p.pitch || 0, p.yaw, p.bank || 0, 'YXZ'); s.root.matrixAutoUpdate = true
@@ -49508,6 +49571,9 @@ function airDraw() {
     if (s.root.parent !== into) into.add(s.root)
     s.root.updateMatrixWorld(true)
   }
+  const cabU = faustLampUniforms.faustAirCab.value, lk = activeLook === 'ink' ? 0.42 : activeLook === 'realistic' ? 0.68 : 1
+  if (z0) { cabU[0].set(z0.x, z0.y, z0.z, lk * clamp((190 - d0) / 45, 0, 1)); cabU[1].set(Math.sin(z0.yaw), Math.cos(z0.yaw), 0, 0) } else cabU[0].set(0, 0, 0, 0)
+  if (z1) { cabU[2].set(z1.x, z1.y, z1.z, lk * clamp((190 - d1) / 45, 0, 1)); cabU[3].set(Math.sin(z1.yaw), Math.cos(z1.yaw), 0, 0) } else cabU[2].set(0, 0, 0, 0)
 }
 const AIRP = { speed: AIR.speed, accel: AIR.accel, brake: AIR.decel, coast: 0.25, reverse: 0.3, turn: 0.2, turnMin: 0.35, turnT: 2, climb: 3, climbT: 4,
   minY: 40, maxY: 1200, edge: 300, helm: [0, -37], reach: 6, away: 3500, again: 600, hold: 3000, stop: 1.5, panic: 3, gap: 6,
