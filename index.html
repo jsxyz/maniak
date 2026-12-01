@@ -14075,8 +14075,8 @@ function faustSkyWeather(far) {
  float faustBeamFar = mix(smoothstep(0.0, 0.22, faustBeamV) * (0.12 + 0.88 * smoothstep(0.15, 0.85, faustBeamV)), smoothstep(0.0, mix(0.28, 0.42, faustBeamPris), faustBeamV) * faustBeamV, step(0.5, faustBeamFadeV));
  float faustBeamLen = mix(faustBeamFar * faustBeamSrc * faustBeamNear * faustBeamFloor, faustBeamV, faustBeamGlow);
  float faustBeamRealK = mix(1.0, mix(1.0, 0.36 * pow(faustBeamCore, 1.6) * smoothstep(0.05, 0.45, faustBeamV), faustBeamRoof) * mix(1.0, 0.65, faustBeamPris), faustBeamReal);
- if (faustBeamInk > 0.5) { float inkCore = smoothstep(0.78, 0.98, faustBeamFace);
-   diffuseColor.rgb = vec3(1.0); diffuseColor.a = inkCore * inkCore * smoothstep(0.18, 0.52, faustBeamV) * faustBeamSrc * faustBeamNear * faustBeamFloor * faustBeamDim; }
+ if (faustBeamInk > 0.5) { float inkCore = smoothstep(0.68, 0.98, faustBeamFace);
+   diffuseColor.rgb = vec3(0.78); diffuseColor.a *= (inkCore * inkCore * inkCore) * mix(smoothstep(0.16, 0.52, faustBeamV) * faustBeamSrc * faustBeamNear * faustBeamFloor, faustBeamV, faustBeamGlow) * faustBeamDim; }
  else diffuseColor.a *= (faustBeamCore * faustBeamCore * faustBeamCore) * faustBeamLen * faustBeamRealK * faustBeamDim;`)
   }
   beamMaterial.customProgramCacheKey = () => 'faust-downlight-6e'
@@ -27533,7 +27533,7 @@ function requestLook(name) {
   return pending.promise
 }
 
-const inkUniforms = { inkScreenLines: { value: false }, inkWriteNormals: { value: false }, inkEnabled: { value: false }, inkExtent: { value: 960 }, inkDark: { value: new THREE.Vector4(0.0003, 0.035, 0.06, 0.20) } }
+const inkUniforms = { inkScreenLines: { value: false }, inkWriteNormals: { value: false }, inkEnabled: { value: false }, inkExtent: { value: 960 }, inkDark: { value: new THREE.Vector4(0.0003, 0.024, 0.08, 0.26) } }
 const inkPatched = new WeakSet()
 let activeLook = null, inkPost = null
 const lookStats = { look: 'plain', passes: 0, calls: 0, triangles: 0, targetBytes: 0 }
@@ -27573,10 +27573,18 @@ function inkPrepare(root, inSky = root === faustState?.skyScene) {
         m.onBeforeCompile = function(shader, r) {
           previous.call(this, shader, r)
           if (shader.fragmentShader.includes('inkNormalOutput')) return
-          shader.fragmentShader = 'layout(location = 1) out highp vec4 inkNormalOutput;\n' + shader.fragmentShader.replace(/void\s+main\s*\(\s*\)\s*\{/, 'void main() { inkNormalOutput = vec4(0.0);')
+          if (m.isPointsMaterial) Object.assign(shader.uniforms, inkUniforms)
+          shader.fragmentShader = 'layout(location = 1) out highp vec4 inkNormalOutput;\n' + (m.isPointsMaterial ? 'uniform bool inkEnabled;\n' : '') + shader.fragmentShader.replace(/void\s+main\s*\(\s*\)\s*\{/, 'void main() { inkNormalOutput = vec4(0.0);')
+          if (m.isPointsMaterial) shader.fragmentShader = shader.fragmentShader.replace('#include <opaque_fragment>', `#include <opaque_fragment>
+            if (inkEnabled) {
+              float inkPL = dot(gl_FragColor.rgb, vec3(0.2126, 0.7152, 0.0722));
+              float inkPR = smoothstep(0.05, 0.20, gl_FragColor.r - max(gl_FragColor.g, gl_FragColor.b));
+              float inkPW = step(gl_FragColor.b * 1.4 + 0.08, gl_FragColor.r) * step(gl_FragColor.b * 1.2, gl_FragColor.g);
+              gl_FragColor.rgb = mix(vec3(inkPL), gl_FragColor.rgb, max(inkPR, inkPW));
+            }`)
         }
         m.onBeforeCompile.inkHook = true
-        m.customProgramCacheKey = () => cache + '|ink-output-1'; m.needsUpdate = true
+        m.customProgramCacheKey = () => cache + (m.isPointsMaterial ? '|ink-output-2' : '|ink-output-1'); m.needsUpdate = true
         continue
       }
       inkPatched.add(m)
@@ -27620,9 +27628,11 @@ function inkPrepare(root, inSky = root === faustState?.skyScene) {
             return 1.0 - smoothstep(width - aa, width + aa, d);
           }
           float inkRamp(float t) {
-            float q = clamp(t, 0.0, 1.0) * 7.0, w = max(fwidth(q) * 0.8, 0.12);
-            float stepped = (floor(q) + smoothstep(0.5 - w, 0.5 + w, fract(q)) * 0.0 + smoothstep(0.5 - w, 0.5 + w, fract(q))) / 7.0;
-            return mix(t, stepped, 0.55);
+            float p = sqrt(clamp(t, 0.0, 1.0));
+            float q = p * 9.0, w = max(fwidth(q) * 0.8, 0.16);
+            float stepped = (floor(q) + smoothstep(0.5 - w, 0.5 + w, fract(q))) / 9.0;
+            float r = mix(p, stepped, 0.28);
+            return r * r;
           }
           float inkAlbedo(float base, float hi, float floorK) {
             return floorK + (1.0 - floorK) * smoothstep(0.005, hi, base);
@@ -27636,7 +27646,7 @@ function inkPrepare(root, inSky = root === faustState?.skyScene) {
           light = max(light, 0.10 + 0.55 * keyLight);
           float lum = pow(clamp(light / 0.8, 0.0, 1.0), 0.8);
           float inkRedK = inkRed(diffuseColor.rgb);
-          float alb = mix(inkAlbedo(base, 0.30, 0.13), 0.7, inkRedK);
+          float alb = mix(inkAlbedo(base, 0.30, 0.04), 0.7, inkRedK);
           float facing = abs(dot(normal, normalize(-inkViewPosition)));
           float tone0 = lum * alb * 0.78;
           float keyEdge = smoothstep(0.30, 0.75, keyLight) * (1.0 - smoothstep(0.18, 0.46, facing));
@@ -27653,32 +27663,35 @@ function inkPrepare(root, inSky = root === faustState?.skyScene) {
           float base = inkLuma(diffuseColor.rgb);
           float light = inkLuma(reflectedLight.directDiffuse + reflectedLight.indirectDiffuse) / max(base, 0.0001);
           float lightRaw0 = light;
-          ${!paper && !sky ? 'light = max(light, 0.40 + 0.30 * max(0.0, dot(normal, normalize(mat3(viewMatrix) * vec3(-28.0, 18.0, 14.0)))));' : 'light = max(light, 0.30);'}
-          float lum = pow(clamp(light / 0.85, 0.0, 1.0), 0.8);
+          ${!paper && !sky ? 'light = max(light, 0.28 + 0.34 * max(0.0, dot(normal, normalize(mat3(viewMatrix) * vec3(-28.0, 18.0, 14.0)))));' : 'light = max(light, 0.28);'}
+          float lum = pow(clamp(light / 0.88, 0.0, 1.0), 0.76);
           vec3 n = abs(cross(dFdx(inkPoint), dFdy(inkPoint)));
           float ny = n.y / max(length(n), 0.00001);
           float vertical = 1.0 - smoothstep(0.3, 0.8, ny);
-          ${paper ? 'lum = mix(0.20, 1.0, pow(clamp(lightRaw0 / 0.45, 0.0, 1.0), 0.55));' : ''}
+          ${paper ? 'lum = mix(0.22, 0.96, pow(clamp(lightRaw0 / 0.68, 0.0, 1.0), 0.65));' : ''}
           float wy = inkWorldPoint.y;
-          float climb = mix(0.45, 1.0, smoothstep(0.0, 8.0, wy)) * (1.0 - 0.45 * smoothstep(25.0, 160.0, wy));
-          lum *= mix(1.0, climb, vertical * (${paper ? '1.0' : sky ? '0.0' : '0.4'}));
+          float climb = mix(0.58, 1.0, smoothstep(0.0, 7.0, wy)) * (1.0 - 0.22 * smoothstep(40.0, 200.0, wy));
+          ${paper ? 'float wallWash = 0.90 + 0.10 * sin(inkWorldPoint.x * 0.075 + sin(inkWorldPoint.z * 0.06) * 1.4) * cos(wy * 0.12); climb *= mix(1.0, wallWash, vertical);' : ''}
+          lum *= mix(1.0, climb, vertical * (${paper ? '1.0' : sky ? '0.0' : '0.45'}));
           float blood = inkRed(diffuseColor.rgb);
-          float albF = mix(inkAlbedo(base, ${paper ? '0.03' : '0.16'}, ${paper ? '0.12' : '0.55'}), 0.85, blood);
+          float baseP = sqrt(max(base, 0.0));
+          float albF = mix(${paper ? 'mix(0.32, 0.92, smoothstep(0.08, 0.76, baseP))' : 'mix(0.30, 0.92, smoothstep(0.08, 0.80, baseP))'}, 0.85, blood);
           float formK = smoothstep(-0.25, 0.75, dot(normal, normalize(mat3(viewMatrix) * vec3(-28.0, 18.0, 14.0))));
-          ${sky && !globe ? 'lum = pow(lum, 2.4) * mix(0.14, 1.0, formK);' : globe ? '' : paper ? 'lum *= mix(0.62, 1.0, formK);' : 'lum *= mix(0.34, 1.0, formK);'}
-          float tone0 = min(lum * albF * 1.12, 0.97);
+          ${sky && !globe ? 'lum = pow(lum, 2.4) * mix(0.14, 1.0, formK);' : globe ? '' : paper ? 'lum *= mix(0.42, 1.0, formK);' : 'lum *= mix(0.38, 1.0, formK);'}
+          float rawTone = lum * albF;
+          float hiEdge = smoothstep(0.52, 0.88, rawTone) * smoothstep(0.62, 0.96, formK) * smoothstep(0.50, 0.90, lightRaw0);
+          float tone0 = clamp(rawTone * 0.94 + 0.18 * hiEdge, 0.0, 0.94);
           ${globe ? 'tone0 = clamp(0.10 + 0.80 * base, 0.10, 0.90);' : ''}
-          tone0 += 0.10 * smoothstep(0.78, 1.0, lum * albF);
           ${inkWallMask ? `float maskNear = ${FAUST_COLORS.map(h => { const c = new THREE.Color(h); return 'distance(diffuseColor.rgb, vec3(' + [c.r, c.g, c.b].map(v => v.toFixed(4)).join(', ') + '))' }).reduce((a, b) => 'min(' + a + ', ' + b + ')')};
-          tone0 *= mix(0.34, 1.0, step(0.006, maskNear));` : ''}
-          ${sky || globe ? '' : 'tone0 *= mix(0.12, 1.0, 1.0 - smoothstep(0.30, 0.65, -(vec4(normal, 0.0) * viewMatrix).y));'}
+          tone0 *= mix(0.84, 1.0, step(0.006, maskNear));` : ''}
+          ${sky || globe ? '' : 'tone0 *= mix(0.34, 1.0, 1.0 - smoothstep(0.30, 0.65, -(vec4(normal, 0.0) * viewMatrix).y));'}
           float paving = step(max(n.x, n.z), n.y) * (1.0 - step(0.2, inkPoint.y));
           if (paving > 0.5) {
             float road = base < 0.06 ? 0.44 : base < 0.20 ? 0.56 : base < 0.50 ? 0.72 : 0.86;
             float wash = 0.78 + 0.22 * sin(inkPoint.x * 0.21 + sin(inkPoint.z * 0.17) * 2.0) * sin(inkPoint.z * 0.19 + inkPoint.x * 0.05);
             float lumG = pow(clamp(max(lightRaw0, 0.10) / 0.85, 0.0, 1.0), 1.5);
             float farK = 1.0 - 0.55 * smoothstep(15.0, 180.0, distance(inkWorldPoint.xz, cameraPosition.xz));
-            tone0 = road * mix(0.30, 1.6, lumG) * wash * farK;
+            tone0 = road * mix(0.32, 1.32, lumG) * wash * farK;
           }
           vec3 eye = normalize(-inkViewPosition);
           float facing = abs(dot(normal, eye));
@@ -27734,7 +27747,7 @@ function inkPrepare(root, inSky = root === faustState?.skyScene) {
               if (inkEnabled) {
                 vec2 cells = vMapUv * vec2(4.0, 8.0);
                 inkGridFade = smoothstep(0.20, 0.38, max(length(dFdx(cells)), length(dFdy(cells))));
-                diffuseColor.rgb = mix(diffuseColor.rgb, ${farSky ? 'max(inkBaseAlbedo, vec3(0.085, 0.09, 0.10))' : 'inkBaseAlbedo * 0.45'}, inkGridFade * ${farSky ? '0.68' : '1.0'});
+                diffuseColor.rgb = mix(diffuseColor.rgb, ${farSky ? 'max(inkBaseAlbedo, vec3(0.15, 0.16, 0.175))' : 'inkBaseAlbedo * 0.68'}, inkGridFade * ${farSky ? '0.68' : '1.0'});
               }
             #endif`)
           .replace('#include <emissivemap_fragment>', '#include <emissivemap_fragment>\n if (inkEnabled) totalEmissiveRadiance *= 1.0 - inkGridFade * ' + (farSky ? '0.45' : '1.0') + ';')
@@ -27750,7 +27763,7 @@ function inkPrepare(root, inSky = root === faustState?.skyScene) {
           }`)
       }
       m.onBeforeCompile.inkHook = true
-      m.customProgramCacheKey = () => key + '|ink-8|' + Number(paper) + Number(cloud) + Number(globe) + Number(sky) + Number(facade) + Number(farSky) + Number(groundLight) + Number(character) + Number(signal) + Number(vehicleLamp) + Number(vehicleLamps) + Number(inkWallMask) + (water ? 'w' : '')
+      m.customProgramCacheKey = () => key + '|ink-9|' + Number(paper) + Number(cloud) + Number(globe) + Number(sky) + Number(facade) + Number(farSky) + Number(groundLight) + Number(character) + Number(signal) + Number(vehicleLamp) + Number(vehicleLamps) + Number(inkWallMask) + (water ? 'w' : '')
       m.needsUpdate = true
     }
   })
@@ -27816,27 +27829,38 @@ const INK_AO = { strength: 0.9, shape: [0.08, 1.4, 3.2, 0.02], band: [0.05, 0.7]
 function inkTarget(width, height, outlines, displayWidth = width, displayHeight = height, separateNormals = false, field = false) {
   if (inkPost && (inkPost.outlines !== outlines || inkPost.separateNormals !== separateNormals || inkPost.field !== field)) inkDispose(outlines)
   if (!inkPost) {
-    const target = new THREE.WebGLRenderTarget(width, height, { minFilter: THREE.LinearFilter, magFilter: THREE.LinearFilter, depthBuffer: true, count: outlines && !separateNormals ? 2 : 1 })
+    const rtType = (renderer.extensions.has('EXT_color_buffer_float') || renderer.extensions.has('EXT_color_buffer_half_float')) ? THREE.HalfFloatType : THREE.UnsignedByteType
+    const target = new THREE.WebGLRenderTarget(width, height, { minFilter: THREE.LinearFilter, magFilter: THREE.LinearFilter, depthBuffer: true, type: rtType, count: outlines && !separateNormals ? 2 : 1 })
     target.texture.colorSpace = THREE.SRGBColorSpace
     if (outlines && !separateNormals) {
       target.depthTexture = new THREE.DepthTexture(width, height, THREE.UnsignedIntType)
       target.textures[1].minFilter = target.textures[1].magFilter = THREE.NearestFilter
     }
-    const aaTarget = new THREE.WebGLRenderTarget(width, height, { depthBuffer: false, minFilter: THREE.LinearFilter, magFilter: THREE.LinearFilter })
+    const aaTarget = new THREE.WebGLRenderTarget(width, height, { depthBuffer: false, minFilter: THREE.LinearFilter, magFilter: THREE.LinearFilter, type: rtType })
     aaTarget.texture.colorSpace = THREE.SRGBColorSpace
     const normalTarget = separateNormals ? new THREE.WebGLRenderTarget(displayWidth, displayHeight, { minFilter: THREE.NearestFilter, magFilter: THREE.NearestFilter, depthBuffer: true }) : outlines ? target : null
     if (separateNormals) normalTarget.depthTexture = new THREE.DepthTexture(displayWidth, displayHeight, THREE.UnsignedIntType)
     const normalMaterial = separateNormals ? new THREE.MeshNormalMaterial({ toneMapped: false }) : null
     const aoTarget = new THREE.WebGLRenderTarget(Math.ceil(width / 2), Math.ceil(height / 2), { depthBuffer: false, minFilter: THREE.LinearFilter, magFilter: THREE.LinearFilter })
     const material = new THREE.ShaderMaterial({ depthTest: false, depthWrite: false, toneMapped: false,
-      uniforms: { fieldOnly: { value: field }, aoTex: { value: aoTarget.texture }, aoK: { value: INK_AO.strength }, aoTexel: { value: new THREE.Vector2() }, inkFog: { value: new THREE.Vector3(0, 1, 0) }, colour: { value: aaTarget.texture }, normals: { value: separateNormals ? normalTarget.texture : target.textures[1] }, depth: { value: normalTarget?.depthTexture },
+      uniforms: { fieldOnly: { value: field }, aoTex: { value: aoTarget.texture }, aoK: { value: INK_AO.strength * 0.82 }, aoTexel: { value: new THREE.Vector2() }, inkFog: { value: new THREE.Vector3(0, 1, 0) }, colour: { value: aaTarget.texture }, normals: { value: separateNormals ? normalTarget.texture : target.textures[1] }, depth: { value: normalTarget?.depthTexture },
         texel: { value: new THREE.Vector2() }, nearFar: { value: new THREE.Vector2() }, projection: { value: new THREE.Vector2() }, geometryTexel: { value: new THREE.Vector2() }, up: { value: new THREE.Vector3() } },
       vertexShader: `varying vec2 vUv; void main() { vUv = uv; gl_Position = vec4(position.xy, 0.0, 1.0); }`,
       fragmentShader: `uniform sampler2D colour, normals, depth, aoTex; uniform bool fieldOnly; uniform float aoK; uniform vec2 aoTexel; uniform vec3 inkFog;
         uniform vec2 texel, geometryTexel, nearFar, projection; uniform vec3 up; varying vec2 vUv;
         float distanceAt(vec2 p) { float d = texture2D(depth, p).x; return nearFar.x * nearFar.y / (nearFar.y - d * (nearFar.y - nearFar.x)); }
         vec3 pointAt(vec2 p, float z) { p = (floor(p / geometryTexel) + 0.5) * geometryTexel; return vec3((p * 2.0 - 1.0) * projection * z, -z); }
-        float aoAt(vec2 p) { vec2 h = aoTexel; return 0.25 * (texture2D(aoTex, p + h).r + texture2D(aoTex, p - h).r + texture2D(aoTex, p + vec2(h.x, -h.y)).r + texture2D(aoTex, p + vec2(-h.x, h.y)).r); }
+        float aoAt(vec2 p, float z) {
+          vec2 h = aoTexel * 0.65;
+          float acc = texture2D(aoTex, p).r, wsum = 1.0, tol = max(z * 0.08, 0.25);
+          vec2 o0 = p + h, o1 = p - h, o2 = p + vec2(h.x, -h.y), o3 = p + vec2(-h.x, h.y);
+          float w1 = 1.0 - smoothstep(tol * 0.5, tol * 2.0, abs(z - distanceAt(o0)));
+          float w2 = 1.0 - smoothstep(tol * 0.5, tol * 2.0, abs(z - distanceAt(o1)));
+          float w3 = 1.0 - smoothstep(tol * 0.5, tol * 2.0, abs(z - distanceAt(o2)));
+          float w4 = 1.0 - smoothstep(tol * 0.5, tol * 2.0, abs(z - distanceAt(o3)));
+          acc += texture2D(aoTex, o0).r * w1 + texture2D(aoTex, o1).r * w2 + texture2D(aoTex, o2).r * w3 + texture2D(aoTex, o3).r * w4;
+          return acc / (wsum + w1 + w2 + w3 + w4);
+        }
         float boundary(vec2 offset, vec4 centre, float z, bool forward) {
           vec2 p = vUv + offset * texel;
           vec4 adjacent = texture2D(normals, p);
@@ -27868,9 +27892,11 @@ function inkTarget(width, height, outlines, displayWidth = width, displayHeight 
                            max(inside.z == 1.0 ? 1.0 : 0.0, inside.w == 1.0 ? 1.0 : 0.0));
           float fogLine = inkFog.z * smoothstep(inkFog.x, inkFog.y, z);
           vec4 sceneColour = texture2D(colour, vUv);
-          vec3 shaded = sceneColour.rgb * (1.0 - aoK * aoAt(vUv) * smoothstep(0.92, 0.98, sceneColour.a));
+          vec3 shaded = sceneColour.rgb * (1.0 - aoK * aoAt(vUv, z) * smoothstep(0.92, 0.98, sceneColour.a));
           gl_FragColor = vec4(mix(shaded, vec3(0.004), edge * (1.0 - 0.9 * fogLine)), 1.0);
           #include <colorspace_fragment>
+          float inkDither = fract(52.9829189 * fract(dot(floor(gl_FragCoord.xy), vec2(0.06711056, 0.00583715)))) - 0.5;
+          gl_FragColor.rgb = clamp(gl_FragColor.rgb + inkDither / 255.0, 0.0, 1.0);
         }` })
     const mesh = new THREE.Mesh(new THREE.PlaneGeometry(2, 2), material), postScene = new THREE.Scene()
     mesh.frustumCulled = false; postScene.add(mesh)
@@ -27890,10 +27916,9 @@ function inkTarget(width, height, outlines, displayWidth = width, displayHeight 
             vec3 N = normalize(n.rgb * 2.0 - 1.0), here = pointAt(vUv, z);
             vec3 T = normalize(abs(N.y) < 0.9 ? cross(N, vec3(0.0, 1.0, 0.0)) : cross(N, vec3(1.0, 0.0, 0.0)));
             vec3 B = cross(N, T);
-            vec2 cell = mod(floor(gl_FragCoord.xy), 4.0), lo = mod(cell, 2.0), hi = floor(cell / 2.0);
-            float spin = (abs(lo.x - lo.y) * 8.0 + lo.y * 4.0 + abs(hi.x - hi.y) * 2.0 + hi.y + 0.5) / 16.0, occluded = 0.0;
+            float spin = fract(52.9829189 * fract(dot(floor(gl_FragCoord.xy), vec2(0.06711056, 0.00583715)))), occluded = 0.0;
             for (int i = 0; i < 16; i++) {
-              float f = (float(i) + 0.5) / 16.0, a = f * 15.0796 + spin * 6.2831853, rr = sqrt(f);
+              float f = (float(i) + 0.5) / 16.0, a = float(i) * 2.3999632 + spin * 6.2831853, rr = sqrt(f);
               vec3 p = here + (T * (cos(a) * rr) + B * (sin(a) * rr) + N * sqrt(max(1.0 - rr * rr, 0.0))) * (R * mix(0.3, 1.0, f));
               float zs = -p.z;
               vec2 uv = p.xy / (projection * max(zs, 0.1)) * 0.5 + 0.5;
@@ -27939,10 +27964,10 @@ function inkTarget(width, height, outlines, displayWidth = width, displayHeight 
     let composeMesh = null, composeScene = null
     if (field) {
       const composeMaterial = new THREE.ShaderMaterial({ depthTest: false, depthWrite: false, toneMapped: false,
-        uniforms: { colour: { value: aaTarget.texture }, aoTex: { value: aoTarget.texture }, aoK: { value: INK_AO.strength }, aoTexel: { value: new THREE.Vector2() }, lines: { value: lineTarget.texture }, geometrySize: { value: new THREE.Vector2() }, cellPixels: { value: new THREE.Vector2() } },
+        uniforms: { colour: { value: aaTarget.texture }, aoTex: { value: aoTarget.texture }, aoK: { value: INK_AO.strength * 0.82 }, aoTexel: { value: new THREE.Vector2() }, lines: { value: lineTarget.texture }, geometrySize: { value: new THREE.Vector2() }, cellPixels: { value: new THREE.Vector2() } },
         vertexShader: material.vertexShader,
         fragmentShader: `uniform sampler2D colour, lines, aoTex; uniform float aoK; uniform vec2 aoTexel, geometrySize, cellPixels; varying vec2 vUv;
-          float aoAt(vec2 p) { vec2 h = aoTexel; return 0.25 * (texture2D(aoTex, p + h).r + texture2D(aoTex, p - h).r + texture2D(aoTex, p + vec2(h.x, -h.y)).r + texture2D(aoTex, p + vec2(-h.x, h.y)).r); }
+          float aoAt(vec2 p) { vec2 h = aoTexel * 0.5; return 0.25 * (texture2D(aoTex, p + h).r + texture2D(aoTex, p - h).r + texture2D(aoTex, p + vec2(h.x, -h.y)).r + texture2D(aoTex, p + vec2(-h.x, h.y)).r); }
           float coverage(float code, float distance) {
             float mode = floor(code * 3.0 + 0.5);
             if (mode < 0.5) return 0.0;
@@ -27957,6 +27982,8 @@ function inkTarget(width, height, outlines, displayWidth = width, displayHeight 
             vec3 shaded = sceneColour.rgb * (1.0 - aoK * aoAt(vUv) * smoothstep(0.92, 0.98, sceneColour.a));
             gl_FragColor = vec4(mix(shaded, vec3(0.004), edge), 1.0);
             #include <colorspace_fragment>
+            float inkDither = fract(52.9829189 * fract(dot(floor(gl_FragCoord.xy), vec2(0.06711056, 0.00583715)))) - 0.5;
+            gl_FragColor.rgb = clamp(gl_FragColor.rgb + inkDither / 255.0, 0.0, 1.0);
           }` })
       composeMesh = new THREE.Mesh(mesh.geometry, composeMaterial); composeScene = new THREE.Scene()
       composeMesh.frustumCulled = false; composeScene.add(composeMesh)
