@@ -12012,7 +12012,11 @@ if (faustAirCab[0].w > 0.0) {
     float wnI = (0.36 + 0.64 * max(dot(cabN, toWn * inversesqrt(dWn2)), 0.0)) * 14.0 / (dWn2 + 5.0);
     cabTot += cabA.w * cabW * (stI + wnI + 0.68 + 0.24 * abs(cabN.z)) * 2.35;
   }
-  if (cabTot > 0.0) reflectedLight.directDiffuse += cabTot * vec3(1.0, 0.78, 0.50) * BRDF_Lambert(material.diffuseColor);
+  if (cabTot > 0.0) {
+    vec3 cabAdd = cabTot * vec3(1.0, 0.78, 0.50) * BRDF_Lambert(material.diffuseColor);
+    vec3 cabCeil = max(vec3(0.08), vec3(0.92) - reflectedLight.directDiffuse - reflectedLight.indirectDiffuse);
+    reflectedLight.directDiffuse += cabAdd * cabCeil / (cabAdd + cabCeil);
+  }
 }
 `
 const faustLampGlsl = mode => mode === 'pbr' ? `
@@ -17619,11 +17623,11 @@ function skyLairRideBefore(list, dt) {
 
 function skyLairCarryVel(c, hit, dt) {
   const p = hit.p, L = carrierLocal(p, c.x, c.y, c.z), q = c.carryLoc
-  c.carryId = hit.c.id; c.carryOn = c.grounded
+  c.carryId = hit.c.id; c.carryOn = c.grounded; c.carryW = 0
   if (c.carryOn && q && q.id === hit.c.id && dt > 0) {
     const r = carrierTurn(p, (L[0] - q.x) / dt, 0, (L[2] - q.z) / dt), k = 1 - Math.exp(-dt / CARRIER.relTau), o = c.carryRel
     c.carryRel = o ? [o[0] + (r[0] - o[0]) * k, o[1] + (r[2] - o[1]) * k] : [r[0], r[2]]
-  } else if (!c.carryOn) c.carryRel = null
+  } else c.carryRel = c.carryOn ? (c.carryRel && q?.id === hit.c.id ? c.carryRel : [0, 0]) : null
   c.carryLoc = c.carryOn ? { id: hit.c.id, x: L[0], z: L[2] } : null
   const SK = SKY_LAIR.shake, sl = c.lairSlip ||= [0, 0]
   const om = p.om || [0, 0, 0], al = p.al || [0, 0, 0], moving = Math.hypot(om[0], om[1], om[2]) > 0.008 || Math.hypot(al[0], al[1], al[2]) > 0.02
@@ -19492,6 +19496,7 @@ function applyIntent(c, inp, dt) {
   groundCheck(c)
   c.air = !c.grounded
   apLap('ai ground')
+  c.moveIn = Math.hypot(inp.f || 0, inp.r || 0) > 0.05 || !!inp.j || !!c.dashing || !!c.leap || (c.knT || 0) > 0
   const CV = carrierCarry(c, dt), CX = CV ? CV[0] : 0, CZ = CV ? CV[2] : 0
   c.smashCam = Math.max(0, (c.smashCam || 0) - dt)
   if (c.leap && c.air) c.leapAir = true
@@ -19689,8 +19694,9 @@ function applyIntent(c, inp, dt) {
   if (faustIn.ramps.length && !c.tie && !c.leap && !ML) vy = faustInStairs(c, mx, vy, mz)
   if (faustIn.broken.size && c.grounded && !ML) vy = faustInVault(c, mx, vy, mz)
   apLap('ai parts')
-  if (vy < 0 && !c.zip && !c.tie && !c.flyTurn && !ML) { const fall = -vy * dt, feet = c.y - c.h - c.r, d = staticRay(c.x, feet + 0.1, c.z, 0, -1, 0, fall + 0.1, null, RAY_GROUP | G_OBJ) - 0.1
-    if (d >= 0 && d < fall) vy = -d / dt }
+  const cvFloorY = c.carryOn && CV ? Math.min(0, CV[1]) : 0
+  if (vy < cvFloorY && !c.zip && !c.tie && !c.flyTurn && !ML) { const fall = (cvFloorY - vy) * dt, feet = c.y - c.h - c.r, d = staticRay(c.x, feet + 0.1, c.z, 0, -1, 0, fall + 0.1, null, RAY_GROUP | G_OBJ) - 0.1
+    if (d >= 0 && d < fall) vy = cvFloorY - d / dt }
   apLap('ai ray')
   if (!c.tie && !c.zip && !c.bot && !(c.knT > 0) && !(c.vehT > 0) && c.body && !ML) { const wx = mx, wz = mz; [mx, mz] = wallSlide(c, mx, mz, dt); c.slideFrom = mx !== wx || mz !== wz ? [wx, wz] : null }
   else c.slideFrom = null
@@ -20965,7 +20971,7 @@ function rayCapsule(ox, oy, oz, dx, dy, dz, c) {
 }
 
 const CAM = { back: 4.3, up: 0.3, aim: 40, pad: 0.16, far: 320,
-              fadeNear: 1.9, fadeFar: 2.8, bodyFade: [0.35, 0.65] }
+              fadeNear: 1.9, fadeFar: 2.8, bodyFade: [0.72, 1.15] }
 const PITCH_MAX = 1.54
 
 function heldR(c) {
@@ -21199,6 +21205,14 @@ function placeTrack(meD) {
 }
 let heldF = 1
 const camCut = { key: '', p: [0, 0, 0], off: [0, 0, 0], vel: [0, 0, 0], at: NaN }, camDir = new THREE.Vector3(), CAM_GLIDE = 4, jackSeating = me => !!me.parts?.jack && !me.parts.jack.fit
+function camBodyFade(me, cam) {
+  const p = cam.position, top = me.y + me.h + me.r * 0.85, lo = Math.min(eyeOf(me), me.y + me.h * 0.2), cy = clamp(p.y, lo, top)
+  let d = Math.hypot(p.x - me.x, p.y - cy, p.z - me.z)
+  const B = avatars.get(myId)?.rig?.bones
+  if (B) for (const n of ['Head', 'spine_03', 'upperarm_l', 'upperarm_r']) { const b = B.get(n); if (b) { b.getWorldPosition(camDir); d = Math.min(d, p.distanceTo(camDir)) } }
+  const th = (cam.fov || 72) * Math.PI / 360, fPad = Math.max(0, (cam.near || 0.1) * Math.hypot(1, Math.tan(th), Math.tan(th) * (cam.aspect || 1.78)) - 0.2)
+  return THREE.MathUtils.smoothstep(d - fPad, ...CAM.bodyFade)
+}
 function updateCamera(me, inp, cam, firstPerson) {
   const C = camCut, tf = frameT || now(), v = !(me.dead > 0) && (!jackSeating(me) && seatOf(me)?.[0] || rideOf(me))
   const key = firstPerson ? 'first' : v ? 'v' + v.id : airPilots.size && airHeld(me) ? 'air' : 'foot'
@@ -21213,6 +21227,7 @@ function updateCamera(me, inp, cam, firstPerson) {
     const hx = tx - p.x, hz = tz - p.z, hh = Math.hypot(hx, hz), pitch = clamp(Math.atan2(ty - p.y, hh), -0.5, 0.5)
     cam.lookAt(hh > 0.5 ? tx : p.x - Math.sin(inp.yaw) * 4, p.y + Math.tan(pitch) * Math.max(hh, 0.5), hh > 0.5 ? tz : p.z - Math.cos(inp.yaw) * 4)
   }
+  if (!r.hideSelf) r.fade = Math.min(r.fade, camBodyFade(me, cam))
   Object.assign(C, { key, p: [p.x, p.y, p.z], at: tf })
   return r
 }
@@ -21239,7 +21254,7 @@ function cameraFrame(me, inp, cam, firstPerson) {
   const r = camRay(me, inp.yaw, inp.pitch, e.r, followCam)
   if ([r.x, r.y, r.z, ...r.aim].every(Number.isFinite)) { cam.position.set(r.x, r.y, r.z); cam.lookAt(...r.aim) } else followCam.at = NaN
   const d3 = r.d ?? r.t
-  return { dist: d3, hideSelf: false, fade: THREE.MathUtils.smoothstep(d3, ...CAM.bodyFade), ray: r }
+  return { dist: d3, hideSelf: false, fade: camBodyFade(me, cam), ray: r }
 }
 
 function reticleAt(me, r, bodies, objects, reach) {
@@ -27139,7 +27154,6 @@ function warmSetup(name, target, R, normal = false, sky = false) {
         if (m && m !== 'beam') {
           if (m === R.mats.facade || m === R.mats.ornament) realBoxes(o.geometry)
           put(o, 'material', m)
-          if (orig.transparent && m.userData?.nearFade && !m.transparent) put(m, 'transparent', true)
           if (!sky) inkPrepare({ traverse: fn => fn(o) })
         }
       }
@@ -27677,6 +27691,7 @@ function inkTarget(width, height, outlines, displayWidth = width, displayHeight 
         float boundary(vec2 offset, vec4 centre, float z, bool forward) {
           vec2 p = vUv + offset * texel;
           vec4 adjacent = texture2D(normals, p);
+          if (abs(centre.a - 0.25) < 0.1 || abs(adjacent.a - 0.25) < 0.1) return 0.0;
           float nextZ = distanceAt(p), occupied = centre.a * adjacent.a;
           vec3 n = centre.rgb * 2.0 - 1.0, nextN = adjacent.rgb * 2.0 - 1.0;
           vec3 delta = pointAt(p, nextZ) - pointAt(vUv, z);
@@ -27812,7 +27827,7 @@ function inkNormals(render, s, cam, post) {
   const beforeRender = s.onBeforeRender, skyDraw = faustState?.lastSkyDraw
   for (const root of [s, sky]) root?.traverse(o => {
     const materials = Array.isArray(o.material) ? o.material : [o.material]
-    if (o.visible && o.material && (!o.isMesh || materials.every(m => !m.depthWrite || m.alphaTest > 0))) { hidden.push(o); o.visible = false }
+    if (o.visible && o.material && (!o.isMesh || materials.every(m => !m.depthWrite || m.alphaTest > 0 || (m.userData?.ghostDither && m.opacity < 1)))) { hidden.push(o); o.visible = false }
   })
   try {
     s.onBeforeRender = () => {}
@@ -28382,9 +28397,8 @@ function* realBoxesSteps(g) {
 }
 function realRigMaterial(orig) {
   const m = orig.clone(), key = orig.customProgramCacheKey()
-  m.userData.nearFade = { value: false }
   m.onBeforeCompile = shader => {
-    ghostShader(shader, m.userData.nearFade)
+    ghostShader(shader)
     faustLampHook(shader, 'pbr')
     faustHeroHook(shader)
     shader.fragmentShader = shader.fragmentShader.replace('#include <metalnessmap_fragment>', `#include <metalnessmap_fragment>
@@ -28393,7 +28407,7 @@ function realRigMaterial(orig) {
       metalnessFactor = 0.22 * realPlate;`)
     capeShadeShader(shader, 0.5)
   }
-  m.customProgramCacheKey = () => key + '|real-rig-2'
+  m.customProgramCacheKey = () => key + '|real-rig-3'
   return m
 }
 
@@ -28560,11 +28574,7 @@ function realSwap(R, s, tier, undo) {
     if (r === undefined) R.swaps.set(m, r = R.ready ? realSwapFor(R, m, o) : null)
     if (!r) return
     if (r === 'beam') return
-    if (r.userData?.nearFade && (m.name === 'maniak' || m.name === 'maniak_alistair')) {
-      r.opacity = m.opacity; r.depthWrite = m.depthWrite
-      r.userData.nearFade.value = !!m.userData.nearFade?.value
-      if (r.transparent !== m.transparent) { r.transparent = m.transparent; r.needsUpdate = true }
-    }
+    if (m.name === 'maniak' || m.name === 'maniak_alistair') r.opacity = m.opacity
     if (r === R.mats.pool && lit.some(e => Math.abs(e[1] - o.position.x) < 1 && Math.abs(e[2] - o.position.z) < 1)) { put(o, 'visible', false); return }
     if (r === R.mats.facade || r === R.mats.ornament) realBoxes(o.geometry)
     if (r === R.mats.ornament && o.userData.feat && o.geometry?.attributes.position && !o.geometry.attributes.faustLayer) {
@@ -29663,11 +29673,9 @@ function* drawSteps(list, city, clip = []) {
   return group
 }
 
-function ghostShader(shader, nearFade) {
-  shader.uniforms.nearFade = nearFade
-  shader.fragmentShader = 'uniform bool nearFade;\n' + shader.fragmentShader
+function ghostShader(shader) {
   shader.fragmentShader = shader.fragmentShader.replace('#include <alphatest_fragment>', `#include <alphatest_fragment>
-    if (opacity < 1.0 && !nearFade) {
+    if (opacity < 1.0) {
       float gx = floor(gl_FragCoord.x), gy = floor(gl_FragCoord.y), level = 0.0;
       for (int i = 0; i < 3; i++) {
         level = 4.0 * level + mod(2.0 * mod(gx, 2.0) + 3.0 * mod(gy, 2.0), 4.0);
@@ -29675,34 +29683,30 @@ function ghostShader(shader, nearFade) {
       }
       if (opacity <= (level + 0.5) / 64.0) discard;
     }`)
+  if (shader.fragmentShader.includes('inkNormalOutput')) shader.fragmentShader = shader.fragmentShader.replace('#include <opaque_fragment>', 'if (opacity < 1.0 && inkNormalOutput.a > 0.5) inkNormalOutput.a = 0.25;\n#include <opaque_fragment>')
 }
 function ghostMaterial(material, o = null) {
   if (!inkPatched.has(material)) inkPrepare({ traverse: fn => fn(o || { material }) })
   const before = material.onBeforeCompile, key = material.customProgramCacheKey()
   material.userData.ghostDither = true
-  const nearFade = material.userData.nearFade ||= { value: false }
   material.onBeforeCompile = function(shader, renderer) {
     before.call(this, shader, renderer)
-    ghostShader(shader, nearFade)
+    ghostShader(shader)
     faustHeroHook(shader)
   }
-  material.customProgramCacheKey = () => key + '|ghost-dither-or-alpha-3'
+  material.customProgramCacheKey = () => key + '|ghost-dither-4'
   material.needsUpdate = true
 }
 const ghostOf = a => a.mesh.userData.ghostOp ?? 1
 const meSoftWarm = new WeakSet()
 function ghost(obj, prot, fade, cameraFade = false) {
   const op = Math.min(prot > 0 ? 0.4 : 1, fade === undefined ? 1 : fade)
-  const soft = cameraFade && fade < 1
-  if (obj.userData.ghostOp === op && obj.userData.ghostSoft === soft) return
-  obj.userData.ghostOp = op; obj.userData.ghostSoft = soft
+  if (obj.userData.ghostOp === op) return
+  obj.userData.ghostOp = op
   obj.traverse(n => {
     if (!n.material) return
     if (op < 1 && !n.material.userData.ghostDither) ghostMaterial(n.material, n)
-    if (n.material.userData.nearFade) n.material.userData.nearFade.value = soft
-    if (n.material.transparent !== soft) { n.material.transparent = soft; n.material.needsUpdate = true }
     n.material.opacity = op
-    n.material.depthWrite = !soft
   })
 }
 
@@ -30646,19 +30650,55 @@ function setAnim(id, want, dt, t, hold, still, ticks, shift) {
     avatarDetail(id, distance > (a.far ? 32 : 40))
   }
   if (id >= 0) drawAvatarShadow(a)
-  const m = a.mesh.position, n = ticks ? ticks.length : 1, sh = shift || [0, 0, 0]
-  for (let i = 0; i < n; i++) {
-    const s = i < n - 1 && ticks[i], h = ticks ? TICK : dt, x = s ? s.px ?? s.x : m.x + sh[0], y = s ? s.py ?? s.y : m.y + sh[1], z = s ? s.pz ?? s.z : m.z + sh[2]
-    const cv = !carriers.size ? null : ticks?.[i]?.cv || carrierVelAt(x, y, z), cx = cv ? cv[0] * h : 0, cz = cv ? cv[2] * h : 0
-    a.cv = cv
-    const rl = ticks?.[i]?.rel, d = !a.at ? 0 : ticks?.[i].fresh ? Infinity : rl ? Math.hypot(rl[0], rl[1]) * h : Math.hypot(x - a.at.x - cx, z - a.at.z - cz)
-    if (d < 240 * Math.max(h, TICK)) a.v += (d / Math.max(h, 1e-3) - a.v) * timeShare(h, id >= BOT_ID0 || ticks && (d < 0.6 * h || a.v < 0.6) ? 1 : TICK / 0.15)
-    a.stepD = (a.stepD || 0) + (d < 240 * Math.max(h, TICK) ? d : 0); a.stepH = (a.stepH || 0) + h
-    if (a.stepH >= 2 * TICK) { a.stepV = a.stepD / a.stepH; a.stepD = a.stepH = 0 }
-    ;(a.at ||= new THREE.Vector3()).set(x, y, z)
-    if (ticks && a.spec.trail) (a.runAt ||= []).push([x, y, z, tickAt - (n - 1 - i) * TICK * 1000, runLit(a, s ? s.anim : want)])
+  const m = a.mesh.position, sh = shift || [0, 0, 0]
+  a.hasTicks = !!ticks
+  if (ticks) {
+    const n = ticks.length
+    for (let i = 0; i < n; i++) {
+      const s = i < n - 1 && ticks[i], h = TICK, x = s ? s.px ?? s.x : m.x + sh[0], y = s ? s.py ?? s.y : m.y + sh[1], z = s ? s.pz ?? s.z : m.z + sh[2]
+      const cv = !carriers.size ? null : ticks[i]?.cv || carrierVelAt(x, y, z), cx = cv ? cv[0] * h : 0, cz = cv ? cv[2] * h : 0
+      a.cv = cv
+      const rl = ticks[i]?.rel, d = !a.at ? 0 : ticks[i].fresh ? Infinity : rl ? Math.hypot(rl[0], rl[1]) * h : Math.hypot(x - a.at.x - cx, z - a.at.z - cz)
+      if (d < 240 * Math.max(h, TICK)) a.v += (d / Math.max(h, 1e-3) - a.v) * timeShare(h, id >= BOT_ID0 || (d < 0.6 * h || a.v < 0.6) ? 1 : TICK / 0.15)
+      a.stepD = (a.stepD || 0) + (d < 240 * Math.max(h, TICK) ? d : 0); a.stepH = (a.stepH || 0) + h
+      if (a.stepH >= 2 * TICK) { a.stepV = a.stepD / a.stepH; a.stepD = a.stepH = 0 }
+      ;(a.at ||= new THREE.Vector3()).set(x, y, z)
+      if (a.spec.trail) (a.runAt ||= []).push([x, y, z, tickAt - (n - 1 - i) * TICK * 1000, runLit(a, s ? s.anim : want)])
+    }
+    if (!n) a.at?.set(m.x + sh[0], m.y + sh[1], m.z + sh[2])
+    const meC = id === myId && !isHost ? predicted : null
+    if (meC?.drawCId && meC.drawCPose) { a.cId = meC.drawCId; a.cPose = meC.drawCPose; a.onCarrier = true }
+    else {
+      const tDraw = isHost ? (sh[0] || sh[1] || sh[2] ? drawnT() : tickAt) : renderT
+      const hit = carrierHitAt(m.x, m.y, m.z, tDraw)
+      a.cId = hit?.c.id || null; a.cPose = hit?.p || null; a.onCarrier = !!(hit || a.cv)
+    }
+  } else {
+    const x0 = m.x - (a.netOx || 0), y0 = m.y - (a.netOy || 0), z0 = m.z - (a.netOz || 0)
+    const h = Number.isFinite(a.atT) ? clamp((renderT - a.atT) / 1000, 0, 0.25) : 0
+    a.atT = renderT
+    const hit = carrierHitAt(x0, y0, z0, renderT)
+    a.cv = hit ? carrierPointV(hit.p, x0, z0, y0) : null
+    a.cId = hit?.c.id || null; a.cPose = hit ? { ...hit.p, x: hit.p.x + (a.netOx || 0), y: hit.p.y + (a.netOy || 0), z: hit.p.z + (a.netOz || 0) } : null; a.onCarrier = !!hit
+    if (hit) {
+      if (a.cLoc && a.cLoc.id === hit.c.id && h > 1e-4) {
+        const d = want === 0 ? 0 : Math.hypot(hit.lx - a.cLoc.x, hit.lz - a.cLoc.z)
+        if (d < 240 * Math.max(h, TICK)) a.v += (d / h - a.v) * timeShare(h, id >= BOT_ID0 || want === 0 ? 1 : TICK / 0.15)
+        a.stepD = (a.stepD || 0) + (d < 240 * Math.max(h, TICK) ? d : 0); a.stepH = (a.stepH || 0) + h
+        if (a.stepH >= 2 * TICK) { a.stepV = a.stepD / a.stepH; a.stepD = a.stepH = 0 }
+      } else if (!a.cLoc || a.cLoc.id !== hit.c.id) { if (want === 0) a.v = 0 }
+      a.cLoc = { id: hit.c.id, x: hit.lx, y: hit.ly, z: hit.lz }
+    } else {
+      a.cLoc = null
+      if (a.at && h > 1e-4) {
+        const d = Math.hypot(x0 - a.at.x, z0 - a.at.z)
+        if (d < 240 * Math.max(h, TICK)) a.v += (d / h - a.v) * timeShare(h, id >= BOT_ID0 ? 1 : TICK / 0.15)
+        a.stepD = (a.stepD || 0) + (d < 240 * Math.max(h, TICK) ? d : 0); a.stepH = (a.stepH || 0) + h
+        if (a.stepH >= 2 * TICK) { a.stepV = a.stepD / a.stepH; a.stepD = a.stepH = 0 }
+      }
+    }
+    ;(a.at ||= new THREE.Vector3()).set(x0, y0, z0)
   }
-  if (!n) a.at?.set(m.x + sh[0], m.y + sh[1], m.z + sh[2])
   if (a.spec.trail) a.airLit = runLit(a, want) && want !== 1
   if (a.spec.trail) drawRunTrail(a, want === 1 && a.v > 1.5 * (a.spec.run ?? a.spec.speed * RUN), ticks ? drawnT() : t, id, !!ticks)
   if (a.spec.sparks !== undefined) throwSparks(a, want === 1, dt, t)
@@ -31103,6 +31143,7 @@ function rigAnimate(a, want, dt, t) {
   let name = K.idle, rate = 1, once = false, fade = 0.2
   const airborne = want === 2 || want === 3 || a.moveState >= 2, kd = a.kdT || 0, down = kd > 0 && !!rigClip(M, 'knockback')
   const stag = !down && (a.stagT || 0) > 0 && !airborne && !!rigClip(M, K.stagger || 'stagger')
+  const standCarry = want === 0 && (!!a.onCarrier || !a.hasTicks)
   if (a.moveState === 3) R.charged = t
   if (a.dying >= 0) { name = K.death; once = true; fade = launch ? 0.06 : 0.1 }
   else if (hold === 'held') name = K.fall
@@ -31111,12 +31152,12 @@ function rigAnimate(a, want, dt, t) {
     const get = kd <= KNOCKDOWN.getup && rigClip(M, K.getup || 'getup')
     name = get ? K.getup || 'getup' : 'knockback'; rate = get ? get.duration / KNOCKDOWN.getup : 0.8333 / KNOCKDOWN.fall; once = true; fade = get ? 0.14 : 0.08
   }
-  else if (a.chainState?.[0] === 1 && !airborne && !(want === 1 || v > 0.6)) { name = 'block_whirl'; fade = 0.15 }
+  else if (a.chainState?.[0] === 1 && !airborne && !(want === 1 || !standCarry && v > 0.6)) { name = 'block_whirl'; fade = 0.15 }
   else if (a.chainState?.[0] === 2 && a.chainState[2] < 0.5 && !airborne) { name = 'block_throw'; once = true; fade = 0.05 }
   else if (K.rappelHold && rappelMove(a.chainState) !== undefined) { const m = rappelMove(a.chainState); name = [K.rappelHold, K.rappelHang, K.rappelClimb, K.rappelR, K.rappelL, K.rappelHop, K.rappelCoil, K.rappelSwing][m] || K.rappelHold; once = m >= 5; fade = 0.12 }
   else if (K.reel && (a.moveState === 5 || a.chainState?.[0] === 3 && a.chainState[10])) { name = K.reel; fade = 0.12 }
   else if (a.chainState?.[0] >= 3 && (airborne || want === 4 || hold === 'swing')) { name = K.climb; fade = 0.15 }
-  else if (a.chainState?.[0] >= 3 && !(want === 1 || v > 0.6)) { name = K.idle; fade = 0.15 }
+  else if (a.chainState?.[0] >= 3 && !(want === 1 || !standCarry && v > 0.6)) { name = K.idle; fade = 0.15 }
   else if (a.moveState === 3) name = K.leap
   else if (a.moveState === 4) { name = K.run; rate = clamp(v / (M.pace.run * H), 0.8, 1.6); fade = 0.12 }
   else if (swimReq) {
@@ -31133,7 +31174,7 @@ function rigAnimate(a, want, dt, t) {
     name = t - (R.charged ?? -Infinity) < 2500 ? K.leap : K.jump && want === 2 && R.name !== K.fall ? K.jump : K.fall
     once = name === K.jump; fade = name === K.jump ? 0.08 : fade
   }
-  else if (want === 1 || want === 'crouchRun' || v > 0.6) {
+  else if (want === 1 || want === 'crouchRun' || !standCarry && v > 0.6) {
     const P = M.pace, Gt = M.gaits, walk = P.walk * H, run = P.run * H, sprint = P.sprint * H, at = Gt?.sprintAt ? Gt.sprintAt * H : (run + sprint) / 2
     R.gait = v < (R.gait === 'walk' ? 1.12 : 0.9) * (Gt?.runAt ? Gt.runAt * H : (walk + run) / 2) ? 'walk' : v < (R.gait === 'sprint' ? (Gt?.band ? 1 - Gt.band : 0.9) : (Gt?.band ? 1 + Gt.band : 1.12)) * at ? 'run' : 'sprint'
     const [lo, hi] = Gt?.rates?.[R.gait] || [0.55, 1.6]
@@ -31144,7 +31185,7 @@ function rigAnimate(a, want, dt, t) {
   if (R.wasAir && !airborne && t - (R.charged ?? -Infinity) < 4000 && want !== 'crouch') { R.charged = -Infinity; R.over = { clip: rigClip(M, K.land), t0: 0.08, at: t, full: true }
     if (a === avatars.get(myId)) kick(landDepth(), a.mesh.position.x, a.mesh.position.y, a.mesh.position.z, 1e4, 300, now(), 'bounce') }
   else if (K.hopLand && R.wasAir && !airborne && t - (R.airAt ?? t) > 250 && want !== 'crouch' && a.dying < 0) {
-    const clip = rigClip(M, K.hopLand), going = want === 1 || v > 0.6
+    const clip = rigClip(M, K.hopLand), going = want === 1 || !standCarry && v > 0.6
     if (clip) R.over = { clip, t0: 0.04, at: t, full: true, speed: going ? 2.2 : 1.5, w: going ? 0.65 : 1 }
     rigHopLand(a, R, t - (R.airAt ?? t))
   }
@@ -31471,7 +31512,7 @@ function rigGait(a, R, M, dt, air) {
   S.roll += (feel * clamp(Math.atan(v * S.om / 9.81) * F.bank, -F.bankMax, F.bankMax) - S.roll) * ease
   S.sit += (feel * clamp(-S.acc / 24, 0, 1) * F.sit - S.sit) * ease
   const L = S.feet
-  if (!(on > 0) && !(L.l.k > 0) && !(L.r.k > 0) && !L.l.stand && !L.r.stand && Math.abs(S.pitch) + Math.abs(S.roll) + S.sit < 1e-3 && !(R.name === M.clips.idle && !air && !a.hold)) return
+  if (!(on > 0) && !(L.l.k > 0) && !(L.r.k > 0) && !L.l.stand && !L.r.stand && Math.abs(S.pitch) + Math.abs(S.roll) + S.sit < 1e-3 && !(R.name === M.clips.idle && !air && !a.hold)) { S.rootOk = false; S.cId = null; S.cPose = null; return }
   for (const [b, q] of S.bones) q.copy(b.quaternion)
   S.pos.copy(R.inst.position); S.rot.copy(R.inst.quaternion); S.active = true
   const [pel, piv, axis, ball, ankle, hip, knee, end, dir, bend, hn, sh] = S.V, [q0, q1, q2] = S.Q
@@ -31491,6 +31532,30 @@ function rigGait(a, R, M, dt, air) {
     a.mesh.getWorldQuaternion(q0); axis.set(0, 0, 1).applyQuaternion(q0); turn(head, -S.roll * F.head)
   }
   const K = M.clips, stand = !air && !a.hold && R.name === K.idle && !(R.over && !R.over.hit && R.stand > 0.01 && rigStrike(M, R.over.clip.name)), floor = a.mesh.position.y - a.spec.h - a.spec.r - bDrop
+  const rx = a.mesh.position.x - (a.drawOff ? a.drawOff[0] : 0), ry = a.mesh.position.y - (a.drawOff ? a.drawOff[5] : 0), rz = a.mesh.position.z - (a.drawOff ? a.drawOff[1] : 0)
+  if (a.onCarrier && S.rootOk) {
+    const sameC = S.cId && S.cId === a.cId && S.cPose && a.cPose
+    const lockRoot = stand && !(R.gw > 0) && a.anim === 0 && v <= 0.75
+    const dcy = sameC ? wrapPi(a.cPose.yaw - S.cPose.yaw) : 0, cs = Math.cos(dcy), sn = Math.sin(dcy)
+    const dq = sameC && S.cPose.q && a.cPose.q ? qmulTo([0, 0, 0, 1], a.cPose.q, [-S.cPose.q[0], -S.cPose.q[1], -S.cPose.q[2], S.cPose.q[3]]) : null
+    const stepPt = p => {
+      if (lockRoot) {
+        if (dq) { const r = skyLairRot(dq, p.x - S.rx, p.y - S.ry, p.z - S.rz); p.set(rx + r[0], ry + r[1], rz + r[2]) }
+        else { const lx = p.x - S.rx, lz = p.z - S.rz; p.set(rx + lx * cs + lz * sn, p.y + (ry - S.ry), rz - lx * sn + lz * cs) }
+      } else if (sameC) {
+        const [lx, ly, lz] = carrierLocal(S.cPose, p.x, p.y, p.z), [wx, wy, wz] = carrierWorld(a.cPose, lx, ly, lz)
+        p.set(wx, wy, wz)
+      } else if (a.cv) { p.x += a.cv[0] * dt; p.y += (a.cv[1] || 0) * dt; p.z += a.cv[2] * dt }
+    }
+    for (const side of ['l', 'r']) {
+      const f = L[side]
+      if (!(f.k > 0 || f.stand)) continue
+      stepPt(f.p)
+      if (f.from) stepPt(f.from)
+      if (f.to) stepPt(f.to)
+    }
+  }
+  S.rx = rx; S.ry = ry; S.rz = rz; S.rootOk = true; S.cId = a.cId || null; S.cPose = a.cPose ? { ...a.cPose } : null
   const I = F.idle, calm = stand && L.l.stand && L.r.stand && !L.l.stepping && !L.r.stepping && !(R.gw > 0)
   if (I) {
     S.idleW += ((calm ? 1 : 0) - S.idleW) * Math.min(1, dt / I.ease); S.swOff.set(0, 0, 0)
@@ -31547,7 +31612,6 @@ function rigGait(a, R, M, dt, air) {
       const held = down || enter && f.on && (R.gw < 0.5 || rigGaitDown(R, M, s))
       f.on = held; f.k = held ? 1 : Math.max(0, f.k - dt / F.free); f.lift = 0; f.stepping = false
     }
-    if (a.cv && (f.k > 0 || f.stand)) { f.p.x += a.cv[0] * dt; f.p.z += a.cv[2] * dt; if (f.from) { f.from.x += a.cv[0] * dt; f.from.z += a.cv[2] * dt } }
     dir.set(0, 0, 0)
     if (f.k > 0) {
       dir.subVectors(f.p, ball); dir.y = 0
@@ -32733,6 +32797,7 @@ function drawHeld(id, state, t, view = null, fade = 1) {
     avatarGroup.add(a.held)
   }
   const held = a.held, kick = Math.max(0, 1 - age / 140)
+  if (!view && fade <= 0.001) { held.visible = false; if (a.flash) a.flash.visible = false; return }
   held.visible = true
   if (view) {
     view.updateWorldMatrix(true, false)
@@ -40948,7 +41013,7 @@ function remoteAt(t) {
     tr.ox = (tr.ox || 0) * fade; tr.oy = (tr.oy || 0) * fade; tr.oz = (tr.oz || 0) * fade
     const dy = Math.atan2(Math.sin(p[F.yaw] - q[F.yaw]), Math.cos(p[F.yaw] - q[F.yaw])) || 0
     const pf = Number.isFinite(p[F.face]) ? p[F.face] : p[F.yaw], qf = Number.isFinite(q[F.face]) ? q[F.face] : q[F.yaw]
-    out.push({ id, x: s.x + tr.ox, y: s.y + tr.oy, z: s.z + tr.oz,
+    out.push({ id, x: s.x + tr.ox, y: s.y + tr.oy, z: s.z + tr.oz, ox: tr.ox, oy: tr.oy, oz: tr.oz,
                yaw: q[F.yaw] + dy * k, face: qf + (wrapPi(pf - qf) || 0) * k, vx: p[F.vx], vz: p[F.vz], hp: p[F.hp], dead: p[F.dead], cid: looksCidOf(p[F.cid], p[F.disg]), disg: p[F.disg] || 0, smk: p[F.smk] >= q[F.smk] ? lerp(q[F.smk] || 0, p[F.smk] || 0, k) : p[F.smk] || 0, kills: p[F.kills] | 0,
                prot: p[F.prot] || 0, anim: p[F.anim] >= 0 && p[F.anim] < 7 ? p[F.anim] | 0 : 0, pow: p[F.pow] || 0, markT: p[F.markT] || 0, web: p[F.web] || 0, jl: p[F.jLock] || 0, swim: p[F.swim] | 0,
                cap: p[F.cap] || 0, gun: p[F.gun] | 0, move: p[F.move] || 0, springT: p[F.leapCharge] || 0, hayAge: p[F.hay] >= q[F.hay] ? lerp(q[F.hay] || 0, p[F.hay] || 0, k) : p[F.hay] || 0, chainNet: chainBetween(q[F.chain], p[F.chain], k),
@@ -54255,11 +54320,11 @@ function airPose(line, k, t) {
     out.yaw = c.yaw0 + d * airSmooth(k2); out.w = d * 6 * k2 * (1 - k2) / c.turnT; out.stage = 'turn'; return out
   }
   u -= c.turnT
-  const s = c.run.at(u), v = c.run.speed(u), a = airAlong(c.path, s), b = airAlong(c.path, Math.min(s + 1, c.run.L)), e = airAlong(c.path, Math.max(0, s - 1))
-  const dl = Math.hypot(b[0] - e[0], b[1] - e[1], b[2] - e[2]) || 1
+  const s = c.run.at(u), v = c.run.speed(u), sb = Math.min(s + 1, c.run.L), se = Math.max(0, s - 1)
+  const a = airAlong(c.path, s), b = airAlong(c.path, sb), e = airAlong(c.path, se), ds = sb - se || 1
   out.x = a[0]; out.y = a[1]; out.z = a[2]; out.yaw = a[3]
-  out.vx = (b[0] - e[0]) / dl * v; out.vy = (b[1] - e[1]) / dl * v; out.vz = (b[2] - e[2]) / dl * v
-  out.w = airWrap(b[3] - e[3]) / dl * v; out.stage = 'leg'
+  out.vx = (b[0] - e[0]) / ds * v; out.vy = (b[1] - e[1]) / ds * v; out.vz = (b[2] - e[2]) / ds * v
+  out.w = airWrap(b[3] - e[3]) / ds * v; out.stage = 'leg'
   return out
 }
 const AIR_ST_WORDS = TEXT.world.airStops
@@ -54332,16 +54397,31 @@ const carrierLocal = (p, x, y, z) => { if (p.q) return skyLairRot([-p.q[0], -p.q
 const carrierWorld = (p, x, y, z) => { if (p.q) { const r = skyLairRot(p.q, x, y, z); return [p.x + r[0], p.y + r[1], p.z + r[2]] } const s = Math.sin(p.yaw), k = Math.cos(p.yaw); return [p.x + k * x + s * z, p.y + y, p.z - s * x + k * z] }
 const carrierTurn = (p, x, y, z) => { if (p.q) return skyLairRot(p.q, x, y, z); const s = Math.sin(p.yaw), k = Math.cos(p.yaw); return [k * x + s * z, y, -s * x + k * z] }
 const carrierPointV = (p, x, z, y = p.y) => p.q ? [p.vx + p.om[1] * (z - p.z) - p.om[2] * (y - p.y), p.vy + p.om[2] * (x - p.x) - p.om[0] * (z - p.z), p.vz + p.om[0] * (y - p.y) - p.om[1] * (x - p.x)] : [p.vx + p.w * (z - p.z), p.vy, p.vz - p.w * (x - p.x)]
-function carrierVelAt(x, y, z, t = isHost ? drawnT() : renderT) {
+const lairMoving = () => typeof FAUST_POSE !== 'undefined' && (FAUST_POSE.on || Math.abs(FAUST_POSE.wy || 0) > 1e-4 || Math.abs(FAUST_POSE.wp || 0) > 1e-4)
+function boatDrawnPose(id) {
+  const o = isHost && objs.find(q => q.id === id && q.K.boat && q.body)
+  if (!o) return null
+  const e = objDrawn.get(o), d = e || drawnObj(o), q = d.q || o.q, fw = rotq(q, [0, 0, -1]), v = o.body.getLinearVelocity(), w = o.body.getAngularVelocity()
+  return { x: e ? e.x : d.x + (o.off?.[0] || 0), y: e ? e.y : d.y + (o.off?.[1] || 0), z: e ? e.z : d.z + (o.off?.[2] || 0), yaw: Math.atan2(-fw[0], -fw[2]), vx: v.x(), vy: v.y(), vz: v.z(), w: w.y() }
+}
+function carrierPoseDraw(c, t = isHost ? drawnT() : renderT) {
+  if (c.boat !== undefined && isHost) return boatDrawnPose(c.boat) || carrierPose(c)
+  return Number.isFinite(t) ? c.pose(t) : carrierPose(c)
+}
+function carrierHitAt(x, y, z, t = isHost ? drawnT() : renderT) {
   if (!carriers.size) return null
   for (const c of carriers.values()) {
-    if (c.lair) continue
+    if (c.lair && !lairMoving()) continue
     const q = carrierPose(c)
-    if (Math.abs(x - q.x) > c.radius + 40 || Math.abs(z - q.z) > c.radius + 40) continue
-    const p = Number.isFinite(t) ? c.pose(t) : q, [lx, ly, lz] = carrierLocal(p, x, y, z)
-    if (c.volume.some(v => Math.abs(lx - v[0]) <= v[3] && Math.abs(ly - v[1]) <= v[4] + 0.3 && Math.abs(lz - v[2]) <= v[5])) return carrierPointV(p, x, z, y)
+    if (c.minY !== undefined && y < c.minY || Math.abs(x - q.x) > c.radius + 40 || Math.abs(z - q.z) > c.radius + 40) continue
+    const p = carrierPoseDraw(c, t), [lx, ly, lz] = carrierLocal(p, x, y, z)
+    if (c.volume.some(v => Math.abs(lx - v[0]) <= v[3] && Math.abs(ly - v[1]) <= v[4] + 0.35 && Math.abs(lz - v[2]) <= v[5])) return { c, p, lx, ly, lz }
   }
   return null
+}
+function carrierVelAt(x, y, z, t = isHost ? drawnT() : renderT) {
+  const h = carrierHitAt(x, y, z, t)
+  return h ? carrierPointV(h.p, x, z, y) : null
 }
 function carrierRelV(s) {
   const rel = s.rel ?? (s.carryOn ? s.carryRel : null)
@@ -54370,10 +54450,10 @@ function carrierNear() {
     if (d < CARRIER.near) carrierLoad(c); else if (d > CARRIER.near + 150) carrierUnload(c)
   }
 }
-function carrierPlace(t = carrierT) {
+function carrierPlace(t = carrierT, quiet = false) {
   carrierT = t
   if (!carriers.size || !world) return
-  if (++carrierTick % CARRIER.every === 1) { carrierNear(); if (isHost) railGlassHeal() }
+  if (!quiet && ++carrierTick % CARRIER.every === 1) { carrierNear(); if (isHost) railGlassHeal() }
   for (const c of carriers.values()) {
     if (!c.chunks) continue
     if (!c.chunks.every(k => statics.includes(k))) { for (const k of c.chunks) carrierBodies.delete(A.getPointer(k.ray.body)); c.chunks = null; continue }
@@ -54404,7 +54484,7 @@ function carrierJumpStep(c) {
   c.x = W[0]; c.y = W[1]; c.z = W[2]; if (k.lair) { c.yaw = wrapPi((c.yaw || 0) + wrapPi(a1.yaw - a0.yaw)); c.lairJumped = carrierT } teleportBody(c.body, W[0], W[1], W[2], null); c.body.activate()
 }
 function carrierCarry(c, dt) {
-  c.carryOn = false; c.cT = carrierT
+  c.carryOn = false; c.carryW = 0; c.cT = carrierT
   if (!carriers.size || c.dead > 0 || seatOf(c) || c.tie || c.zip) { c.carryV = null; return null }
   const hit = carrierAt(c.x, c.y, c.z)
   if (hit && hit.c.lair) return skyLairCarryVel(c, hit, dt)
@@ -54412,19 +54492,26 @@ function carrierCarry(c, dt) {
     const pilotLock = airPilots.size > 0 && hit.c.id.startsWith('air:') && airHeld(c)
     c.carryV = carrierPointV(hit.p, c.x, c.z, c.y); c.carryId = hit.c.id; c.carryOn = c.grounded || pilotLock
     if (c.carryOn) {
+      c.carryW = hit.p.w || 0
       const L = carrierLocal(hit.p, c.x, c.y, c.z), q = c.carryLoc
       if (q && q.id === hit.c.id && dt > 0) {
         const r = carrierTurn(hit.p, (L[0] - q.x) / dt, 0, (L[2] - q.z) / dt), k = 1 - Math.exp(-dt / CARRIER.relTau), o = c.carryRel
         c.carryRel = o ? [o[0] + (r[0] - o[0]) * k, o[1] + (r[2] - o[1]) * k] : [r[0], r[2]]
-      }
+      } else if (!c.carryRel || q && q.id !== hit.c.id) c.carryRel = [0, 0]
       c.carryLoc = { id: hit.c.id, x: L[0], z: L[2] }
-      if ((hit.c.boat !== undefined || c.ai?.airCrew && c.ai.pin || pilotLock) && dt > 0) {
+      const pinLock = pilotLock || !!(c.ai?.airCrew && c.ai.pin)
+      if (c.carryRewound) {
+        c.carryRewound = false
+        if (c.deckLock && c.deckLock.id === hit.c.id) c.deckLock = { id: hit.c.id, x: L[0], z: L[2] }
+      }
+      if (c.moveIn && !pinLock) { c.deckLock = null; c.deckStill = 0 }
+      else if (dt > 0) {
         const rel = c.carryRel, sp = rel ? Math.hypot(rel[0], rel[1]) : 9
-        c.deckStill = sp < 0.35 || pilotLock ? (c.deckStill || 0) + dt : 0
-        if (c.deckLock && (c.deckLock.id !== hit.c.id || !pilotLock && sp > 0.6)) c.deckLock = null
-        if (!c.deckLock && (pilotLock || c.deckStill > 0.15)) c.deckLock = { id: hit.c.id, x: L[0], z: L[2] }
+        c.deckStill = sp < 0.35 || pinLock ? (c.deckStill || 0) + dt : 0
+        if (c.deckLock && (c.deckLock.id !== hit.c.id || !pinLock && sp > 0.6)) c.deckLock = null
+        if (!c.deckLock && (pinLock || c.deckStill > 0.12)) c.deckLock = { id: hit.c.id, x: L[0], z: L[2] }
         if (c.deckLock) {
-          const w = carrierWorld(hit.p, c.deckLock.x, 0, c.deckLock.z), g = BOAT_LOCK.gain, lim = pilotLock ? 12 : BOAT_LOCK.max
+          const w = carrierWorld(hit.p, c.deckLock.x, 0, c.deckLock.z), g = BOAT_LOCK.gain, lim = pilotLock ? 12 : hit.c.boat !== undefined ? BOAT_LOCK.max : 6
           let ey = 0
           if (pilotLock) {
             const deckY = hit.p.y + AIR.deck + (c.h || 0) + (c.r || 0)
@@ -54457,13 +54544,23 @@ function carrierLearn(snapT, e) {
   carrierOff += Math.abs(err) > 400 ? err : clamp(err, -60, 60) * 0.15
 }
 let carrierShiftAt = 0
-function carrierShift(me, d) {
+function carrierShift(me, d, subT = 0) {
   if (isHost || !predicted) return d
   const t = now(), dt = Math.min(0.1, (t - carrierShiftAt) / 1000), c = me.carryV && carriers.get(me.carryId), want = [0, 0, 0]
   carrierShiftAt = t
-  if (c && !c.lair && Number.isFinite(carrierPredT)) { const a = c.pose(carrierPredT), b = c.pose(renderT), w = carrierWorld(b, ...carrierLocal(a, d.x, d.y, d.z)); for (let i = 0; i < 3; i++) want[i] = w[i] - [d.x, d.y, d.z][i] }
   const s = me.drawShift ||= [0, 0, 0], k = 1 - Math.exp(-dt * CARRIER.ease)
-  for (let i = 0; i < 3; i++) s[i] += (want[i] - s[i]) * k
+  if (c && Number.isFinite(carrierPredT) && Number.isFinite(renderT)) {
+    const td = carrierPredT - subT, a = c.pose(td), b = c.pose(renderT), w = carrierWorld(b, ...carrierLocal(a, d.x, d.y, d.z))
+    for (let i = 0; i < 3; i++) want[i] = w[i] - [d.x, d.y, d.z][i]
+    me.drawShiftK = me.drawShiftW === me.warp && Number.isFinite(me.drawShiftK) ? (1 - me.drawShiftK < 1e-3 ? 1 : me.drawShiftK + (1 - me.drawShiftK) * k) : 1
+    me.drawShiftW = me.warp
+    for (let i = 0; i < 3; i++) s[i] = want[i] * me.drawShiftK
+    me.carryShiftT = td + (renderT - td) * me.drawShiftK
+    me.drawCId = c.id; me.drawCPose = me.drawShiftK >= 0.999 ? b : c.pose(me.carryShiftT)
+  } else {
+    me.drawShiftK = 0; me.drawShiftW = me.warp; me.carryShiftT = renderT; me.drawCId = null; me.drawCPose = null
+    for (let i = 0; i < 3; i++) s[i] *= 1 - k
+  }
   return s.every(v => Math.abs(v) < 1e-3) ? d : { ...d, x: d.x + s[0], y: d.y + s[1], z: d.z + s[2] }
 }
 function carrierObjClear(o) {
@@ -55977,8 +56074,9 @@ function boatTrackPose(id, t) {
   }
   const P = a.p, Q = b.p, sg = P[4] * Q[4] + P[5] * Q[5] + P[6] * Q[6] + P[7] * Q[7] < 0 ? -1 : 1, uq = Math.min(u, 1)
   const q = [0, 1, 2, 3].map(i => lerp(P[4 + i], sg * Q[4 + i], uq)), nq = Math.hypot(...q), fw = rotq(q.map(x => x / nq), [0, 0, -1])
+  const fa = rotq(P.slice(4, 8), [0, 0, -1]), fb = rotq(Q.slice(4, 8), [0, 0, -1])
   const k = b.t > a.t ? 1000 / (b.t - a.t) : 0, ex = (p, r) => p + (r - p) * u
-  return { x: ex(P[1], Q[1]), y: lerp(P[2], Q[2], uq), z: ex(P[3], Q[3]), yaw: Math.atan2(-fw[0], -fw[2]), vx: (Q[1] - P[1]) * k, vy: (Q[2] - P[2]) * k, vz: (Q[3] - P[3]) * k, w: 0 }
+  return { x: ex(P[1], Q[1]), y: lerp(P[2], Q[2], uq), z: ex(P[3], Q[3]), yaw: Math.atan2(-fw[0], -fw[2]), vx: (Q[1] - P[1]) * k, vy: (Q[2] - P[2]) * k, vz: (Q[3] - P[3]) * k, w: wrapPi(Math.atan2(-fb[0], -fb[2]) - Math.atan2(-fa[0], -fa[2])) * k }
 }
 function boatCarryTracks() {
   const live = new Set()
@@ -58168,7 +58266,7 @@ function sampleTick(id, c, fresh, fire) {
   const anim = animOf(c), s = tickSampleObjPool[tickSampleObjN] || (tickSampleObjPool[tickSampleObjN] = { x: 0, y: 0, z: 0, yaw: 0, face: 0, wy: undefined, vx: 0, vy: 0, vz: 0, cv: null, rel: null, anim: 0, turned: false, ceil: false, fresh: false, fire: false, px: undefined, py: undefined, pz: undefined })
   tickSampleObjN++
   s.x = c.x; s.y = c.y; s.z = c.z; s.yaw = c.yaw; s.face = c.face ?? c.yaw; s.wy = c.wy; s.vx = c.vx; s.vy = c.vy; s.vz = c.vz
-  s.cv = c.carryOn ? c.carryV : null; s.rel = c.carryOn ? c.carryRel : null; s.anim = anim
+  s.cv = c.carryV || null; s.rel = c.carryOn ? c.carryRel : null; s.anim = anim
   s.turned = anim === 4 && !!GAME.participant(id, c.cid).wallRun; s.ceil = !!c.ceil; s.fresh = fresh; s.fire = fire
   s.px = undefined; s.py = undefined; s.pz = undefined
   list.push(s)
@@ -58265,7 +58363,7 @@ const OWN_PREDICTION = (F => {
       e.vh = c.vehT > 0 && [c.vehT, c.vehO.id, ...c.vehN]
       const bh = c.body?.getBroadphaseHandle()
       e.dsh = [!!c.dashOn, c.dashRun || 0, c.dashHit && [...c.dashHit], bh && A.getPointer(bh) ? bh.get_m_collisionFilterMask() : null]
-      e.cv = c.carryV ? [...c.carryV] : null; e.cvId = c.carryId
+      e.cv = c.carryV ? [...c.carryV] : null; e.cvId = c.carryId; e.cRel = c.carryRel ? [...c.carryRel] : null; e.dLock = c.deckLock ? { ...c.deckLock } : null; e.dStill = c.deckStill || 0
       e.wi = c.winIn ? [...c.winIn] : null; e.rp = [c.rpT || 0, c.rappel ? { ...c.rappel } : null]
       return e
     },
@@ -58284,12 +58382,14 @@ const OWN_PREDICTION = (F => {
       const o = e.vh && objs.find(o => o.id === e.vh[1])
       c.vehT = o ? e.vh[0] : 0; if (o) { c.vehO = o; c.vehN = e.vh.slice(2) }
       c.dashOn = e.dsh[0]; c.dashRun = e.dsh[1]; c.dashMask = e.dsh[3]; c.dashHit = e.dsh[2] && new Set(e.dsh[2])
-      c.carryV = e.cv ? [...e.cv] : null; c.carryId = e.cvId; c.carryLoc = null
+      c.carryV = e.cv ? [...e.cv] : null; c.carryId = e.cvId; c.carryLoc = null; c.carryRel = e.cRel ? [...e.cRel] : null; c.deckLock = e.dLock ? { ...e.dLock } : null; c.deckStill = e.dStill || 0
       c.winIn = e.wi ? [...e.wi] : null; c.rpT = e.rp?.[0] || 0; c.rappel = e.rp?.[1] ? { ...e.rp[1] } : null
     },
     restore(c, a, web) {
       const [x, y, z, vx, vy, vz] = ownExact || [a[F.x], a[F.y], a[F.z], a[F.vx], a[F.vy], a[F.vz]]
       restoreChar(c, x, y, z, vx, vy, vz, a[F.fuel])
+      c.carryLoc = null; c.carryRewound = true
+      if (predLost) { c.carryRel = null; c.deckLock = null; c.deckStill = 0 }
       const bh = c.body?.getBroadphaseHandle(), m = c.dashMask; c.dashMask = null
       if (m != null && bh && A.getPointer(bh) && bh.get_m_collisionFilterMask() !== m) {
         const g = bh.get_m_collisionFilterGroup(); world.removeRigidBody(c.body); world.addRigidBody(c.body, g, m)
@@ -59350,7 +59450,7 @@ function drawCheckStruck(p, id, me, others, t) {
   hpSeen.set(id, p.hp)
 }
 function draw(dt, t) {
-  let me, others, pkl
+  let me, others, pkl, drawCarrierPrev = NaN
   shotSkip = null
   for (const m of shellPool) m.visible = false
   for (const m of struckPool) m.visible = false
@@ -59379,6 +59479,8 @@ function draw(dt, t) {
     if (!me) return
     renderT += dt * 1000
     if (buf.length) renderT += ((t - offBase - interpD) - renderT) * (1 - Math.exp(-dt * SYNC_RATE))
+    drawCarrierPrev = carrierT
+    if (carriers.size && Number.isFinite(renderT)) carrierPlace(renderT, true)
     if (fxWait.length) {
       let n = 0
       while (n < fxWait.length && fxWait[n].t <= renderT) n++
@@ -59409,7 +59511,9 @@ function draw(dt, t) {
   let meD = me, myArmed = false
   try {
   const meP = drawnPose(me)
-  meD = carrierShift(me, meP ? { ...me, x: meP[0], y: meP[1], z: meP[2] } : me)
+  meD = carrierShift(me, meP ? { ...me, x: meP[0], y: meP[1], z: meP[2] } : me, meP ? (1 - drawAlpha) * TICK * 1000 : 0)
+  if (!isHost && carriers.size && Number.isFinite(me.carryShiftT) && Math.abs(me.carryShiftT - carrierT) > 1) carrierPlace(me.carryShiftT, true)
+  avatars.get(myId).netOx = avatars.get(myId).netOy = avatars.get(myId).netOz = 0
   meMesh.position.set(meD.x, meD.y, meD.z)
   const myHold = holdOf(myId, me) || me.ceil && 'ceiling'
   avatars.get(myId).moveState = me.winIn ? 5 : me.mantle || me.mantleFall ? 4 : smashDiving(me) ? 3 : me.leap ? 2 : me.springT > SPRING_TAP ? 1 : 0; avatars.get(myId).moveCharge = clamp(((me.springT || 0) - SPRING_TAP) / (1.15 - SPRING_TAP), 0, 1)
@@ -59443,6 +59547,7 @@ function draw(dt, t) {
     o.ceil = o.anim === 4 && C.climb && !C.wallRun && ceilAbove(o.x, o.y, o.z, C.r, 0.1)
     background.acc('ceil')
     const hold = holdOf(o.id, o) || o.ceil && 'ceiling'
+    avatars.get(o.id).netOx = o.ox || 0; avatars.get(o.id).netOy = o.oy || 0; avatars.get(o.id).netOz = o.oz || 0
     avatars.get(o.id).moveState = o.move; avatars.get(o.id).moveCharge = clamp(((o.springT || 0) - SPRING_TAP) / (1.15 - SPRING_TAP), 0, 1); avatars.get(o.id).chainState = o.chainNet; avatars.get(o.id).hayAge = o.hayAge || 0; avatars.get(o.id).kdT = o.kdT || 0; avatars.get(o.id).stagT = o.stagT || 0
     const ticks = isHost ? tickSamples.get(o.id) || [] : undefined
     m.rotation.y = GAME.view.faceYaw(o.id, o, o.anim || 0, false, t, dt, false, ticks)
@@ -59500,6 +59605,7 @@ function draw(dt, t) {
   for (const m of objPool) if (m.visible) ghost(m, 0, (held && m.userData.oid === held.id ? heldF : 1) * (OBJECTS[m.userData.k].glow === undefined ? 1 : GLOW_OP) * (m.userData.P || !lensObj.has(m.userData.oid) ? 1 : lensFade(lensObj.get(m.userData.oid))))
   shake(camera, t)
   const placed = camPlace.n > 0
+  if (!placed && !cam.hideSelf) cam.fade = Math.min(cam.fade, camBodyFade(meD, camera))
   if (placed && camPlace.fov) { camPlace.was ||= camera.fov; camera.fov = camPlace.fov; camera.updateProjectionMatrix() }
   else if (camPlace.was) { camera.fov = camPlace.was; camPlace.was = 0; camera.updateProjectionMatrix() }
   if (placed) { camPlace.n--; if (camPlace.who !== null) placeTrack(meD); camera.position.set(...camPlace.p); camera.lookAt(...camPlace.t); camera.updateMatrixWorld() }
@@ -59545,12 +59651,13 @@ function draw(dt, t) {
     shotSkip = null
     input.view = { at: [meD.x, meD.y, meD.z], d, cam: !!cam.ray, moved: meD !== me, P: cam.seatRay && [view.x + view.dx * d, view.y + view.dy * d, view.z + view.dz * d] }
   }
+  if (!isHost && carriers.size && Number.isFinite(drawCarrierPrev)) carrierPlace(drawCarrierPrev, true)
   background.sec('aim')
   moveCameraFade(me, cam)
   lensView.r = cam.ray ? { x: cam.ray.x, y: cam.ray.y, z: cam.ray.z, aim: cam.ray.aim } : null; lensView.me = me; lensView.mine = seatOf(me)?.[0]?.id ?? me.ride?.[0]
   meMesh.visible = meMesh.visible && !cam.hideSelf && cam.fade > 0.001
   if (!meSoftWarm.has(meMesh) && !landingBusy() && !startingGame) { meSoftWarm.add(meMesh)
-    try { ghost(meMesh, 0, 0.5, true); renderer.compileAsync(meMesh, camera, scene).catch(() => { failN[188]++ }); ghost(meMesh, 0, 0.5, false); renderer.compileAsync(meMesh, camera, scene).catch(() => { failN[189]++ }) } catch (e) { failN[190]++ } }
+    try { ghost(meMesh, 0, 0.5, true); renderer.compileAsync(meMesh, camera, scene).catch(() => { failN[188]++ }) } catch (e) { failN[190]++ } }
   ghost(meMesh, me.prot || 0, cam.fade, true)
   drawAura(myId, animOf(me), dt)
   drawEffect(myId, me.markT > 0 ? me.mark : 0)
@@ -59825,7 +59932,7 @@ function punchTurning(c, all) {
   return c.punchHold = null
 }
 function faceTick(id, c, inp, dt, at) {
-  const y = c.face ?? c.yaw
+  const y = wrapPi((c.face ?? c.yaw) + (c.carryOn && c.carryW ? c.carryW * dt : 0))
   if (c.kdT > 0.18) { c.face = y; return }
   const an = animOf(c), fire = !!(inp?.fire || inp?.alt)
   if (fire) { c.faceShotAt = at; c.faceShotGun = c.gun; if (!(at - c.faceQuickAt < FACE_PUNCH.max * 1000)) c.faceQuickAt = at }
