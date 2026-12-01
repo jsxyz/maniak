@@ -21519,7 +21519,8 @@ function predictObjects(c, lead = 0) {
         objHeld.has(id) && objHeld.get(id) !== myId || !mine && (seated(id, false) ||
         !near(p[1], p[2], p[3], objR(K), 1.5))) continue
     const d = c.ride?.[0] === id && rideOf(c), o = addObject(p[0], p.slice(1, 4), id)
-    if (o) putObject(o, d && objVel?.get(id) || [...p.slice(1), 0, 0, 0, 0, 0, 0])
+    if (o) putObject(o, (d || !o.V && !o.K.boat) && objVel?.get(id) || [...p.slice(1), 0, 0, 0, 0, 0, 0])
+    if (o && !o.V && !o.K.boat) carrierPredictObj(o)
     if (o && o.V) seatFrom(o)
     if (o && d) { o.off = [d.x - o.x, d.y - o.y, d.z - o.z]; o.offQ = qmulTo([0, 0, 0, 1], d.q, [-o.q[0], -o.q[1], -o.q[2], o.q[3]]); keepPose(o, o.q) }
   }
@@ -21608,6 +21609,7 @@ function holdBy(o, c) {
   inWorld(o)
   if (c && o.heldBy === undefined) world.removeRigidBody(o.body)
   if (!c && o.heldBy !== undefined) world.addRigidBody(o.body, ...collideFor(o.K))
+  if (c) carrierObjClear(o)
   o.holdT0 = c ? o.heldBy === undefined ? now() : o.holdT0 : undefined
   o.heldBy = c ? c.id : undefined
 }
@@ -21639,6 +21641,8 @@ function release(c, o, speed) {
   holdBy(o, null)
   const [dx, dy, dz] = aimDir(yaw, pitch)
   putObject(o, [...handOf(c, o, true), ...o.q, (c.vx || 0) + dx * speed, (c.vy || 0) + dy * speed, (c.vz || 0) + dz * speed, 0, 0, 0])
+  carrierObjClear(o)
+  if (!speed && c.carryOn && c.carryId !== undefined) o.carryInit = c.carryId
   if (speed) Object.assign(o, { thrownBy: c.id, thrownT: 0, struck: new Set([c.id]) })
 }
 const whoIs = id => isHost ? players.get(id) : predicted && id === predicted.id && predicted
@@ -21961,6 +21965,7 @@ function tickChars(list, inputFor, dt, P, t) {
   carrierPlace()
   for (const c of list) if (c.cT !== undefined && c.carryOn) carrierJumpStep(c)
   skyLairRideBefore(list, dt)
+  carrierRideObjsBefore(dt)
   if (P) P.beforeIntent(t)
   let s = realNow()
   preTick(list, inputFor, dt)
@@ -22122,6 +22127,7 @@ function stepPhysics(dt) {
   holdObjects()
   partsHoldChars()
   s = simLap('holds', s)
+  carrierRideObjsAfter(dt)
   stepObjects()
   simLap('objects', s)
 }
@@ -39603,6 +39609,7 @@ const objectsDrawn = (others = []) => (objDrawn.clear(), isHost ? hostObjectsDra
   return k <= 0 ? o : { ...o, x: o.x + e.off[0] * k, y: o.y + e.off[1] * k, z: o.z + e.off[2] * k }
 }).concat(objs.map(o => {
   const d = drawnObj(o), e = { id: o.id, held: o.heldBy !== undefined, k: o.k, K: o.K, x: d.x + o.off[0], y: d.y + o.off[1], z: d.z + o.off[2], q: o.offQ ? qmulTo([0, 0, 0, 1], o.offQ, d.q) : d.q, seed: o.seed, of: o }
+  carrierShiftObj(o, e)
   objDrawn.set(o, e)
   return e
 })))
@@ -40361,6 +40368,7 @@ function reconcile(a) {
     if (o.V) seatFrom(o)
     o.was = [o.x, o.y, o.z, o.q, o.off, o.offQ]
     putObject(o, auth[i])
+    if (!o.V && !o.K.boat) carrierRestoreObj(o)
     if (objVel?.has(o.id) && o.riders?.includes(predicted.id) && auth[i].slice(7).every(v => v === 0)) o.body.setActivationState(CF_SLEEPING)
     if (A.getPointer(o.body.getBroadphaseHandle())) world.updateSingleAabb(o.body)
     const sh = predAt?.sh?.find(e => e[0] === o.id)
@@ -42917,6 +42925,7 @@ function goreHalf(x, feet, z, dir, sp, by, cid) {
   GAME.parts.setMask(o, 12); GAME.parts.push(o, [cid])
   const lean = qmulTo([0, 0, 0, 1], [Math.sin(0.15) * dir[2], 0, -Math.sin(0.15) * dir[0], Math.cos(0.15)], o.q)
   putObject(o, [x, y, z, ...lean, dir[0] * sp * 0.12, 0.6, dir[2] * sp * 0.12, dir[2] * 7, 0, -dir[0] * 7])
+  carrierSpawnObj(o, true)
   return o
 }
 
@@ -42943,6 +42952,7 @@ function goreUpper(x, y, z, yaw, dir, sp, cid, vid) {
   o.limbAge = 0
   GAME.parts.setMask(o, 12); GAME.parts.push(o, [cid, vid, yaw * 100, at[0] * 100, at[1] * 100, at[2] * 100])
   putObject(o, [...at, ...o.q, dir[0] * sp * 0.1, 0.4, dir[2] * sp * 0.1, dir[2] * 3.5, 0, -dir[0] * 3.5])
+  carrierSpawnObj(o, true)
   return o
 }
 
@@ -52877,7 +52887,8 @@ function testGive(a) {
   const K = OBJECTS[k], yaw = input.yaw, d = K.shape === 'hull' ? 5 : 3, spot = clearAhead(me, d, K.shape === 'hull' ? 1.6 : K.half ? Math.max(K.half[0], K.half[2]) : K.r || 0.5, 0.3)
   if (!spot) return sysMsg('§cNo clear ground ahead.', 'c')
   const { x, z, gy } = spot
-  placeObject(k, [x, K.shape === 'hull' ? gy : gy + (K.half ? K.half[1] : K.r || 0.5) + 0.05, z], yaw, true)
+  const o = placeObject(k, [x, K.shape === 'hull' ? gy : gy + (K.half ? K.half[1] : K.r || 0.5) + 0.05, z], yaw, true)
+  if (o && !o.V && !o.K.boat) carrierSpawnObj(o)
   sysMsg('§7A §f' + K.name.toLowerCase() + ' §7' + Math.round(Math.hypot(x - me.x, z - me.z)) + ' m ahead', 'c')
 }
 Object.assign(GAME.commands, { give: { args: '[kind]', help: 'host only, test: a loose object ahead (crate, block, ball, van, truck, bus, door, car, squad)', run: testGive } })
@@ -53465,6 +53476,351 @@ function carrierShift(me, d) {
   const s = me.drawShift ||= [0, 0, 0], k = 1 - Math.exp(-dt * CARRIER.ease)
   for (let i = 0; i < 3; i++) s[i] += (want[i] - s[i]) * k
   return s.every(v => Math.abs(v) < 1e-3) ? d : { ...d, x: d.x + s[0], y: d.y + s[1], z: d.z + s[2] }
+}
+function carrierObjClear(o) {
+  if (o.carryFric !== undefined && o.body) {
+    o.body.setFriction(o.carryFric)
+    if (o.K.roll) o.body.setRollingFriction(o.K.roll)
+    o.carryFric = undefined
+  }
+  o.carryId = undefined; o.carryT = undefined; o.carryLoc = null; o.carryOn = false
+  o.carryP0 = null; o.carryPre = null; o.carryCv0 = null; o.carryBoatP0 = null; o.carryInit = undefined
+}
+const carrierObjLoose = o => !o.V && !o.K.boat && o.body && o.heldBy === undefined && !o.away && !o.kin && !o.lodged
+const carrierInVol = (c, p, x, y, z, pad = 0) => {
+  const [lx, ly, lz] = carrierLocal(p, x, y, z)
+  return c.volume.some(v => Math.abs(lx - v[0]) <= v[3] + pad && Math.abs(ly - v[1]) <= v[4] + pad && Math.abs(lz - v[2]) <= v[5] + pad)
+}
+function carrierBoatPose(b) {
+  if (!b?.body || boatSunk(b)) return null
+  const [x, y, z, q] = boatHullPose(b)
+  if (rotq(q, [0, 1, 0])[1] < 0.5) return null
+  const v = b.body.getLinearVelocity(), w = b.body.getAngularVelocity()
+  return { x, y, z, q, vx: v.x(), vy: v.y(), vz: v.z(), om: [w.x(), w.y(), w.z()] }
+}
+const cObjPtrs = new Map(), cBoatPtrs = new Map(), cBoatById = new Map(), cObjSup = new Map(), cObjBot = new Map(), cObjPushed = new Set(), cPlayerPtrs = new Set()
+function carrierObjFloorRay(o, k) {
+  if (!k.chunks?.length) return false
+  const tr = o.body.getWorldTransform(), p = tr.getOrigin()
+  if (castRay(p.x(), p.y(), p.z(), 0, -1, 0, o.R + 0.55, RAY_GROUP) >= 1) return false
+  const cb = carrierBodies.get(A.getPointer(rayCb.get_m_collisionObject()))
+  return cb?.c === k
+}
+function carrierRideObjsBefore(dt) {
+  if (!carriers.size || !objs.length || !world) return
+  cBoatById.clear()
+  for (const k of carriers.values()) if (k.boat !== undefined && !k.chunks?.length) {
+    const b = objs.find(q => q.id === k.boat && q.K.boat && q.body)
+    if (b) cBoatById.set(k.boat, b)
+  }
+  for (const o of objs) {
+    if (!carrierObjLoose(o)) { if (o.carryId !== undefined || o.carryFric !== undefined) carrierObjClear(o); continue }
+    let k = o.carryId !== undefined ? carriers.get(o.carryId) : null
+    if (k && (k.lair || !k.chunks)) { carrierObjClear(o); k = null }
+    if (k && k.chunks.length) {
+      const tr = o.body.getWorldTransform(), org = tr.getOrigin()
+      let ox = org.x(), oy = org.y(), oz = org.z()
+      const rot = tr.getRotation(), q0 = [rot.x(), rot.y(), rot.z(), rot.w()]
+      const lv = o.body.getLinearVelocity(), av = o.body.getAngularVelocity()
+      let vx = lv.x(), vy = lv.y(), vz = lv.z(), wx = av.x(), wy = av.y(), wz = av.z()
+      const gap = o.carryT !== undefined ? carrierT - o.carryT : 0
+      if (gap > dt * 1000 + 2 && gap < 5000) {
+        const a0 = carrierPose(k, o.carryT + dt * 1000), a1 = carrierPose(k, carrierT)
+        if (carrierInVol(k, a0, ox, oy, oz, 0.35)) {
+          const L = carrierLocal(a0, ox, oy, oz), W = carrierWorld(a1, L[0], L[1], L[2])
+          const dy = wrapPi(a1.yaw - a0.yaw), dq = [0, Math.sin(dy / 2), 0, Math.cos(dy / 2)]
+          const nq = Math.abs(dy) > 1e-6 ? qmulTo([0, 0, 0, 1], dq, q0) : q0
+          const cv0 = carrierPointV(a0, ox, oz, oy), cv1 = carrierPointV(a1, W[0], W[2], W[1])
+          const rv = Math.abs(dy) > 1e-6 ? rotq(dq, [vx - cv0[0], vy - cv0[1], vz - cv0[2]]) : [vx - cv0[0], vy - cv0[1], vz - cv0[2]]
+          const rw = Math.abs(dy) > 1e-6 ? rotq(dq, [wx, wy - (a0.w || 0), wz]) : [wx, wy - (a0.w || 0), wz]
+          ox = W[0]; oy = W[1]; oz = W[2]
+          vx = cv1[0] + rv[0]; vy = cv1[1] + rv[1]; vz = cv1[2] + rv[2]
+          wx = rw[0]; wy = rw[1] + (a1.w || 0); wz = rw[2]
+          teleportBody(o.body, ox, oy, oz, nq, [vx, vy, vz], [wx, wy, wz])
+          world.updateSingleAabb(o.body)
+          o.x = ox; o.y = oy; o.z = oz; o.q = nq
+          o.carryT = carrierT - dt * 1000
+        }
+      }
+      const p0 = carrierPose(k, o.carryT ?? (carrierT - dt * 1000))
+      const p1 = carrierPose(k, carrierT)
+      if (o.carryFric === undefined) {
+        o.carryFric = o.K.friction || 0
+        o.body.setFriction(0)
+        if (o.K.roll) o.body.setRollingFriction(0)
+      }
+      if (Math.hypot(p1.vx, p1.vy, p1.vz) > 0.02 || Math.abs(p1.w || 0) > 1e-4) o.body.activate()
+      o.carryP0 = p0; o.carryPre = [ox, oy, oz]; o.carryCv0 = carrierPointV(p0, ox, oz, oy)
+      o.carryBoatP0 = null
+      continue
+    }
+    if (k && k.boat !== undefined && !k.chunks.length) {
+      const bp = carrierBoatPose(cBoatById.get(k.boat))
+      if (!bp) { carrierObjClear(o); continue }
+      if (o.carryFric !== undefined) { o.body.setFriction(o.carryFric); if (o.K.roll) o.body.setRollingFriction(o.K.roll); o.carryFric = undefined }
+      if (Math.hypot(bp.vx, bp.vy, bp.vz) > 0.02 || Math.hypot(bp.om[0], bp.om[1], bp.om[2]) > 1e-4) o.body.activate()
+      o.carryBoatP0 = bp; o.carryP0 = null; o.carryPre = null; o.carryCv0 = null
+      continue
+    }
+    const hit = carrierAt(o.x, o.y, o.z)
+    if (hit && !hit.c.lair && hit.c.chunks?.length) {
+      const v = o.body.getLinearVelocity(), cv = carrierPointV(hit.p, o.x, o.z, o.y)
+      if (Math.abs(v.y() - cv[1]) < 4 && (o.carryInit === hit.c.id || carrierObjFloorRay(o, hit.c))) {
+        if (o.carryFric === undefined) {
+          o.carryFric = o.K.friction || 0
+          o.body.setFriction(0)
+          if (o.K.roll) o.body.setRollingFriction(0)
+        }
+        o.body.activate()
+      }
+    }
+  }
+}
+function carrierRideObjsAfter(dt) {
+  if (!carriers.size || !objs.length || !world) return
+  cObjPtrs.clear(); cBoatPtrs.clear(); cBoatById.clear(); cObjSup.clear(); cObjBot.clear(); cObjPushed.clear(); cPlayerPtrs.clear()
+  const loose = []
+  for (const o of objs) {
+    if (carrierObjLoose(o)) { loose.push(o); cObjPtrs.set(A.getPointer(o.body), o) }
+    else if (o.carryId !== undefined || o.carryFric !== undefined) carrierObjClear(o)
+  }
+  if (!loose.length) return
+  for (const k of carriers.values()) if (k.boat !== undefined && !k.chunks?.length) {
+    const b = objs.find(q => q.id === k.boat && q.K.boat && q.body)
+    if (b) { cBoatById.set(k.boat, b); cBoatPtrs.set(A.getPointer(b.body), { o: b, k }) }
+  }
+  if (isHost) { for (const c of players.values()) if (c.body && !(c.dead > 0)) cPlayerPtrs.add(A.getPointer(c.body)) }
+  else if (predicted?.body && !(predicted.dead > 0)) cPlayerPtrs.add(A.getPointer(predicted.body))
+  for (const o of objs) if (o.V && !o.K.boat && o.body) cPlayerPtrs.add(A.getPointer(o.body))
+  const D = world.getDispatcher(), nm = D.getNumManifolds(), pairs = []
+  for (let i = 0; i < nm; i++) {
+    const m = D.getManifoldByIndexInternal(i), nc = m.getNumContacts()
+    if (!nc) continue
+    const p0 = A.getPointer(m.getBody0()), p1 = A.getPointer(m.getBody1())
+    const o0 = cObjPtrs.get(p0), o1 = cObjPtrs.get(p1)
+    if (!o0 && !o1) continue
+    let up0 = -1, up1 = -1, touched = false
+    for (let j = 0; j < nc; j++) {
+      const cp = m.getContactPoint(j)
+      if (cp.getDistance() > 0.04) continue
+      touched = true
+      const ny = cp.get_m_normalWorldOnB().y()
+      if (ny > up0) up0 = ny
+      if (-ny > up1) up1 = -ny
+    }
+    if (!touched) continue
+    if (o0 && o1) {
+      if (up0 > 0.35) pairs.push([o0, o1])
+      if (up1 > 0.35) pairs.push([o1, o0])
+      continue
+    }
+    if (o0) {
+      if (cPlayerPtrs.has(p1)) { cObjPushed.add(o0); continue }
+      if (up0 > 0.35) {
+        const cb = carrierBodies.get(p1), bp = !cb && cBoatPtrs.get(p1)
+        if (cb && !cb.c.lair) cObjSup.set(o0, cb.c.id)
+        else if (bp) cObjSup.set(o0, bp.k.id)
+      }
+    } else if (o1) {
+      if (cPlayerPtrs.has(p0)) { cObjPushed.add(o1); continue }
+      if (up1 > 0.35) {
+        const cb = carrierBodies.get(p0), bp = !cb && cBoatPtrs.get(p0)
+        if (cb && !cb.c.lair) cObjSup.set(o1, cb.c.id)
+        else if (bp) cObjSup.set(o1, bp.k.id)
+      }
+    }
+  }
+  for (let pass = 0; pass < 4 && pairs.length; pass++) {
+    let added = false
+    for (let i = 0; i < pairs.length; i++) {
+      const top = pairs[i][0], bot = pairs[i][1]
+      if (!cObjSup.has(top) && cObjSup.has(bot)) { cObjSup.set(top, cObjSup.get(bot)); cObjBot.set(top, bot); added = true }
+    }
+    if (!added) break
+  }
+  for (const o of loose) {
+    const tr = o.body.getWorldTransform(), org = tr.getOrigin()
+    let ox = org.x(), oy = org.y(), oz = org.z()
+    const lv = o.body.getLinearVelocity(), av = o.body.getAngularVelocity()
+    let vx = lv.x(), vy = lv.y(), vz = lv.z(), wx = av.x(), wy = av.y(), wz = av.z()
+    let cid = cObjSup.get(o)
+    const onDeck = cid !== undefined
+    if (!cid) {
+      const hit = carrierAt(ox, oy, oz)
+      if (hit && !hit.c.lair && (o.carryId === hit.c.id || o.carryInit === hit.c.id)) {
+        const cv = carrierPointV(hit.p, ox, oz, oy)
+        const carryStay = o.carryId === hit.c.id && o.carryOn && o.thrownBy === undefined && !cObjPushed.has(o)
+        if ((carryStay || vy - cv[1] < 2.2) && (hit.c.chunks?.length ? carrierObjFloorRay(o, hit.c) : o.carryInit === hit.c.id)) cid = hit.c.id
+      }
+    }
+    const k = cid ? carriers.get(cid) : null
+    if (!k || k.lair || !k.chunks) {
+      if (o.carryId !== undefined || o.carryFric !== undefined) carrierObjClear(o)
+      continue
+    }
+    const rot = tr.getRotation()
+    let q = [rot.x(), rot.y(), rot.z(), rot.w()]
+    if (k.chunks.length) {
+      const p1 = carrierPose(k, carrierT)
+      if (!carrierInVol(k, p1, ox, oy, oz, 0.25)) { carrierObjClear(o); continue }
+      if (o.carryFric === undefined) {
+        o.carryFric = o.K.friction || 0
+        o.body.setFriction(0)
+        if (o.K.roll) o.body.setRollingFriction(0)
+      }
+      let cv1 = carrierPointV(p1, ox, oz, oy)
+      let rv = [vx - cv1[0], vy - cv1[1], vz - cv1[2]]
+      let rw = [wx, wy - (p1.w || 0), wz]
+      if (o.carryId === cid && o.carryP0 && o.carryPre && o.carryCv0) {
+        const p0 = o.carryP0, pre = o.carryPre, cv0 = o.carryCv0
+        const L0 = carrierLocal(p0, pre[0], pre[1], pre[2]), W1 = carrierWorld(p1, L0[0], L0[1], L0[2])
+        ox += (W1[0] - pre[0]) - cv0[0] * dt
+        oy += (W1[1] - pre[1]) - cv0[1] * dt
+        oz += (W1[2] - pre[2]) - cv0[2] * dt
+        const dy = wrapPi(p1.yaw - p0.yaw)
+        if (Math.abs(dy) > 1e-6) {
+          const dq = [0, Math.sin(dy / 2), 0, Math.cos(dy / 2)]
+          q = qmulTo([0, 0, 0, 1], dq, q)
+          rv = rotq(dq, rv)
+          rw = rotq(dq, [wx, wy - (p0.w || 0), wz])
+        }
+        cv1 = carrierPointV(p1, ox, oz, oy)
+      }
+      const bot = cObjBot.get(o)
+      let brx = 0, brz = 0
+      if (bot?.body) {
+        const bv = bot.body.getLinearVelocity()
+        brx = bv.x() - cv1[0]; brz = bv.z() - cv1[2]
+      }
+      const isBall = !!(o.K.r && !o.K.half)
+      const upY = Math.abs(rotq(q, [0, 1, 0])[1])
+      const flat = upY > 0.996 || upY < 0.05
+      const wMag = Math.hypot(rw[0], rw[1], rw[2])
+      const settled = !isBall && flat && wMag < 0.12
+      const srx = rv[0] - brx, srz = rv[2] - brz, rh = Math.hypot(srx, srz)
+      const mu = isBall ? 0.08 : settled ? Math.max(0.55, o.carryFric || 0.55) : 0.25
+      const drop = mu * Math.abs(GRAV) * dt
+      if (settled && rh <= drop) { rv[0] = brx; rv[2] = brz }
+      else if (rh > 1e-4) { const sc = Math.max(0, rh - drop) / rh; rv[0] = brx + srx * sc; rv[2] = brz + srz * sc }
+      const ad = Math.exp(-dt * (isBall ? 1.2 : settled ? 12 : flat ? 5 : 0.8))
+      rw[0] *= ad; rw[1] *= Math.exp(-dt * (isBall ? 1.2 : 5)); rw[2] *= ad
+      const rh1 = Math.hypot(rv[0], rv[2]), botStill = Math.hypot(brx, brz) < 0.08
+      if (o.thrownBy !== undefined && rh1 < 0.15 && Math.abs(rv[1]) < 0.25 && o.thrownT > 0.35) o.thrownBy = undefined
+      if (!cObjPushed.has(o) && settled && botStill && rh1 < 0.08 && Math.abs(rv[1]) < 0.25 && o.thrownBy === undefined) {
+        const L = carrierLocal(p1, ox, oy, oz)
+        if (!o.carryLoc || o.carryId !== cid) o.carryLoc = [L[0], L[1], L[2]]
+        else {
+          const W = carrierWorld(p1, o.carryLoc[0], L[1], o.carryLoc[2])
+          ox = W[0]; oy = W[1]; oz = W[2]
+          cv1 = carrierPointV(p1, ox, oz, oy)
+        }
+      } else o.carryLoc = null
+      const freeUp = (cObjPushed.has(o) || o.thrownBy !== undefined) && rv[1] > 0.35
+      const nvy = freeUp ? vy : onDeck ? cv1[1] : (o.carryOn && o.thrownBy === undefined && !cObjPushed.has(o) ? Math.min(vy, cv1[1]) : vy)
+      teleportBody(o.body, ox, oy, oz, q, [cv1[0] + rv[0], nvy, cv1[2] + rv[2]], [rw[0], rw[1] + (p1.w || 0), rw[2]])
+      if (Math.hypot(cv1[0], cv1[1], cv1[2]) > 0.02 || Math.abs(p1.w || 0) > 1e-4) o.body.activate()
+      o.carryId = cid; o.carryT = carrierT; o.carryInit = undefined; o.carryOn = onDeck || (o.carryOn && !freeUp)
+    } else if (k.boat !== undefined) {
+      const b = cBoatById.get(k.boat), p1 = carrierBoatPose(b)
+      if (!p1 || !carrierInVol(k, p1, ox, oy, oz, 0.35)) { carrierObjClear(o); continue }
+      const bv1 = carrierPointV(p1, ox, oz, oy)
+      let rv = [vx - bv1[0], vy - bv1[1], vz - bv1[2]]
+      let rw = [wx - p1.om[0], wy - p1.om[1], wz - p1.om[2]]
+      const rh = Math.hypot(rv[0], rv[2]), isBall = !!(o.K.r && !o.K.half)
+      const ou = rotq(q, [0, 1, 0]), bu = rotq(p1.q, [0, 1, 0])
+      const bAlign = Math.abs(ou[0] * bu[0] + ou[1] * bu[1] + ou[2] * bu[2])
+      const bFlat = bAlign > 0.996 || bAlign < 0.05
+      const bSettled = !isBall && bFlat && Math.hypot(rw[0], rw[1], rw[2]) < 0.12
+      if (!cObjPushed.has(o) && bSettled && rh < 1.2 && Math.abs(rv[1]) < 1.2 && (o.thrownBy === undefined || o.thrownT > 0.25)) {
+        const kd = Math.exp(-dt * 12), ka = Math.exp(-dt * 10)
+        rv[0] *= kd; rv[2] *= kd; rw[0] *= ka; rw[1] *= ka; rw[2] *= ka
+        const L = carrierLocal(p1, ox, oy, oz)
+        if (!o.carryLoc || o.carryId !== cid) o.carryLoc = [L[0], L[1], L[2]]
+        else {
+          const pull = 1 - Math.exp(-dt * 16)
+          const lx = L[0] + (o.carryLoc[0] - L[0]) * pull, lz = L[2] + (o.carryLoc[2] - L[2]) * pull
+          const W = carrierWorld(p1, lx, L[1], lz)
+          ox = W[0]; oy = W[1]; oz = W[2]
+        }
+        if (o.carryId === cid && o.carryBoatP0) {
+          const pq = o.carryBoatP0.q, dq = qmulTo([0, 0, 0, 1], p1.q, [-pq[0], -pq[1], -pq[2], pq[3]])
+          q = nlerp(q, qmulTo([0, 0, 0, 1], dq, q), 0.35)
+        }
+        if (o.thrownBy !== undefined && Math.hypot(rv[0], rv[2]) < 0.2 && o.thrownT > 0.35) o.thrownBy = undefined
+        const bv2 = carrierPointV(p1, ox, oz, oy)
+        teleportBody(o.body, ox, oy, oz, q, [bv2[0] + rv[0], Math.max(vy, bv2[1] - 0.5), bv2[2] + rv[2]], [p1.om[0] + rw[0], p1.om[1] + rw[1], p1.om[2] + rw[2]])
+        if (Math.hypot(bv2[0], bv2[1], bv2[2]) > 0.02 || Math.hypot(p1.om[0], p1.om[1], p1.om[2]) > 1e-4) o.body.activate()
+      } else {
+        o.carryLoc = null
+        if (Math.hypot(bv1[0], bv1[1], bv1[2]) > 0.02 || Math.hypot(p1.om[0], p1.om[1], p1.om[2]) > 1e-4) o.body.activate()
+      }
+      o.carryId = cid; o.carryT = carrierT; o.carryInit = undefined; o.carryOn = onDeck
+    }
+  }
+}
+function carrierShiftObj(o, e) {
+  if (isHost || o.V || o.K.boat || o.heldBy !== undefined || o.carryId === undefined || !Number.isFinite(carrierPredT)) return
+  const k = carriers.get(o.carryId)
+  if (!k || k.lair) return
+  const a = k.pose(carrierPredT), b = k.pose(renderT)
+  if (!a || !b) return
+  const w = carrierWorld(b, ...carrierLocal(a, e.x, e.y, e.z))
+  const dy = wrapPi(b.yaw - a.yaw)
+  const dq = Math.abs(dy) > 1e-6 ? [0, Math.sin(dy / 2), 0, Math.cos(dy / 2)] : null
+  if (o.body) {
+    const v = o.body.getLinearVelocity(), ca = carrierPointV(a, e.x, e.z, e.y)
+    const rvx = v.x() - ca[0], rvy = v.y() - ca[1], rvz = v.z() - ca[2]
+    if (Math.hypot(rvx, rvy, rvz) > 1.5) {
+      const dtShift = clamp((renderT - carrierPredT) / 1000, -0.1, 0.1)
+      const rb = dq ? rotq(dq, [rvx, rvy, rvz]) : [rvx, rvy, rvz]
+      w[0] += rb[0] * dtShift; w[1] += rb[1] * dtShift; w[2] += rb[2] * dtShift
+    }
+  }
+  e.x = w[0]; e.y = w[1]; e.z = w[2]
+  if (dq) e.q = qmulTo([0, 0, 0, 1], dq, e.q)
+}
+function carrierPredictObj(o) {
+  if (isHost || !Number.isFinite(carrierSnapT) || !Number.isFinite(carrierPredT)) return
+  const hit = carrierAt(o.x, o.y, o.z, carrierSnapT)
+  if (!hit || hit.c.lair) return
+  const p0 = hit.p, p1 = carrierPose(hit.c, carrierPredT)
+  if (!p1) return
+  const L = carrierLocal(p0, o.x, o.y, o.z), W = carrierWorld(p1, L[0], L[1], L[2])
+  const dy = wrapPi(p1.yaw - p0.yaw), dq = [0, Math.sin(dy / 2), 0, Math.cos(dy / 2)]
+  const nq = Math.abs(dy) > 1e-6 ? qmulTo([0, 0, 0, 1], dq, o.q) : o.q
+  const v = o.body.getLinearVelocity(), hasV = objVel?.has(o.id)
+  const cv0 = carrierPointV(p0, o.x, o.z, o.y), cv1 = carrierPointV(p1, W[0], W[2], W[1])
+  const rv = hasV ? (Math.abs(dy) > 1e-6 ? rotq(dq, [v.x() - cv0[0], v.y() - cv0[1], v.z() - cv0[2]]) : [v.x() - cv0[0], v.y() - cv0[1], v.z() - cv0[2]]) : [0, 0, 0]
+  const dtLead = clamp((carrierPredT - carrierSnapT) / 1000, 0, 0.25)
+  if (Math.hypot(rv[0], rv[1], rv[2]) > 0.15) { W[0] += rv[0] * dtLead; W[1] += rv[1] * dtLead; W[2] += rv[2] * dtLead }
+  teleportBody(o.body, W[0], W[1], W[2], nq, [cv1[0] + rv[0], cv1[1] + rv[1], cv1[2] + rv[2]], [0, p1.w || 0, 0])
+  world.updateSingleAabb(o.body); o.body.activate()
+  o.x = W[0]; o.y = W[1]; o.z = W[2]; o.q = nq
+  o.carryId = hit.c.id; o.carryT = carrierPredT; o.carryLoc = null; o.carryP0 = null; o.carryOn = true
+  keepPose(o, o.q)
+}
+function carrierRestoreObj(o) {
+  if (!Number.isFinite(carrierSnapT)) return
+  const hit = carrierAt(o.x, o.y, o.z, carrierSnapT)
+  if (hit && !hit.c.lair) {
+    o.carryId = hit.c.id; o.carryT = carrierSnapT; o.carryLoc = null; o.carryP0 = null; o.carryBoatP0 = null; o.carryOn = true
+  } else carrierObjClear(o)
+}
+function carrierSpawnObj(o, add = false) {
+  const hit = carrierAt(o.x, o.y, o.z)
+  if (!hit || hit.c.lair) return
+  const cv = carrierPointV(hit.p, o.x, o.z, o.y)
+  if (hit.c.chunks?.length && o.carryFric === undefined) {
+    o.carryFric = o.K.friction || 0
+    o.body.setFriction(0)
+    if (o.K.roll) o.body.setRollingFriction(0)
+  }
+  if (add) {
+    const v = o.body.getLinearVelocity()
+    velVec.setValue(v.x() + cv[0], v.y() + cv[1], v.z() + cv[2])
+  } else velVec.setValue(cv[0], cv[1], cv[2])
+  o.body.setLinearVelocity(velVec); o.body.activate()
+  o.carryId = hit.c.id; o.carryT = carrierT; o.carryInit = hit.c.id; o.carryOn = !add
 }
 function carrierLodge(ptr, point) {
   const B = carrierBodies.get(ptr)
