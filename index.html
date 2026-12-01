@@ -45915,12 +45915,15 @@ function slBikeRuns(axis, k) {
   if (!FAUST_NET.version) { runs = [[-A, A, 20]]; st.bikeRuns.set(rkey, runs); return runs }
   const net = faustNet(st.seed, st.S), a = axis === 'z' ? 0 : 1
   runs = []
-  let j0 = null, maxW = 20
+  let j0 = null, runW = 0
   for (let j = -H; j <= H; j++) {
     const w = j < H ? net.wOf(a, k, j) : 0
     const cut = j < H && net.circles.some(cir => Math.abs((a ? cir.z : cir.x) - c) < 1 && Math.abs((a ? cir.x : cir.z) - (j + 0.5) * 96) < 80)
-    if (w >= 20 && !cut) { if (j0 === null) { j0 = j; maxW = w } else maxW = Math.max(maxW, w) }
-    else if (j0 !== null) { if (j - j0 >= 2 && runs.length < 4) runs.push([j0 * 96, j * 96, maxW]); j0 = null }
+    const tier = w >= 20 && !cut ? (w >= 26 ? 26 : 20) : 0
+    if (tier !== runW) {
+      if (j0 !== null && j - j0 >= 2 && runs.length < 4) runs.push([j0 * 96, j * 96, runW])
+      j0 = tier ? j : null; runW = tier
+    }
   }
   st.bikeRuns.set(rkey, runs)
   return runs
@@ -46624,9 +46627,37 @@ function slCarBoxes(x, z, d) {
     const f = rotq(o.q, [0, 0, -1]), n = Math.hypot(f[0], f[2]) || 1
     out.push([o.x, o.z, f[0] / n, f[2] / n, (o.V.l || 4.8) / 2 + 0.4, (o.V.w || 1.9) / 2 + 0.4])
   }
+  if (typeof faustParked === 'function') {
+    const vac = typeof parkedState === 'object' && parkedState ? parkedState.vacated : null
+    const q = typeof trafficK === 'function' ? Math.min(1, trafficK()) : 1
+    for (const r of faustParked(x - d - 6, z - d - 6, x + d + 6, z + d + 6)) {
+      if (vac && r.slot && vac.has(r.slot)) continue
+      if (r.seed !== undefined && (r.seed & 0xffff) / 65536 >= q) continue
+      if (out.some(b => Math.abs(b[0] - r.x) < 1 && Math.abs(b[1] - r.z) < 1)) continue
+      const ux = -Math.sin(r.yaw || 0), uz = -Math.cos(r.yaw || 0)
+      out.push([r.x, r.z, ux, uz, (r.hl || 2.4) + 0.4, (r.hw || 0.95) + 0.4])
+    }
+  }
   return out
 }
 const slInBox = (b, x, z) => { const dx = x - b[0], dz = z - b[1]; return Math.abs(dx * b[2] + dz * b[3]) < b[4] && Math.abs(dx * -b[3] + dz * b[2]) < b[5] }
+function slClearCar(x, z) {
+  let px = x, pz = z
+  const cars = slCarBoxes(x, z, 4)
+  for (let pass = 0; pass < 2; pass++) {
+    let moved = false
+    for (const b of cars) {
+      if (!slInBox(b, px, pz)) continue
+      const dx = px - b[0], dz = pz - b[1], al = dx * b[2] + dz * b[3], ac = dx * -b[3] + dz * b[2]
+      const pf = b[4] - Math.abs(al), ps = b[5] - Math.abs(ac)
+      if (ps <= pf) { const s = ac >= 0 ? 1 : -1; px += -b[3] * s * (ps + 0.15); pz += b[2] * s * (ps + 0.15) }
+      else { const s = al >= 0 ? 1 : -1; px += b[2] * s * (pf + 0.15); pz += b[3] * s * (pf + 0.15) }
+      moved = true
+    }
+    if (!moved) break
+  }
+  return [px, pz]
+}
 function slRunTo(x, z, dx, dz, d) {
   const n = Math.hypot(dx, dz) || 1; dx /= n; dz /= n
   const st = slState, A = st.S * 48, cars = slCarBoxes(x, z, d).filter(b => !slInBox(b, x, z))
@@ -46742,7 +46773,7 @@ function slKnock(ag, p, ux, uz, power, by, T, fling, step, hold, dmg, gun, cause
   const [x1, z1] = slRunTo(p.x, p.z, ux / n, uz / n, d)
   const [x2, z2] = slRunTo(x1, z1, ux / n + (slRnd(ag.id, T) - 0.5) * 0.8, uz / n + (slRnd(T, ag.id) - 0.5) * 0.8, 22)
   const a = [SL_REC.knock, ag.id, Math.round(T), slR2(p.x), slR2(p.z), slR2(x1), slR2(z1), slR2(x2), slR2(z2)]
-  if (ag.kind === SL_K.cyclist) { const [bx, bz] = slRunTo(p.x, p.z, ux / n, uz / n, d * 0.6); a.push(slR2(bx), slR2(bz), slR2(p.yaw + (slRnd(ag.id) - 0.5))) }
+  if (ag.kind === SL_K.cyclist) { const [bx, bz] = slClearCar(...slRunTo(p.x, p.z, ux / n, uz / n, d * 0.6)); a.push(slR2(bx), slR2(bz), slR2(p.yaw + (slRnd(ag.id) - 0.5))) }
   if (!slAddRec(a)) return
   slPanic(p.x, p.z, T, STREET.scareR, p.y || 0)
   if (by && !by.bot && !bump && ag.kind !== SL_K.stray) heatCrime(by, seatOf(by) ? 'ram' : 'civilian', p.x, p.z, 1, false, ag)
@@ -46960,7 +46991,7 @@ function slHostTick() {
     const dt = (T - prev[2]) / 1000, mx = c.x - prev[0], mz = c.z - prev[1], L = Math.hypot(mx, mz), sp = L / dt
     if (sp > 55 || sp < 3.0 && Math.abs(feet) > 1.2) continue
     const slow = sp < 3.0, qx = (c.x + prev[0]) / 2, qz = (c.z + prev[1]) / 2, R = L / 2 + 2.5
-    feetList.push({ c, prev, feet, dt, mx, mz, slow, qx, qz, R }); slHostMarkTiles(slHostGrid, qx, qz, R)
+    feetList.push({ c, prev, feet, dt, mx, mz, sp, slow, qx, qz, R }); slHostMarkTiles(slHostGrid, qx, qz, R)
     if (qx - R < uMinX) uMinX = qx - R; if (qx + R > uMaxX) uMaxX = qx + R
     if (qz - R < uMinZ) uMinZ = qz - R; if (qz + R > uMaxZ) uMaxZ = qz + R
     if (!slow) {
@@ -46981,18 +47012,22 @@ function slHostTick() {
       const pq = slPramOnly(ag, p, T)
       if (pq) { const px = pq.x - o.x, pz = pq.z - o.z, pal = px * fx + pz * fz; if (sp >= 1.5 && pal >= -hl - step - 0.45 && pal <= hl + lead + 0.45 && Math.abs(px * -fz + pz * fx) <= hw + 0.35) slPramStrike(ag, p, players.get(o.riders?.[0]), T); return }
       if (p.down || ag.kind === SL_K.exit && p.rec?.t > T - 500 || Math.abs((p.y || 0) + 0.9 - o.y) > (o.V.h || 1.6) / 2 + 1.4) return
-      const dx = p.x - o.x, dz = p.z - o.z, al = dx * fx + dz * fz, ac = dx * -fz + dz * fx
+      let px = p.x, pz = p.z
+      const nn = still && ag.kind === SL_K.cyclist ? slState.nudge?.get(ag.id) : null
+      if (nn && slState.frame - nn.f <= 2) { px += nn.x; pz += nn.z }
+      const dx = px - o.x, dz = pz - o.z, al = dx * fx + dz * fz, ac = dx * -fz + dz * fx
       let hit = al >= -hl - step && al <= hl + lead && Math.abs(ac) <= hw
       if (ag.kind === SL_K.pram && !slPramGone(ag, T)) {
-        const px = dx + Math.sin(p.yaw) * STREET.pramBack, pz = dz + Math.cos(p.yaw) * STREET.pramBack, pal = px * fx + pz * fz
-        hit ||= pal >= -hl - step - 0.45 && pal <= hl + lead + 0.45 && Math.abs(px * -fz + pz * fx) <= hw + 0.35
+        const qx2 = dx + Math.sin(p.yaw) * STREET.pramBack, qz2 = dz + Math.cos(p.yaw) * STREET.pramBack, pal = qx2 * fx + qz2 * fz
+        hit ||= pal >= -hl - step - 0.45 && pal <= hl + lead + 0.45 && Math.abs(qx2 * -fz + qz2 * fx) <= hw + 0.35
       }
       if (!hit) return
       let side = Math.abs(ac) < 0.15 ? ((ag.id & 1) ? 1 : -1) : (ac >= 0 ? 1 : -1)
       if (still) {
         if (p.v < 2.5) return
         const pf = hl - Math.abs(al), ps = hw - Math.abs(ac), sa = al >= 0 ? 1 : -1
-        return ps <= pf ? slKnock(ag, p, -fz * side, fx * side, 1.5, null, T, ps + 0.6) : slKnock(ag, p, fx * sa, fz * sa, 1.5, null, T, pf + 0.6)
+        const pHit = px === p.x && pz === p.z ? p : Object.assign(slAroundPose, p, { x: px, z: pz })
+        return ps <= pf ? slKnock(ag, pHit, -fz * side, fx * side, 1.5, null, T, ps + 0.6) : slKnock(ag, pHit, fx * sa, fz * sa, 1.5, null, T, pf + 0.6)
       }
       if (sp < 1.5) return slDodge(ag, p, fx + -fz * side * 0.6, fz + fx * side * 0.6, T)
       const hs = clamp((sp - 14) / 20, 0, 1), fl = slFling(sp) + hs * 6
@@ -47017,15 +47052,17 @@ function slHostTick() {
   }
   lap('sl cars')
   for (let fi = 0; fi < feetList.length; fi++) {
-    const { c, prev, feet, dt, mx, mz, slow, qx, qz, R } = feetList[fi]
+    const { c, prev, feet, dt, mx, mz, sp, slow, qx, qz, R } = feetList[fi]
     slHostGridQuery(grid, st, qx, qz, R, T, slow ? 2 : 0, (ag, p) => {
       if (p.down || Math.abs(feet - (p.y || 0)) > 1.3 || ag.kind === SL_K.exit && p.rec?.t > T - 500) return
       let px = p.x, pz = p.z
       const nn = slow && ag.kind === SL_K.cyclist ? slState.nudge?.get(ag.id) : null
-      if (nn && slState.frame - nn.f <= 2) { px += nn.x; pz += nn.z }
+      const nudged = !!(nn && slState.frame - nn.f <= 2)
+      if (nudged) { px += nn.x; pz += nn.z }
+      else if (ag.kind === SL_K.cyclist && sp < 0.3) return
       const cv = p.cv, dx0 = cv ? cv[0] * dt : 0, dz0 = cv ? cv[2] * dt : 0, sx = prev[0] + dx0, sz = prev[1] + dz0, rx = mx - dx0, rz = mz - dz0, rL2 = rx * rx + rz * rz
       const gap = (gx, gz) => { const u = rL2 > 1e-6 ? clamp(((gx - sx) * rx + (gz - sz) * rz) / rL2, 0, 1) : 0; return Math.hypot(sx + rx * u - gx, sz + rz * u - gz) }
-      let hit = gap(px, pz) < (c.r || 0.45) + (ag.kind === SL_K.cyclist ? 0.4 : 0.32)
+      let hit = gap(px, pz) < (c.r || 0.45) + (ag.kind === SL_K.cyclist ? (slow ? 0.22 : 0.4) : 0.32)
       if (ag.kind === SL_K.pram && !slPramGone(ag, T)) hit ||= gap(px + Math.sin(p.yaw) * STREET.pramBack, pz + Math.cos(p.yaw) * STREET.pramBack) < (c.r || 0.45) + 0.5
       if (!hit) return
       const cxv = rx / dt, czv = rz / dt, vx = cxv - Math.sin(p.yaw) * (p.v || 0), vz = czv - Math.cos(p.yaw) * (p.v || 0), rel = Math.hypot(vx, vz)
