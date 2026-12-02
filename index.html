@@ -8766,7 +8766,7 @@ function faustRoadsTick(points) {
       const { tris, boxes } = yield* faustRoadCellSolid(plan, k), per = FAUST_ROADS.part * 9
       if (boxes.length) { cell.chunks.push(addChunk(boxes, 'road boxes ' + k, [], null, false)); yield }
       for (let i = 0; i < tris.length; i += per) { cell.chunks.push(addChunk([], 'road ' + k + ' ' + i / per, tris.subarray(i, i + per), null, true)); yield }
-    }, { priority: 2, valid: () => faustState === F && F.roads === Rd && Rd.cells.get(k) === cell && world === w })
+    }, { priority: 2, stream: true, valid: () => faustState === F && F.roads === Rd && Rd.cells.get(k) === cell && world === w })
       .catch(e => frameFailed('roads', e))
   }
 }
@@ -12462,7 +12462,7 @@ function faustRingsFrame() {
     F.ringCounts = Object.fromEntries(Object.entries(pools).map(([k, P]) => [k, P.n]))
     yield 'frame'
     }
-  }, { priority: () => faustRingsNeed(F) ? 2.2 : 0, valid: () => faustState === F && F.ringStamp === stamp }).catch(e => frameFailed('rings', e))
+  }, { priority: () => faustRingsNeed(F) ? 2.2 : 0, stream: true, valid: () => faustState === F && F.ringStamp === stamp }).catch(e => frameFailed('rings', e))
 }
 function faustRingsNeed(F) {
   const C = FAUST_RINGS.cell, p = camera.position, built = (x, z) => { const i = Math.floor(x / C), j = Math.floor(z / C); return !!F.ringBase?.has(i + ' ' + j) || ['city', 'edge'].includes(faustRingBand(F.seed, F.S, i, j)) }
@@ -12562,7 +12562,7 @@ function faustRingsTick(points) {
         if (sl.length) cell.chunks.push(addChunk(sl, 'ring boxes ' + k + ' ' + n, [], null, false))
         yield
       }
-    }, { priority: 2, valid: () => faustState === F && F.rings === Rg && Rg.cells.get(k) === cell && world === w }).catch(e => frameFailed('rings', e))
+    }, { priority: 2, stream: true, valid: () => faustState === F && F.rings === Rg && Rg.cells.get(k) === cell && world === w }).catch(e => frameFailed('rings', e))
   }
 }
 let faustMapMemo = null
@@ -14000,7 +14000,7 @@ function faustPumpVisuals(F) {
     jobs.add(c.key)
     background.run('city:' + c.key, function* () {
       yield* faustVisualSteps(c)
-    }, { priority: () => faustNearPriority(c, F.viewPoint, F.spawnPoint), valid: () => faustState === F && F.chunks.get(c.key) === c && !!F.selection?.drawn.has(c.key) })
+    }, { priority: () => faustNearPriority(c, F.viewPoint, F.spawnPoint), stream: true, valid: () => faustState === F && F.chunks.get(c.key) === c && !!F.selection?.drawn.has(c.key) })
       .catch(e => frameFailed('city preparation', e))
       .finally(() => { jobs.delete(c.key); if (faustState === F) faustPumpVisuals(F) })
   }
@@ -17580,7 +17580,7 @@ function faustTerrainTick(points) {
       const tris = faustTerrainChunkTris(F.seed, F.S, i, j); yield
       if (!Z.chunks.has(k) && faustState === F && F.terrain === Z) Z.chunks.set(k, tris ? addChunk([], 'terrain ' + k, tris, null, true) : null); yield
     }
-  }, { priority: 2, valid: () => faustState === F && F.terrain === Z && world === w }).catch(e => frameFailed('terrain', e)).finally(() => { Z.job = null })
+  }, { priority: 2, stream: true, valid: () => faustState === F && F.terrain === Z && world === w }).catch(e => frameFailed('terrain', e)).finally(() => { Z.job = null })
 }
 function faustTerrainBuild(F, Z, k, i, j) {
   const tris = faustTerrainChunkTris(F.seed, F.S, i, j)
@@ -22275,7 +22275,18 @@ const background = (() => {
   const uploadCapKB = () => livePlay() ? 2048 : UPLOAD_KB
   const gpuEvent = e => { gpuLog.push({ t: Math.round(performance.now()), i: frameNo + 1, ...e }); if (gpuLog.length > 3000) gpuLog.shift() }
   const UPLOAD_KB = 4096
-  let scheduled = false, order = 0, current = null, gpuPause = false
+  let scheduled = false, order = 0, current = null, gpuPause = false, fairTurn = false
+  const FAIR_MS = 1500
+  function starved(at) {
+    let best = null
+    for (let ji = 0; ji < jobListTmp.length; ji++) {
+      const j = jobListTmp[ji]
+      if (j.stream || j.waiting || jobs.get(j.key) !== j || at - j.ranAt < FAIR_MS || !(j._p >= 0)) continue
+      if (!best || j._p > best._p || j._p === best._p && j.ranAt < best.ranAt) best = j
+    }
+    if (best && !alive(best)) { finish(best, false); return null }
+    return best && !(best.gpu && (gpuPause || graphics.state === 'lost' || renderer?.getContext().isContextLost())) ? best : null
+  }
   const alive = j => { try { return !j.valid || !!j.valid() } catch (e) { if (typeof frameFailed === 'function') frameFailed('background ' + j.key, e); return false } }
   const prio = j => typeof j.priority === 'function' ? j.priority() : j.priority
   function finish(j, value, error) {
@@ -22314,6 +22325,8 @@ const background = (() => {
     if (gated) { gateHeld++; stats.gated = (stats.gated || 0) + 1 }
     else if (!rest) gateHeld = 0
     gpuPause = rest || gated
+    const fair = !rush && !hostLoading && !hidden && livePlay() && fairTurn && (lastFr?.js || 0) >= 11
+    if (!fair) fairTurn = true
     try {
       let extraCap = 0, maxRunP = -Infinity
       jobListTmp.length = 0; for (const j of jobs.values()) jobListTmp.push(j)
@@ -22327,8 +22340,9 @@ const background = (() => {
       while (realNow() - start < Math.max(cap, extraCap) || !steps) {
         if (jobListTmp.length !== jobs.size) { jobListTmp.length = 0; for (const j of jobs.values()) jobListTmp.push(j) }
         jobListTmp.sort((a, b) => (b._p ??= prio(b)) - (a._p ??= prio(a)) || a.order - b.order)
-        let next = null
-        for (let ji = 0; ji < jobListTmp.length; ji++) {
+        let next = fair && !steps ? starved(realNow()) : null
+        const fairPick = !!next
+        if (!next) for (let ji = 0; ji < jobListTmp.length; ji++) {
           const j = jobListTmp[ji]
           if (jobs.get(j.key) !== j) continue
           if (!alive(j)) { finish(j, false); continue }
@@ -22337,6 +22351,7 @@ const background = (() => {
         if (!next) break
         if (next.cap > extraCap && !hostLoading && !slow) extraCap = next.cap
         const j = next, t = realNow(), progs0 = renderer?.info.programs?.length || 0; current = j; j.n = (j.n || 0) + 1
+        if (fairPick) { stats.fair = (stats.fair || 0) + 1; fairTurn = false } else j.ranAt = t
         try {
           j.gen ||= typeof j.steps === 'function' ? j.steps() : j.steps
           const r = j.error ? j.gen.throw(j.error) : j.gen.next(j.value)
@@ -22348,8 +22363,8 @@ const background = (() => {
           } else if (r.value === 'frame' || r.value === 'wait') deferred.add(j)
         } catch (e) { finish(j, false, e) }
         const stepMs = realNow() - t; open.bgMs = (open.bgMs || 0) + stepMs; const linked = (renderer?.info.programs?.length || 0) - progs0; current = null
-        if (linked > 0 && !soft) { stats.last = j.key; stats.steps++; open.steps.push(j.key + (j.phase ? '/' + j.phase : '') + ' ' + Math.round(stepMs) + ' +' + linked + 'p'); break }
-        if ((stepMs >= 1 || linked > 0) && open.steps.length < 40) open.steps.push(j.key + (j.phase ? '/' + j.phase : '') + ' ' + Math.round(stepMs) + (linked > 0 ? ' +' + linked + 'p' : ''))
+        if (linked > 0 && !soft) { stats.last = j.key; stats.steps++; open.steps.push((fairPick ? '~' : '') + j.key + (j.phase ? '/' + j.phase : '') + ' ' + Math.round(stepMs) + ' +' + linked + 'p'); break }
+        if ((stepMs >= 1 || linked > 0) && open.steps.length < 40) open.steps.push((fairPick ? '~' : '') + j.key + (j.phase ? '/' + j.phase : '') + ' ' + Math.round(stepMs) + (linked > 0 ? ' +' + linked + 'p' : ''))
         if (stepMs >= 50) { stats.long.push(j.key + (j.phase ? '/' + j.phase : '') + ' ' + Math.round(stepMs)); if (stats.long.length > 12) stats.long.shift() }
         stats.last = j.key; stats.maxStepMs = Math.max(stats.maxStepMs, stepMs); stats.steps++; steps++
         if (navigator.scheduling?.isInputPending?.()) break
@@ -22361,9 +22376,10 @@ const background = (() => {
     stats,
     get pending() { return [...jobs.keys()] },
     get jobs() { return [...jobs.values()].map(j => j.key + (j.phase ? '/' + j.phase : '') + ':' + (j.n || 0) + (j.waiting ? 'w' : '') + ' ' + Math.round((performance.now() - j.t0) / 1000) + 's') },
-    run(key, steps, { valid, priority = 0, gpu = false, cap = 0 } = {}) {
+    run(key, steps, { valid, priority = 0, gpu = false, cap = 0, stream = false } = {}) {
       if (jobs.has(key)) return jobs.get(key).promise
-      const j = { key, steps, valid, priority, gpu, cap, order: ++order, t0: performance.now() }
+      const j = { key, steps, valid, priority, gpu, cap, stream, order: ++order, t0: performance.now() }
+      j.ranAt = j.t0
       j.promise = new Promise((resolve, reject) => Object.assign(j, { resolve, reject }))
       jobs.set(key, j); schedule(); return j.promise
     },
