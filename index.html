@@ -11315,19 +11315,20 @@ function faustGroundAt(x, z) {
   for (const O of F.ringIn?.open.values() || []) { const r = O.P.rect; if (O.P.by && x > r.x0 && x < r.x1 && z > r.z0 && z < r.z1) return O.P.by }
   return faustTerrainY(F.seed, x, z, F.S)
 }
-const FAUST_WARP = { amp: [40, 66], wave: [2100, 5200], ramp: [150, 1800], cut: 16 }
+const FAUST_WARP = { amp: 130, wave: [2400, 2900], slow: 30000, ramp: [5400, 3000], cut: 16 }
 function faustWarpD(seed, x, z, out = [0, 0]) {
-  const K = FAUST_WARP, S = faustTerrainMemo?.S || faustState?.S || 20, A = S * 48, p = Math.max(Math.abs(x), Math.abs(z)), m = faustH01((p - A - K.ramp[0]) / K.ramp[1])
+  const K = FAUST_WARP, p = Math.max(Math.abs(x), Math.abs(z)), m = faustH01((p - K.ramp[0]) / K.ramp[1])
   if (m <= 0) { out[0] = 0; out[1] = 0; return out }
-  const n = (k, s) => faustNoise2(seed ^ k, x / s, z / s)
-  out[0] = m * (K.amp[0] * n(0x3a11, K.wave[0]) + K.amp[1] * n(0x3a12, K.wave[1])); out[1] = m * (K.amp[0] * n(0x3a13, K.wave[0]) + K.amp[1] * n(0x3a14, K.wave[1]))
+  const u = x / K.slow, v = z / K.slow, T = 2 * Math.PI
+  out[0] = m * K.amp * (0.75 + 0.25 * faustNoise2(seed ^ 0x3a12, u, v)) * Math.sin(T * z / K.wave[1] + T * faustNoise2(seed ^ 0x3a14, u, 0.7))
+  out[1] = m * K.amp * (0.75 + 0.25 * faustNoise2(seed ^ 0x3a11, u, v)) * Math.sin(T * x / K.wave[0] + T * faustNoise2(seed ^ 0x3a13, 0.3, v))
   return out
 }
 const faustWarpTmp = [0, 0]
 function faustWarp(seed, x, z, out = [0, 0]) { faustWarpD(seed, x, z, faustWarpTmp); out[0] = x + faustWarpTmp[0]; out[1] = z + faustWarpTmp[1]; return out }
 function faustUnwarp(seed, x, z, out = [0, 0]) {
   let u = x, v = z
-  for (let k = 0; k < 6; k++) { faustWarpD(seed, u, v, faustWarpTmp); u = x - faustWarpTmp[0]; v = z - faustWarpTmp[1] }
+  for (let k = 0; k < 12; k++) { faustWarpD(seed, u, v, faustWarpTmp); u = x - faustWarpTmp[0]; v = z - faustWarpTmp[1] }
   out[0] = u; out[1] = v; return out
 }
 function faustWarpJ(seed, x, z) {
@@ -11337,30 +11338,46 @@ function faustWarpJ(seed, x, z) {
 const faustPlanXZ = (x, z) => { const F = faustState; return F ? faustUnwarp(F.seed, x, z) : [x, z] }
 function faustRingWarpCell(seed, out) {
   if (out.band === 'city' || out.band === 'edge') return out
-  const G = 16, grid = new Map(), d0 = [0, 0], D = (x, z) => faustWarpD(seed, x, z, [0, 0])
-  const add = (x0, z0, x1, z1, d) => { const a = [x0, z0, x1, z1, d[0], d[1]]
+  const G = 16, grid = new Map(), rigid = out.band !== 'urban', anc = out.anc || new Map()
+  const add = (x0, z0, x1, z1, f) => { const a = [x0, z0, x1, z1, f]
     for (let i = Math.floor(x0 / G); i <= Math.floor(x1 / G); i++) for (let j = Math.floor(z0 / G); j <= Math.floor(z1 / G); j++) { const k = i * 65536 + j; let L = grid.get(k); if (!L) grid.set(k, L = []); L.push(a) } }
-  const find = (x, z) => { const L = grid.get(Math.floor(x / G) * 65536 + Math.floor(z / G)); if (L) for (const a of L) if (x >= a[0] && x <= a[2] && z >= a[1] && z <= a[3]) return a; return null }
-  const anc = out.anc || new Map(), memo = new Map()
-  const dAt = a => { let d = memo.get(a); if (!d) memo.set(a, d = D(a[0], a[1])); return d }
-  const shift = (x, z, rec) => { const g = rec && anc.get(rec); if (g) { const d = dAt(g); d0[0] = d[0]; d0[1] = d[1]; return d0 } const a = find(x, z); if (a) { d0[0] = a[4]; d0[1] = a[5] } else faustWarpD(seed, x, z, d0); return d0 }
-  const own = new Map(), rows = new Map()
-  for (const b of out.buildings) if (b.grp) { const g = rows.get(b.grp) || rows.set(b.grp, [0, 0, 0]).get(b.grp); g[0] += b.box.cx; g[1] += b.box.cz; g[2]++ }
-  for (const [k, g] of rows) rows.set(k, D(g[0] / g[2], g[1] / g[2]))
-  for (const s of out.swims || []) add(s.x - s.hx - 3.6, s.z - s.hz - 6, s.x + s.hx + 3.6, s.z + s.hz + 6, D(s.x, s.z))
-  for (const b of out.buildings) { const s = b.box, d = b.grp ? rows.get(b.grp) : D(s.cx, s.cz); own.set(s, d); add(s.cx - s.ex - 4, s.cz - s.ez - 5.5, s.cx + s.ex + 4, s.cz + s.ez + 5.5, d) }
-  for (const p of out.rpoles) { const r = p.kind === 'busstop' ? 2.6 : 2; add(p.x - r, p.z - r, p.x + r, p.z + r, D(p.x, p.z)) }
-  for (const t of out.rtrees) { const r = 0.6 * (t.r || 2) + 0.3; add(t.x - r, t.z - r, t.x + r, t.z + r, D(t.x, t.z)) }
-  for (const q of out.parked || []) add(q.x - 1.8, q.z - 1.8, q.x + 1.8, q.z + 1.8, D(q.x, q.z))
+  const find = (x, z) => { const L = grid.get(Math.floor(x / G) * 65536 + Math.floor(z / G)); if (L) for (const a of L) if (x >= a[0] && x <= a[2] && z >= a[1] && z <= a[3]) return a[4]; return null }
+  const turn = (x, z, ax) => { const J = faustWarpJ(seed, x, z); return ax ? Math.atan2(J[3], J[2]) - Math.PI / 2 : Math.atan2(J[1], J[0]) }
+  const frame = (px, pz, ax, still) => { const w = faustWarp(seed, px, pz), a = rigid && !still ? turn(px, pz, ax) : 0; return { px, pz, wx: w[0], wz: w[1], a, c: Math.cos(a), s: Math.sin(a) } }
+  const at = (f, x, z) => { const dx = x - f.px, dz = z - f.pz; return [f.wx + f.c * dx - f.s * dz, f.wz + f.s * dx + f.c * dz] }
+  const axOf = yaw => Math.abs(Math.sin(yaw || 0)) > 0.7 ? 1 : 0
+  const frames = new Map(), keyOf = new Map(), byKey = new Map()
+  const rowAt = new Map()
+  for (const b of out.buildings) { const k = b.grp || (b.kind === 'shack' ? 'shanty' : null); if (k) { const g = rowAt.get(k) || rowAt.set(k, [0, 0, 0, b]).get(k); g[0] += b.box.cx; g[1] += b.box.cz; g[2]++ } }
+  for (const b of out.buildings) {
+    const g = anc.get(b.box), ax = Math.abs(b.door.face[0]) > Math.abs(b.door.face[1]) ? 1 : 0, still = b.kind === 'urban'
+    let k
+    const rk = b.grp || (b.kind === 'shack' ? 'shanty' : null)
+    if (rk) { k = 'r' + rk; if (!frames.has(k)) { const r = rowAt.get(rk); frames.set(k, frame(r[0] / r[2], r[1] / r[2], ax, still)) } }
+    else { k = g || b.box; if (!frames.has(k)) frames.set(k, frame(g ? g[0] : b.box.cx, g ? g[1] : b.box.cz, ax, still)) }
+    if (g) keyOf.set(g, k)
+    keyOf.set(b.box, k); byKey.set(b, k)
+  }
+  const fOf = rec => { const g = anc.get(rec); if (g === undefined) return keyOf.has(rec) ? frames.get(keyOf.get(rec)) : null
+    let k = keyOf.get(g); if (k === undefined) { k = g; keyOf.set(g, k) }
+    let f = frames.get(k); if (!f) { f = frame(g[0], g[1], axOf(rec[7]), false); frames.set(k, f) } return f }
+  for (const s of out.swims || []) add(s.x - s.hx - 3.6, s.z - s.hz - 6, s.x + s.hx + 3.6, s.z + s.hz + 6, frame(s.x, s.z, 0, true))
+  for (const b of out.buildings) { const s = b.box, f = frames.get(byKey.get(b)); add(s.cx - s.ex - 4, s.cz - s.ez - 5.5, s.cx + s.ex + 4, s.cz + s.ez + 5.5, f) }
+  for (const p of out.rpoles) { const r = p.kind === 'busstop' ? 2.6 : 2; add(p.x - r, p.z - r, p.x + r, p.z + r, frame(p.x, p.z, 0, true)) }
+  for (const t of out.rtrees) { const r = 0.6 * (t.r || 2) + 0.3; add(t.x - r, t.z - r, t.x + r, t.z + r, frame(t.x, t.z, 0, true)) }
+  for (const q of out.parked || []) add(q.x - 1.8, q.z - 1.8, q.x + 1.8, q.z + 1.8, frame(q.x, q.z, axOf(q.yaw), false))
   const lin = q => { const sx = q[1], sz = q[3], L = Math.max(sx, sz); return L >= 2 && L >= 3 * Math.min(sx, sz) }
   const decal = q => (q[0] === 'flat' || q[0] === 'pool') && q[5] < 0.15
+  const recF = new Map()
   for (const list of [out.part, out.near, out.close, out.mid]) for (const q of list || []) {
-    if (decal(q)) continue
-    if (lin(q)) {
+    const f = fOf(q) || (!lin(q) && find(q[4], q[6]))
+    if (decal(q)) { if (f && f.a) q[12] = f; continue }
+    if (f) { recF.set(q, f); const p = at(f, q[4], q[6]); q[4] = faustCm(p[0]); q[6] = faustCm(p[1]); q[7] = (q[7] || 0) - f.a }
+    else if (lin(q)) {
       const xl = q[1] >= q[3], c = Math.cos(q[7] || 0), s = Math.sin(q[7] || 0), vx = xl ? c : s, vz = xl ? -s : c, J = faustWarpJ(seed, q[4], q[6])
       const ux = J[0] * vx + J[2] * vz, uz = J[1] * vx + J[3] * vz, st = Math.hypot(ux, uz) || 1, w = faustWarp(seed, q[4], q[6])
       q[4] = faustCm(w[0]); q[6] = faustCm(w[1]); q[7] = xl ? Math.atan2(-uz, ux) : Math.atan2(ux, uz); if (xl) q[1] = faustCm(q[1] * st); else q[3] = faustCm(q[3] * st)
-    } else { const d = shift(q[4], q[6], q); q[4] = faustCm(q[4] + d[0]); q[6] = faustCm(q[6] + d[1]) }
+    } else { const w = faustWarp(seed, q[4], q[6]); q[4] = faustCm(w[0]); q[6] = faustCm(w[1]) }
   }
   const boxes = new Set()
   for (const b of out.solid) boxes.add(b)
@@ -11368,18 +11385,53 @@ function faustRingWarpCell(seed, out) {
   for (const e of out.far) boxes.add(e[0])
   for (const b of out.light) boxes.add(b)
   for (const r of [...out.rtrees, ...out.rpoles]) for (const b of r.boxes || []) boxes.add(b)
-  const moves = []
-  for (const b of boxes) moves.push([b, own.get(b) || shift(b.cx, b.cz, b).slice()])
-  for (const [b, d] of moves) { b.px = b.cx; b.pz = b.cz; b.cx = faustCm(b.cx + d[0]); b.cz = faustCm(b.cz + d[1]) }
-  for (const r of out.roof) { const d = shift(r[0], r[2], r); r[0] = faustCm(r[0] + d[0]); r[2] = faustCm(r[2] + d[1]) }
-  for (const b of out.buildings) { const d = own.get(b.box); b.door = { ...b.door, px: b.door.x, pz: b.door.z, x: faustCm(b.door.x + d[0]), z: faustCm(b.door.z + d[1]) } }
+  const boxF = new Map()
+  for (const b of boxes) {
+    const f = fOf(b) || find(b.cx, b.cz)
+    b.px = b.cx; b.pz = b.cz
+    if (f) { boxF.set(b, f); const p = at(f, b.cx, b.cz); b.cx = faustCm(p[0]); b.cz = faustCm(p[1]); if (f.a) b.ry = (b.ry || 0) - f.a; continue }
+    const w = faustWarp(seed, b.cx, b.cz); b.cx = faustCm(w[0]); b.cz = faustCm(w[1])
+    if (rigid && Math.max(b.ex, b.ez) >= 2 * Math.min(b.ex, b.ez) && Math.max(b.ex, b.ez) >= 0.8) { const a = turn(b.px, b.pz, b.ez > b.ex ? 1 : 0); if (a) b.ry = (b.ry || 0) - a }
+  }
+  for (const r of out.roof) { const f = fOf(r) || find(r[0], r[2]); if (f) { recF.set(r, f); const p = at(f, r[0], r[2]); r[0] = faustCm(p[0]); r[2] = faustCm(p[1]); r[8] = -f.a } else { const w = faustWarp(seed, r[0], r[2]); r[0] = faustCm(w[0]); r[2] = faustCm(w[1]) } }
+  for (const b of out.buildings) { const f = frames.get(byKey.get(b)), d = b.door, p = at(f, d.x, d.z), [fx, fz] = d.face
+    b.door = { ...d, px: d.x, pz: d.z, pface: d.face, x: faustCm(p[0]), z: faustCm(p[1]), face: f.a ? [f.c * fx - f.s * fz, f.s * fx + f.c * fz] : d.face } }
   for (const l of out.lots) { const b = out.buildings.find(q => q.id === l.id); if (b) l.door = b.door }
-  for (const r of [...out.rpoles, ...out.rtrees]) { const d = D(r.x, r.z); r.x = faustCm(r.x + d[0]); r.z = faustCm(r.z + d[1]); if (r.wires) r.wires = r.wires.map(([x, z]) => { const w = faustWarp(seed, x, z); return [faustCm(w[0]), faustCm(w[1])] }) }
-  for (const q of out.parked || []) { const d = D(q.x, q.z); q.px = q.x; q.pz = q.z; q.x = faustCm(q.x + d[0]); q.z = faustCm(q.z + d[1]) }
+  for (const r of [...out.rpoles, ...out.rtrees]) { const w = faustWarp(seed, r.x, r.z); r.x = faustCm(w[0]); r.z = faustCm(w[1]); if (r.wires) r.wires = r.wires.map(([x, z]) => { const v = faustWarp(seed, x, z); return [faustCm(v[0]), faustCm(v[1])] }) }
+  for (const q of out.parked || []) { const a = rigid ? turn(q.x, q.z, axOf(q.yaw)) : 0, w = faustWarp(seed, q.x, q.z); q.px = q.x; q.pz = q.z; q.x = faustCm(w[0]); q.z = faustCm(w[1]); if (a) q.yaw = faustCm((q.yaw || 0) - a) }
+  if (rigid) faustRingWarpClash(out, byKey, recF, boxF, frames)
   out.warped = true
   delete out.anc
   for (const k of ['part', 'near', 'close', 'mid', 'solid', 'roof', 'light', 'body', 'far']) delete out[k].push
   return out
+}
+function faustObbHit(a, b, m) {
+  const ax = [[Math.cos(a.ry || 0), -Math.sin(a.ry || 0)], [Math.sin(a.ry || 0), Math.cos(a.ry || 0)]], bx = [[Math.cos(b.ry || 0), -Math.sin(b.ry || 0)], [Math.sin(b.ry || 0), Math.cos(b.ry || 0)]]
+  const dx = b.cx - a.cx, dz = b.cz - a.cz
+  for (const n of [...ax, ...bx]) {
+    const ra = (a.ex + m) * Math.abs(n[0] * ax[0][0] + n[1] * ax[0][1]) + (a.ez + m) * Math.abs(n[0] * ax[1][0] + n[1] * ax[1][1])
+    const rb = (b.ex + m) * Math.abs(n[0] * bx[0][0] + n[1] * bx[0][1]) + (b.ez + m) * Math.abs(n[0] * bx[1][0] + n[1] * bx[1][1])
+    if (Math.abs(dx * n[0] + dz * n[1]) >= ra + rb) return false
+  }
+  return Math.abs(a.cy - b.cy) < a.ey + b.ey
+}
+function faustRingWarpClash(out, byKey, recF, boxF, frames) {
+  const groups = new Map()
+  for (const [b, f] of boxF) { let g = groups.get(f); if (!g) groups.set(f, g = []); g.push(b) }
+  const order = [...new Set(out.buildings.map(b => frames.get(byKey.get(b))))], gone = new Set(), kept = []
+  for (const f of order) {
+    const mine = (groups.get(f) || []).filter(b => b.ey > 0.6)
+    if (kept.some(g => g !== f && (groups.get(g) || []).some(o => o.ey > 0.6 && mine.some(b => faustObbHit(b, o, 0.15))))) { gone.add(f); continue }
+    kept.push(f)
+  }
+  if (!gone.size) return
+  const drop = q => gone.has(recF.get(q))
+  for (const k of ['part', 'near', 'close', 'mid', 'roof']) if (out[k]) out[k] = out[k].filter(q => !drop(q))
+  for (const k of ['solid', 'light']) out[k] = out[k].filter(b => !gone.has(boxF.get(b)))
+  for (const k of ['body', 'far']) out[k] = out[k].filter(e => !gone.has(boxF.get(e[0])))
+  const ids = new Set(out.buildings.filter(b => gone.has(frames.get(byKey.get(b)))).map(b => b.id))
+  out.buildings = out.buildings.filter(b => !ids.has(b.id)); out.lots = out.lots.filter(l => !ids.has(l.id))
+  out.clashes = ids.size
 }
 function faustSegsToPlan(seed, segs) {
   const out = []
@@ -11394,7 +11446,7 @@ function faustRectsToPlan(seed, rects) {
   return rects.map(r => { const c = [[r.a0, r.b0], [r.a1, r.b0], [r.a0, r.b1], [r.a1, r.b1]].map(([x, z]) => faustUnwarp(seed, x, z))
     return { a0: Math.min(...c.map(p => p[0])), a1: Math.max(...c.map(p => p[0])), b0: Math.min(...c.map(p => p[1])), b1: Math.max(...c.map(p => p[1])) } })
 }
-const FAUST_RINGS = { version: 12, near: 700, close: 220, tree: 40, cell: 480, city: 14, jitter: 300, urban: 6000, suburb: 10000, edge: 15500, clear: 14,
+const FAUST_RINGS = { version: 13, near: 700, close: 220, tree: 40, cell: 480, city: 14, jitter: 300, urban: 6000, suburb: 10000, edge: 15500, clear: 14,
   block: 96, street: 7, inset: 3, gap: 2.5, high: [20, 48], low: [9, 16], storey: 3.5,
   sub: { pitch: 160, street: 5, front: 25, house: [4.5, 6], depth: [4, 5.5], storeys: [3, 5.8], roof: [2.2, 3.2] },
   shanty: { odds: [0.2, 0.07], radius: [16, 36], count: [26, 70], alley: 0.8, bulbs: 22 },
@@ -12338,14 +12390,14 @@ function faustRingsFrame() {
     for (let n = 0; n < cells.length; n++) {
       const c = yield* faustRingPlanSteps(F, plan, cells[n][1], cells[n][2])
       const um = new Map(); for (const q of c.buildings) if (q.kind === 'urban') um.set(q.box, q.id)
-      for (const [b, tint] of c.far) { const id = um.get(b); if (id !== undefined && pools.far.n < caps.far) idx.set(id + '/far', pools.far.n); put('far', 2 * b.ex, 2 * b.ey, 2 * b.ez, b.cx, b.cy, b.cz, tint) }
+      for (const [b, tint] of c.far) { const id = um.get(b); if (id !== undefined && pools.far.n < caps.far) idx.set(id + '/far', pools.far.n); put('far', 2 * b.ex, 2 * b.ey, 2 * b.ez, b.cx, b.cy, b.cz, tint, false, b.ry || 0) }
       const bm = new Map(); for (const q of c.buildings) if (q.kind === 'house') bm.set(q.box, q.id)
-      for (const [b, tint, dk] of c.body) { const id = bm.get(b); if (id !== undefined && pools.body.n < caps.body) idx.set(id + '/body', pools.body.n); put('body', b.ex, b.ey, b.ez, b.cx, b.cy, b.cz, tint, false, 0, 0, dk) }
-      for (const [x, y, z, ex, h, ez, alongZ, tint] of c.roof) alongZ ? put('roof', ez, h, ex, x, y, z, tint, true) : put('roof', ex, h, ez, x, y, z, tint)
+      for (const [b, tint, dk] of c.body) { const id = bm.get(b); if (id !== undefined && pools.body.n < caps.body) idx.set(id + '/body', pools.body.n); put('body', b.ex, b.ey, b.ez, b.cx, b.cy, b.cz, tint, false, b.ry || 0, 0, dk) }
+      for (const [x, y, z, ex, h, ez, alongZ, tint, ry] of c.roof) alongZ ? put('roof', ez, h, ex, x, y, z, tint, true, Math.PI / 2 + (ry || 0)) : put('roof', ex, h, ez, x, y, z, tint, false, ry || 0)
       for (const [a, b, c2, d, y, tint, lv] of c.flat) if (lv && cells[n][0] < nearR) { const w = c.warped ? faustWarp(F.seed, (a + c2) / 2, (b + d) / 2) : [(a + c2) / 2, (b + d) / 2]; put('flat', (c2 - a) / 2, 1, (d - b) / 2, w[0], y, w[1], tint) }
       if (cells[n][0] < nearR) { const D = yield* faustRingDrapeSteps(F, c, cells[n][1], cells[n][2]), far = cells[n][0]
         for (let q = 0; q < D.n; q++) { const w = D.w[q]; if (w === 1 && far >= R.near || w === 2 && far >= R.close || w === 3 && (far < R.close || far >= R.near)) continue; putM(D.k[q] ? 'pool' : 'flat', D.m, q * 16, D.t[q], D.f[q]) } }
-      for (const b of c.light) put('light', b.ex, b.ey, b.ez, b.cx, b.cy, b.cz, 0xffffff)
+      for (const b of c.light) put('light', b.ex, b.ey, b.ez, b.cx, b.cy, b.cz, 0xffffff, false, b.ry || 0)
       const roles = faustRingInRoles(c)
       bases.set(cells[n][1] + ' ' + cells[n][2], { pane: pools.pane.n, lit: pools.lit.n })
       const lod = k => k !== 'crown' ? k : cells[n][0] < R.close ? 'crownHi' : k
@@ -12423,11 +12475,11 @@ function* faustRingDrapeSteps(F, c, i, j) {
   const M = F.ringDrape ||= new Map(), key = i + ' ' + j, hit = M.get(key)
   if (hit && hit.c === c) { M.delete(key); M.set(key, hit); return hit }
   const T = FAUST_TERRAIN, tile = T.flatTile, m = [], k = [], t = [], f = [], w = [], seed = F.seed, S = F.S, asphalt = FAUST_SURFACE.layers.indexOf('asphalt')
-  const tile1 = (kind, sx, sz, x, y, z, yaw, tint, fk, src, wp = true) => {
+  const tile1 = (kind, sx, sz, x, y, z, yaw, tint, fk, src, wp = true, fr = null) => {
     const nx = kind ? 1 : Math.max(1, Math.ceil(2 * sx / tile)), nz = kind ? 1 : Math.max(1, Math.ceil(2 * sz / tile)), cs = Math.cos(yaw), sn = Math.sin(yaw), hx = sx / nx, hz = sz / nz, e = 1.2
     let made = 0
     const one = (u, v, hx, hz) => {
-      const ppx = x + u * cs + v * sn, ppz = z - u * sn + v * cs, [px, pz] = wp ? faustWarp(seed, ppx, ppz) : [ppx, ppz], J = wp ? faustWarpJ(seed, ppx, ppz) : [1, 0, 0, 1]
+      const ppx = x + u * cs + v * sn, ppz = z - u * sn + v * cs, [px, pz] = fr ? [fr.wx + fr.c * (ppx - fr.px) - fr.s * (ppz - fr.pz), fr.wz + fr.s * (ppx - fr.px) + fr.c * (ppz - fr.pz)] : wp ? faustWarp(seed, ppx, ppz) : [ppx, ppz], J = fr ? [fr.c, fr.s, -fr.s, fr.c] : wp ? faustWarpJ(seed, ppx, ppz) : [1, 0, 0, 1]
       const gy = faustTerrainY(seed, px, pz, S), gx = (faustTerrainY(seed, px + e, pz, S) - faustTerrainY(seed, px - e, pz, S)) / (2 * e), gz = (faustTerrainY(seed, px, pz + e, S) - faustTerrainY(seed, px, pz - e, S)) / (2 * e)
       if (!kind && hx + hz > 3) { let worst = 0
         for (const [a, b] of [[1, 1], [1, -1], [-1, 1], [-1, -1]]) { const du = a * hx, dv = b * hz, [qx, qz] = wp ? faustWarp(seed, ppx + du * cs + dv * sn, ppz - du * sn + dv * cs) : [ppx + du * cs + dv * sn, ppz - du * sn + dv * cs]
@@ -12449,7 +12501,7 @@ function* faustRingDrapeSteps(F, c, i, j) {
   for (const [list, src] of [[c.part, 0], [c.near || [], 1], [c.close || [], 2], [c.mid || [], 3]]) for (let n = 0; n < list.length; n++) {
     const q = list[n], [kk, sx, , sz, x, y, z, yaw, , tint, pid, dk] = q
     if (!((kk === 'flat' || kk === 'pool') && y < 0.15)) continue
-    if ((work += tile1(kk === 'pool' ? 1 : 0, sx, sz, x, y, z, yaw || 0, tint, dk !== undefined ? dk : pid === undefined || src === 0 ? undefined : dsRingFenceKey(i, j, pid), src, !!c.warped && !(src === 0 && n >= pp))) > 250) { work = 0; yield }
+    if ((work += tile1(kk === 'pool' ? 1 : 0, sx, sz, x, y, z, yaw || 0, tint, dk !== undefined ? dk : pid === undefined || src === 0 ? undefined : dsRingFenceKey(i, j, pid), src, !!c.warped && !(src === 0 && n >= pp), c.warped && q[12] || null)) > 250) { work = 0; yield }
   }
   const out = { c, n: k.length, m: new Float32Array(m), k: Uint8Array.from(k), t, f, w: Uint8Array.from(w) }
   M.set(key, out)
@@ -12602,9 +12654,11 @@ function faustRingInLift(P, by) {
   P.by = by
   return P
 }
-const faustRingInLocal = b => ({ ...b, box: { ...b.box, cy: faustCm(b.box.cy - b.y) }, lift: b.y })
+const faustRingInLocal = b => ({ ...b, box: { ...b.box, cy: faustCm(b.box.cy - b.y) }, lift: b.y, door: faustRingInDoor(b) })
+const faustRingInDoor = b => b.box.ry && b.door.px !== undefined && b.box.px !== undefined ? { ...b.door, x: faustCm(b.box.cx + b.door.px - b.box.px), z: faustCm(b.box.cz + b.door.pz - b.box.pz), face: b.door.pface || b.door.face } : b.door
 function faustRingInterior(b) {
   if (b.y && !b.lift) return faustRingInLift(faustRingInterior(faustRingInLocal(b)), b.y)
+  if (b.box.ry && !b.lift && b.door !== faustRingInDoor(b) && !b.turned) return faustRingInterior({ ...b, door: faustRingInDoor(b), turned: true })
   const K = FAUST_RIN, box = b.box, shack = b.kind === 'shack', sg = b.door.face[1] > 0 ? 1 : -1, two = !shack && b.storeys > 1
   const rng = genRng((b.seed ^ 0x78a1d3) >>> 0), pick = list => list[rng() * list.length | 0], chance = p => rng() < p
   const T = shack ? K.shackWall : K.wall, P = K.part, ex = box.ex, ez = box.ez, cx = box.cx, cz = box.cz, H = inCm(box.cy + box.ey)
@@ -18565,10 +18619,11 @@ function* faustSubwaySteps(seed, S) {
   const rings = new Map(), ringAt = (px, pz) => { const C = FAUST_RINGS.cell, i = Math.floor(px / C), j = Math.floor(pz / C), key = i + ' ' + j
     if (!rings.has(key)) { let R = null; try { R = typeof faustRingCell === 'function' && faustRoadsMemo?.key === seed + '/' + S ? faustRingCell(seed, S, faustRoadsMemo, i, j) : null } catch (e) { R = null } rings.set(key, R) }
     return rings.get(key) }
+  const subOverRy = (r, b, m) => { const c = Math.abs(Math.cos(b.ry || 0)), s = Math.abs(Math.sin(b.ry || 0)), hx = b.ex * c + b.ez * s, hz = b.ex * s + b.ez * c; return subOver(r, b.cx - hx, b.cz - hz, b.cx + hx, b.cz + hz, m) }
   const ringFree = r => {
     for (const [x, z] of [[r[0], r[2]], [r[1], r[2]], [r[0], r[3]], [r[1], r[3]]]) { const P = typeof faustUnwarp === 'function' ? faustUnwarp(seed, x, z, [0, 0]) : [x, z], R = ringAt(P[0], P[1])
       if (!R || R.band === 'edge' || R.band === 'city') return false
-      if (R.solid.some(b => subOver(r, b.cx - b.ex, b.cz - b.ez, b.cx + b.ex, b.cz + b.ez, 0.4)) || R.buildings.some(B => subOver(r, B.box.cx - B.box.ex, B.box.cz - B.box.ez, B.box.cx + B.box.ex, B.box.cz + B.box.ez, 0.6))) return false }
+      if (R.solid.some(b => subOverRy(r, b, 0.4)) || R.buildings.some(B => subOverRy(r, B.box, 0.6))) return false }
     return true }
   const air = typeof faustAirfield === 'function' ? faustAirfield(seed, S) : null, offField = r => !air || typeof faustAirfieldHit !== 'function' || !faustAirfieldHit(air, (r[0] + r[1]) / 2, (r[2] + r[3]) / 2, (r[1] - r[0]) / 2 + 4, (r[3] - r[2]) / 2 + 4)
     && !(typeof faustPortSegs === 'function' && faustPortSegs(seed, S, r[0] - 6, r[2] - 6, r[1] + 6, r[3] + 6).some(q => { const x0 = Math.min(q[0], q[2]) - (q[4] || 8), x1 = Math.max(q[0], q[2]) + (q[4] || 8), z0 = Math.min(q[1], q[3]) - (q[4] || 8), z1 = Math.max(q[1], q[3]) + (q[4] || 8); return subOver(r, x0, z0, x1, z1) }))
@@ -25909,7 +25964,7 @@ function addChunk(boxes, cell, tris = [], slim, solid, crowns = []) {
     const shape = new A.btCompoundShape(true), kids = [], v = new A.btVector3(0, 0, 0), tr = new A.btTransform()
     for (const b of thin) {
       v.setValue(b.ex, b.ey, b.ez); const k = new A.btBoxShape(v); kids.push(k)
-      tr.setIdentity(); v.setValue(b.cx, b.cy, b.cz); tr.setOrigin(v); shape.addChildShape(tr, k)
+      tr.setIdentity(); v.setValue(b.cx, b.cy, b.cz); tr.setOrigin(v); if (b.ry) { quatVec.setValue(0, Math.sin(b.ry / 2), 0, Math.cos(b.ry / 2)); tr.setRotation(quatVec) } shape.addChildShape(tr, k)
     }
     const B = makeBody(shape, 0, 0, 0, 0)
     B.body.setFriction(0.9)
@@ -25929,7 +25984,7 @@ function addChunk(boxes, cell, tris = [], slim, solid, crowns = []) {
     }
     const up = b.mark ? PAD_REACH / 2 : 0
     const flat = !b.mark && b.ex >= ARENA && b.ez >= ARENA && b.cy + b.ey <= 0, v = new A.btVector3(...b.plane ? b.plane.slice(0, 3) : flat ? [0, 1, 0] : [b.ex, b.ey + up, b.ez])
-    const B = b.plane ? makeBody(new A.btStaticPlaneShape(v, b.plane[3]), 0, 0, 0, 0) : flat ? makeBody(new A.btStaticPlaneShape(v, b.cy + b.ey), 0, 0, 0, 0) : makeBody(new A.btBoxShape(v), 0, b.cx, b.cy + up, b.cz), body = B.body
+    const B = b.plane ? makeBody(new A.btStaticPlaneShape(v, b.plane[3]), 0, 0, 0, 0) : flat ? makeBody(new A.btStaticPlaneShape(v, b.cy + b.ey), 0, 0, 0, 0) : makeBody(new A.btBoxShape(v), 0, b.cx, b.cy + up, b.cz, b.ry ? [0, Math.sin(b.ry / 2), 0, Math.cos(b.ry / 2)] : undefined), body = B.body
     A.destroy(v)
     body.setFriction(0.9)
     if (cell[0] === 'g') body.setContactProcessingThreshold(0.0005)
@@ -26038,7 +26093,8 @@ function rayMesh(boxes, tris = [], solid, kind = 'ray') {
   if (!tris.length && !boxes.some(b => !b.mark && !b.paint)) return null
   const mesh = new A.btTriangleMesh(), v = [0, 1, 2].map(() => new A.btVector3(0, 0, 0))
   for (const b of boxes) if (!b.mark && !b.paint) for (const t of RAY_TRIS) {
-    t.forEach(([x, y, z], i) => v[i].setValue(b.cx + x * b.ex, b.cy + y * b.ey, b.cz + z * b.ez))
+    const c = b.ry ? Math.cos(b.ry) : 1, s = b.ry ? Math.sin(b.ry) : 0
+    t.forEach(([x, y, z], i) => { const lx = x * b.ex, lz = z * b.ez; v[i].setValue(b.cx + lx * c + lz * s, b.cy + y * b.ey, b.cz - lx * s + lz * c) })
     mesh.addTriangle(v[0], v[1], v[2], false)
   }
   if (ArrayBuffer.isView(tris)) for (let i = 0; i + 8 < tris.length; i += 9) {
@@ -61080,7 +61136,7 @@ function dsRingFenceSites(c, a, b) {
 function dsRingFenceCells(x0, z0, x1, z1) {
   const F = faustState, C = FAUST_RINGS.cell, out = []
   if (!F?.ringPlans) return out
-  for (let a = Math.floor((x0 - 130) / C); a <= Math.floor((x1 + 130) / C); a++) for (let b = Math.floor((z0 - 130) / C); b <= Math.floor((z1 + 130) / C); b++) { const c = F.ringPlans.get(a + ' ' + b); if (c) out.push([c, a, b]) }
+  for (let a = Math.floor((x0 - 170) / C); a <= Math.floor((x1 + 170) / C); a++) for (let b = Math.floor((z0 - 170) / C); b <= Math.floor((z1 + 170) / C); b++) { const c = F.ringPlans.get(a + ' ' + b); if (c) out.push([c, a, b]) }
   return out
 }
 function dsRingFencesNearPt(x, z, r, power) {
