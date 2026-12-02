@@ -3508,8 +3508,7 @@ const FAUST = { cell: 96, lid: 3800, world: 16000, navTop: 1200, detail: 2, phys
   airBand: [540, 840], cruiseY: 740, skyFar: 40000, globeShut: 900, globe: { x: 0, y: 2140, z: -3000, radius: 1400 },
   head: { position: [0, 2550, -1677], size: [1080, 1227, 491],
     model: { file: 'faust_head.33fc019b.glb', position: [-3.2, 2599.3, -1657.1], pitch: 0.1, scale: 1.5, lod: [0, 1000], stop: { centre: [2.1, -34.0, -9.9], radii: [331.2, 412.6, 360.8] } },
-    floods: [{ color: 0xb4ccff, intensity: 1.9, from: [500, -1500, 1300] }, { color: 0xb4ccff, intensity: 0.5, from: [0, -1400, 2400] }],
-    neck: { bins: 128, steps: 24, cut: -358, start: -345, ellipse: [0, 30, 135, 150, 200], half: [205, 230], lift: -60, shade: 0.8, top: 0.9, fade: 0.5, melt: 0.9999 } } }
+    floods: [{ color: 0xb4ccff, intensity: 1.9, from: [500, -1500, 1300] }, { color: 0xb4ccff, intensity: 0.5, from: [0, -1400, 2400] }] } }
 const faustBox = (cx, cy, cz, ex, ey, ez, more) => ({ cx, cy, cz, ex, ey, ez, ...more })
 const faustKey = (x, z) => x + ' ' + z
 const faustMix = (seed, x, z) => cityHash((seed >>> 0) ^ Math.imul(x, 73856093) ^ Math.imul(z, 19349663))
@@ -14565,7 +14564,7 @@ function faustSkyCell(c, visible) {
 function faustSkyline() { return drain(faustSkylineSteps()) }
 function* faustSkylineSteps() {
   const F = faustState, sky = F.skyline = new THREE.Group(), tiles = new Map(), geometry = new THREE.BoxGeometry(1, 1, 1)
-  sky.name = 'far-buildings'; sky.userData.cells = []; F.farDraws = []
+  sky.name = 'far-buildings'; sky.userData.cells = []; F.farDraws = []; const horizon = F.skyHorizonData = []
   const col = new THREE.Color(), point = new THREE.Vector3(), T = FAUST_FAR_TILE
   for (let x = 0; x < F.S; x++) for (let z = 0; z < F.S; z++) {
     yield
@@ -14587,7 +14586,20 @@ function* faustSkylineSteps() {
       const lot = plan.lots[i / FAUST_SKY | 0], boxes = lot && faustSkyBoxes(lot), b = boxes?.[i % FAUST_SKY]
       col.setHex(faustArtDeco(lot) && i % FAUST_SKY > 2 ? faustDecoStyle(lot).palette.pier : faustGothic(lot) && i % FAUST_SKY > 2 ? FAUST_GOTHIC.soot : lot && boxes.length === FAUST_SKY && i % FAUST_SKY > 2 ? i % FAUST_SKY === 3 ? FAUST_DECO.crown : FAUST_DECO.steel : faustWall(lot))
       mesh.setColorAt(offset + i, col)
-      if (b) mesh.boundingBox.expandByPoint(point.set(b.cx - b.ex, b.cy - b.ey, b.cz - b.ez)).expandByPoint(point.set(b.cx + b.ex, b.cy + b.ey, b.cz + b.ez))
+      if (b) {
+        mesh.boundingBox.expandByPoint(point.set(b.cx - b.ex, b.cy - b.ey, b.cz - b.ez)).expandByPoint(point.set(b.cx + b.ex, b.cy + b.ey, b.cz + b.ez))
+        const topY = b.cy + b.ey
+        if (topY >= 8 && Math.max(b.ex, b.ez) >= 2.2) {
+          const pad = topY >= 80 ? 2.4 : 0.8
+          horizon.push(b.cx, b.cy, b.cz, b.ex + pad, b.ey, b.ez + pad, col.r, col.g, col.b)
+        }
+        if (lot?.stop && i % FAUST_SKY === 0) horizon.push(lot.x, lot.height + 15, lot.z, 7.5, 15.5, 7.5, 0.16, 0.19, 0.24)
+      }
+    }
+    if (plan.lots.length) {
+      let sumH = 0; for (let li = 0; li < plan.lots.length; li++) sumH += plan.lots[li].height
+      const podH = Math.min(44, Math.max(16, sumH / plan.lots.length * 0.42))
+      horizon.push((x - F.S / 2 + 0.5) * 96, podH * 0.5 - 2, (z - F.S / 2 + 0.5) * 96, 48, podH * 0.5 + 2, 48, 0.12, 0.14, 0.18)
     }
   }
   geometry.dispose()
@@ -14628,6 +14640,7 @@ function faustRoofBeams() {
     F.roofBeams.push(beam); F.skyScene.add(beam)
     const housing = new THREE.Mesh(housingGeo, housingMat); housing.position.set(m.x, baseY - 0.55, m.z); F.skyScene.add(housing)
     const lens = new THREE.Mesh(lensGeo, lensMat); lens.position.set(m.x, baseY + 0.45, m.z); F.skyScene.add(lens)
+    beam.userData.housing = housing; beam.userData.lens = lens
   }
 }
 const faustTurnVec = new THREE.Vector3(), faustBeamEuler = new THREE.Euler(0, 0, 0, 'YXZ'), faustPoolRay = []
@@ -14749,6 +14762,17 @@ function faustRender(render, s, cam) {
   F.beamAt = t; F.beamFocus = (F.beamFocus || 0) + ((P.on ? 1 : 0) - (F.beamFocus || 0)) * bk
   const bf = F.beamFocus, spread = Math.max(0.26, 1 - 0.74 * bf), realLook = activeLook === 'realistic'
   if (F.beamReal) F.beamReal.value = realLook ? 1 : 0
+  const skyFog = WEATHER_LOOKS[activeLook] ? weather.fog : 0
+  if (F.beamFog) F.beamFog.value = skyFog
+  if (F.skyHorizon && F.skyHorizonU) {
+    const camCityD = Math.hypot(cam.position.x, cam.position.z)
+    F.skyHorizon.visible = camCityD > Math.max(1050, cam.far * 0.88 - ARENA)
+    const hu = F.skyHorizonU
+    hu.real.value = realLook ? 1 : 0; hu.ink.value = inkLook; hu.fog.value = skyFog; hu.clip.value = cam.far * 0.76
+    if (realLook && realState?.fog) hu.haze.value.copy(realState.fog.color)
+    else if (background?.isColor) hu.haze.value.copy(background)
+    else if (s.fog?.color) hu.haze.value.copy(s.fog.color)
+  }
   if (F.beamMaterial) F.beamMaterial.opacity = (0.62 - 0.26 * bf) * (realLook ? 0.22 : 1)
   if (F.beamPoolMaterial) F.beamPoolMaterial.opacity = realLook ? 0.048 - 0.022 * bf : 0.2 - 0.08 * bf
   for (let i = 0; i < (F.skyBeams?.length || 0); i++) {
@@ -14771,14 +14795,19 @@ function faustRender(render, s, cam) {
     faustDir.divideScalar(length); beam.quaternion.setFromUnitVectors(faustDown, faustDir)
     const pool = near ? on : off; (near ? off : on).visible = false
     const stretch = 1 / clamp(-faustDir.y, 0.35, 1), yaw = Math.atan2(faustDir.x, faustDir.z)
-    const radius = near ? 34 - 18 * bf : 130 - 90 * bf; pool.visible = !inkLook && !noSurface; pool.position.set(hit.x, near ? hit.y + 0.042 : hit.y, hit.z); pool.rotation.y = yaw; pool.scale.set(radius, 1, radius * Math.min(stretch, 2 - 0.55 * bf))
+    const poolDist = Math.hypot(hit.x - cam.position.x, hit.z - cam.position.z)
+    const radius = near ? 34 - 18 * bf : 130 - 90 * bf; pool.visible = !inkLook && !noSurface && (near || poolDist < Math.min(cam.far * 0.95, 2200)); pool.position.set(hit.x, near ? hit.y + 0.042 : hit.y, hit.z); pool.rotation.y = yaw; pool.scale.set(radius, 1, radius * Math.min(stretch, 2 - 0.55 * bf))
   }
   if (!F.roofBeams && airLinesMemo?.lines) faustRoofBeams()
   faustPrisonBeamTick(t)
+  const roofLim = Math.min(cam.far * 0.85, 1900)
   for (const beam of F.roofBeams || []) {
     const phase = beam.userData.phase
     faustDir.set(Math.sin(t * 0.23 + phase) * 0.5, 1, Math.cos(t * 0.19 + phase * 1.3) * 0.5).normalize()
     beam.quaternion.setFromUnitVectors(faustDown, faustDir)
+    const showFix = Math.hypot(beam.position.x - cam.position.x, beam.position.z - cam.position.z) < roofLim
+    if (beam.userData.housing) beam.userData.housing.visible = showFix
+    if (beam.userData.lens) beam.userData.lens.visible = showFix
   }
   try {
     if (reset) renderer.info.reset()
@@ -14810,7 +14839,7 @@ function faustDisposeSky() {
   for (const geometry of geometries) geometry.dispose()
   for (const texture of textures) texture.dispose()
   for (const pool of F.beamPools || []) pool.removeFromParent()
-  F.skyScene.clear(); F.skyScene = null; F.skyCamera = null; F.skyBeams = []; F.roofBeams = null; F.beamPools = []; F.headMesh = F.shellFlash = null; F.beamAt = F.beamFocus = 0; F.skyTurn = F.skyOccTurn = F.headBound = F.globeShells = F.globeCut = null
+  F.skyScene.clear(); F.skyScene = null; F.skyCamera = null; F.skyBeams = []; F.roofBeams = null; F.beamPools = []; F.headMesh = F.shellFlash = null; F.beamAt = F.beamFocus = 0; F.skyTurn = F.skyOccTurn = F.headBound = F.globeShells = F.globeCut = null; F.skyHorizon = F.skyHorizonU = F.beamFog = null
   F.skyHead?.geometry.dispose(); F.skyStand?.dispose(); F.skyOccluder = F.skyStand = F.skyHead = F.skyBounds = null
 }
 function faustGlobeShader(real) {
@@ -14891,12 +14920,12 @@ function faustSkyWeather(far) {
   const beamMaterial = new THREE.MeshBasicMaterial({ color: 0xdcecff, opacity: 0.62, transparent: true, fog: false,
     depthWrite: false, side: THREE.DoubleSide })
   faustBeamBlend(beamMaterial)
-  F.beamDim = { value: 1 }; F.beamReal = { value: 0 }
+  F.beamDim = { value: 1 }; F.beamReal = { value: 0 }; F.beamFog = { value: 0 }
   F.beamCompile = beamMaterial.onBeforeCompile = shader => {
-    shader.uniforms.faustBeamInk = beamInk; shader.uniforms.faustBeamDim = F.beamDim; shader.uniforms.faustBeamReal = F.beamReal
+    shader.uniforms.faustBeamInk = beamInk; shader.uniforms.faustBeamDim = F.beamDim; shader.uniforms.faustBeamReal = F.beamReal; shader.uniforms.faustBeamFog = F.beamFog
     shader.vertexShader = 'attribute float faustBeamFade; varying float faustBeamFadeV; varying float faustBeamV; varying float faustBeamWY; varying vec3 faustBeamMv; varying vec3 faustBeamN;\n' + shader.vertexShader.replace('#include <project_vertex>', `#include <project_vertex>
  faustBeamFadeV = faustBeamFade; faustBeamV = uv.y; faustBeamWY = (modelMatrix * vec4(transformed, 1.0)).y; faustBeamMv = mvPosition.xyz; faustBeamN = normalMatrix * normal;`)
-    shader.fragmentShader = 'varying float faustBeamFadeV; varying float faustBeamV; varying float faustBeamWY; varying vec3 faustBeamMv; varying vec3 faustBeamN; uniform float faustBeamInk; uniform float faustBeamDim; uniform float faustBeamReal;\n' + shader.fragmentShader.replace('#include <alphamap_fragment>', `#include <alphamap_fragment>
+    shader.fragmentShader = 'varying float faustBeamFadeV; varying float faustBeamV; varying float faustBeamWY; varying vec3 faustBeamMv; varying vec3 faustBeamN; uniform float faustBeamInk; uniform float faustBeamDim; uniform float faustBeamReal; uniform float faustBeamFog;\n' + shader.fragmentShader.replace('#include <alphamap_fragment>', `#include <alphamap_fragment>
  float faustBeamDist = length(faustBeamMv);
  float faustBeamFace = abs(dot(normalize(faustBeamN), faustBeamMv / max(faustBeamDist, 0.001)));
  float faustBeamCore = smoothstep(0.08, 0.92, faustBeamFace);
@@ -14905,16 +14934,19 @@ function faustSkyWeather(far) {
  float faustBeamPris = step(1.5, faustBeamFadeV) * (1.0 - step(2.5, faustBeamFadeV));
  float faustBeamGlow = step(2.5, faustBeamFadeV);
  float faustBeamNear = mix(1.0, smoothstep(70.0, 320.0, faustBeamDist) * smoothstep(12.0, 80.0, -faustBeamMv.z), faustBeamSky) * mix(1.0, smoothstep(2.0, 8.0, faustBeamDist), faustBeamPris);
+ float faustBeamFogAtt = 1.0 - min(0.97, faustBeamFog * (0.65 + 0.40 * smoothstep(400.0, 2600.0, faustBeamDist)));
+ float faustBeamFarAtt = mix(1.0, 1.0 - 0.84 * smoothstep(2000.0, 8800.0, faustBeamDist), faustBeamRoof) * mix(1.0, 1.0 - 0.78 * smoothstep(2600.0, 9500.0, faustBeamDist), faustBeamSky) * faustBeamFogAtt;
  float faustBeamSrc = mix(smoothstep(1.0, mix(0.95, 0.88, faustBeamPris), faustBeamV), 1.0, faustBeamGlow);
- float faustBeamFloor = mix(smoothstep(0.0, mix(42.0, 2.0, faustBeamPris), faustBeamWY), 1.0, faustBeamGlow);
+ float faustBeamBaseH = mix(mix(42.0, 240.0, smoothstep(2200.0, 6500.0, faustBeamDist) * faustBeamSky), 2.0, faustBeamPris);
+ float faustBeamFloor = mix(smoothstep(0.0, faustBeamBaseH, faustBeamWY), 1.0, faustBeamGlow);
  float faustBeamFar = mix(smoothstep(0.0, 0.22, faustBeamV) * (0.12 + 0.88 * smoothstep(0.15, 0.85, faustBeamV)), smoothstep(0.0, mix(0.28, 0.42, faustBeamPris), faustBeamV) * faustBeamV, step(0.5, faustBeamFadeV));
  float faustBeamLen = mix(faustBeamFar * faustBeamSrc * faustBeamNear * faustBeamFloor, faustBeamV, faustBeamGlow);
  float faustBeamRealK = mix(1.0, mix(1.0, 0.36 * pow(faustBeamCore, 1.6) * smoothstep(0.05, 0.45, faustBeamV), faustBeamRoof) * mix(1.0, 0.65, faustBeamPris), faustBeamReal);
  if (faustBeamInk > 0.5) { float inkCore = smoothstep(0.68, 0.98, faustBeamFace);
-   diffuseColor.rgb = vec3(0.78); diffuseColor.a *= (inkCore * inkCore * inkCore) * mix(smoothstep(0.16, 0.52, faustBeamV) * faustBeamSrc * faustBeamNear * faustBeamFloor, faustBeamV, faustBeamGlow) * faustBeamDim; }
- else diffuseColor.a *= (faustBeamCore * faustBeamCore * faustBeamCore) * faustBeamLen * faustBeamRealK * faustBeamDim;`)
+   diffuseColor.rgb = vec3(0.78); diffuseColor.a *= (inkCore * inkCore * inkCore) * mix(smoothstep(0.16, 0.52, faustBeamV) * faustBeamSrc * faustBeamNear * faustBeamFloor, faustBeamV, faustBeamGlow) * faustBeamFarAtt * faustBeamDim; }
+ else diffuseColor.a *= (faustBeamCore * faustBeamCore * faustBeamCore) * faustBeamLen * faustBeamRealK * faustBeamFarAtt * faustBeamDim;`)
   }
-  beamMaterial.customProgramCacheKey = () => 'faust-downlight-6e'
+  beamMaterial.customProgramCacheKey = () => 'faust-downlight-6g'
   F.beamInk = beamInk; F.beamMaterial = beamMaterial
   const poolInk = beamInk
   const poolMaterial = new THREE.MeshBasicMaterial({ color: 0xdcecff, opacity: 0.2, transparent: true, fog: false,
@@ -14973,6 +15005,7 @@ function faustEyeShader(m) {
 function faustEyeTextures(proto) {
   const get = f => fetch(RIG_BASE + f).then(r => r.ok ? r.blob() : Promise.reject(new Error('HTTP ' + r.status))).catch(e => RIG_SITE && !location.href.startsWith(RIG_SITE) ? fetch(RIG_SITE + f).then(r => r.ok ? r.blob() : Promise.reject(e)) : Promise.reject(e))
   return faustEyeLoad ||= background.run('faust-eyes', function* () {
+    while (!(FAUST_EYES_FORCE ?? faustSixStars()) && (typeof startingGame !== 'undefined' && startingGame || typeof landingBusy === 'function' && landingBusy())) yield 'frame'
     const bitmaps = yield Promise.all([get(FAUST_EYES.base), get(FAUST_EYES.emissive)]).then(b => Promise.all(b.map(x => createImageBitmap(x, { imageOrientation: 'none', premultiplyAlpha: 'none' }))))
     const out = []
     for (const bm of bitmaps) {
@@ -15013,8 +15046,8 @@ function faustEyeBeamStep(cam, on, lod) {
 function faustEyesStep(cam) {
   const now = performance.now(), dt = faustEyeAt ? Math.min(0.1, (now - faustEyeAt) / 1000) : 0; faustEyeAt = now
   const want = FAUST_EYES_FORCE ?? faustSixStars(), U = faustEyeU.mix
-  if (want && !faustEyeU.map.value && faustHeadModel) faustEyeTextures(faustHeadModel?.levels?.[0]?.object?.material?.map)
-  const target = want ? 1 : 0, step = dt / FAUST_EYES.ramp
+  if (want && (!faustEyeU.map.value || !faustEyeU.emi.value) && faustHeadModel) faustEyeTextures(faustHeadModel?.levels?.[0]?.object?.material?.map)
+  const target = want && faustEyeU.map.value && faustEyeU.emi.value ? 1 : 0, step = dt / FAUST_EYES.ramp
   if (U.value !== target) U.value = Math.abs(target - U.value) <= step ? target : U.value + Math.sign(target - U.value) * step
   faustEyeBeamStep(cam, U.value > 0.01, faustHeadModel)
 }
@@ -15028,14 +15061,14 @@ function faustHeadLoad() {
     gltf.scene.updateMatrixWorld(true)
     M.lod.forEach((distance, i) => {
       const mesh = root.getObjectByName('lod' + i)
-      mesh.matrix.copy(mesh.matrixWorld); mesh.matrix.decompose(mesh.position, mesh.quaternion, mesh.scale); faustHeadTrim(mesh, FAUST.head.neck.cut)
+      mesh.matrix.copy(mesh.matrixWorld); mesh.matrix.decompose(mesh.position, mesh.quaternion, mesh.scale); faustHeadTrim(mesh, M)
       if (material) { mesh.material = material; material.side = THREE.DoubleSide; material.roughnessMap = null; material.roughness = 0.88; material.color.multiplyScalar(1.3); material.emissiveIntensity = 2 }
       mesh.material.fog = false; mesh.castShadow = mesh.receiveShadow = false
       mesh.material.userData.inkSky = true
       if (!mesh.material.userData.eyes) { mesh.material.userData.eyes = true; faustEyeShader(mesh.material) }
       lod.addLevel(mesh, distance)
     })
-    lod.add(faustHeadNeck(lod.levels[0].object, M)); lod.position.fromArray(M.position); lod.rotation.x = M.pitch; lod.scale.setScalar(M.scale); lod.updateMatrixWorld(true)
+    lod.position.fromArray(M.position); lod.rotation.x = M.pitch; lod.scale.setScalar(M.scale); lod.updateMatrixWorld(true)
     lod.traverse(n => { n.updateMatrix(); n.matrixAutoUpdate = false })
     await background.run('head', function* () {
       while (!faustState?.skyScene) yield 'frame'
@@ -15044,50 +15077,65 @@ function faustHeadLoad() {
     }, { gpu: true, valid: () => !faustHeadModel || faustHeadModel === lod })
   }).catch(e => { failN[5]++; console.warn('Faust head: keeping the placeholder,', e?.message || e) })
 }
-function faustHeadTrim(mesh, cut) {
+function faustHeadTrim(mesh, M) {
   const g = mesh.geometry, p = g.attributes.position, ix = g.index
   if (!ix) return
-  const v = new THREE.Vector3(), low = new Float32Array(p.count), keep = []
-  for (let i = 0; i < p.count; i++) low[i] = v.fromBufferAttribute(p, i).applyMatrix4(mesh.matrix).y
-  for (let i = 0; i < ix.count; i += 3) { const a = ix.getX(i), b = ix.getX(i + 1), c = ix.getX(i + 2); if (low[a] >= cut && low[b] >= cut && low[c] >= cut) keep.push(a, b, c) }
+  const G = FAUST.globe, c = Math.cos(M.pitch), sn = Math.sin(M.pitch)
+  const gx = (G.x - M.position[0]) / M.scale, gy = ((G.y - M.position[1]) * c + (G.z - M.position[2]) * sn) / M.scale, gz = (-(G.y - M.position[1]) * sn + (G.z - M.position[2]) * c) / M.scale
+  const Rm = G.radius / M.scale, inv = mesh.matrix.clone().invert(), v = new THREE.Vector3(), sm = (e0, e1, x) => { const t = Math.max(0, Math.min(1, (x - e0) / (e1 - e0))); return t * t * (3 - 2 * t) }
+  const tc = g.attributes.uv, uvArr = tc ? new Float32Array(p.count * 2) : null
+  let chinU = 0.228, chinV = 0.295, bestChin = Infinity
+  if (tc) for (let i = 0; i < p.count; i++) {
+    const u = tc.getX(i), w = tc.getY(i)
+    uvArr[i * 2] = u; uvArr[i * 2 + 1] = w
+    v.fromBufferAttribute(p, i).applyMatrix4(mesh.matrix)
+    const d = v.x * v.x + (v.y + 342) ** 2 + (v.z - 285) ** 2
+    if (d < bestChin) { bestChin = d; chinU = u; chinV = w }
+  }
+  const rad = new Float32Array(p.count), moved = new Uint8Array(p.count)
+  for (let i = 0; i < p.count; i++) {
+    v.fromBufferAttribute(p, i).applyMatrix4(mesh.matrix)
+    const ox = v.x, oy = v.y, oz = v.z, ax = Math.abs(ox), hairW = sm(125, 175, ax)
+    const y0 = -348 * (1 - hairW) - 355 * hairW, y1 = -390 * (1 - hairW) - 422 * hairW
+    if (oy < y0) {
+      const dy = y0 - oy, u = Math.min(1, dy / (y0 - y1)), t = u * u * (3 - 2 * u)
+      const sY = 12 * (1 - hairW) + 52 * hairW, ny = y0 - sY * Math.tanh(dy / sY)
+      const rx = ox - gx, ry = ny - gy, rz = oz - gz, r = Math.hypot(rx, ry, rz) || 1
+      const rNew = r + (Math.min(r, Rm - 22) - r) * t, k = rNew / r
+      v.set(gx + rx * k, gy + ry * k, gz + rz * k)
+      rad[i] = rNew; moved[i] = 1
+      v.applyMatrix4(inv); p.setXYZ(i, v.x, v.y, v.z)
+      if (uvArr && ax < 142 && oy < -354) { uvArr[i * 2] = chinU; uvArr[i * 2 + 1] = chinV }
+    } else rad[i] = Math.hypot(ox - gx, oy - gy, oz - gz)
+  }
+  p.needsUpdate = true
+  if (uvArr) g.setAttribute('uv', new THREE.BufferAttribute(uvArr, 2))
+  const keep = [], minR = Rm - 8
+  for (let i = 0; i < ix.count; i += 3) {
+    const a = ix.getX(i), b = ix.getX(i + 1), d = ix.getX(i + 2)
+    if (rad[a] > minR || rad[b] > minR || rad[d] > minR) keep.push(a, b, d)
+  }
   g.setIndex(keep.length > 65535 ? new THREE.Uint32BufferAttribute(keep, 1) : new THREE.Uint16BufferAttribute(keep, 1))
-}
-function faustHeadNeck(source, M) {
-  const K = FAUST.head.neck, G = FAUST.globe, F = FAUST.head.position, f = M.stop.centre, c = Math.cos(M.pitch), sn = Math.sin(M.pitch)
-  const p = source.geometry.attributes.position, tc = source.geometry.attributes.uv, v = new THREE.Vector3(), pts = []
-  let low = Infinity
-  for (let i = 0; i < p.count; i++) { v.fromBufferAttribute(p, i).applyMatrix4(source.matrix); pts.push([v.x, v.y, v.z, tc.getX(i), tc.getY(i)]); low = Math.min(low, v.y) }
-  const E = K.ellipse, cx = E[0], cz = E[1]
-  let near = pts[0], best = Infinity
-  for (const q of pts) { const d = (q[0] - cx) ** 2 + (q[1] - K.start) ** 2 + (q[2] - E[4]) ** 2; if (d < best) { best = d; near = q } }
-  const ring = Array.from({ length: K.bins }, (_, i) => { const a = i / K.bins * Math.PI * 2; return [cx + E[2] * Math.cos(a), K.start, cz + E[3] * Math.sin(a), near[3], near[4]] }), n = ring.length, centre = [cx, K.start, cz]
-  const dx = G.x - F[0], dy = G.y - F[1], dz = G.z - F[2], globe = [f[0] + dx / M.scale, f[1] + (dy * c + dz * sn) / M.scale, f[2] + (-dy * sn + dz * c) / M.scale]
-  const norm = a => { const l = Math.hypot(...a); return a.map(t => t / l) }, cross = (a, b) => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
-  const Rm = G.radius / M.scale, skin = Rm + K.lift / M.scale, u = norm(centre.map((t, i) => t - globe[i])), e1 = norm(cross(u, [0, 1, 0])), e2 = cross(u, e1)
-  const pos = [], uv = [], col = [], idx = []
-  for (const q of ring) {
-    const a = Math.atan2(q[2] - cz, q[0] - cx), off = [0, 1, 2].map(i => e1[i] * Math.cos(a) * K.half[0] / M.scale + e2[i] * Math.sin(a) * K.half[1] / M.scale)
-    const tip = norm([0, 1, 2].map(i => u[i] * Rm + off[i])), T = globe.map((t, i) => t + tip[i] * skin), reach = Math.hypot(...T.map((t, i) => t - q[i]))
-    const P1 = q.map((t, i) => t + (T[i] - t) / 3), P2 = q.map((t, i) => t + (T[i] - t) * 2 / 3)
-    for (let j = 0; j <= K.steps; j++) {
-      const t = j / K.steps, w = 1 - t, b = [0, 1, 2].map(i => w * w * w * q[i] + 3 * w * w * t * P1[i] + 3 * w * t * t * P2[i] + t * t * t * T[i])
-      const dark = K.top + (1 - K.shade - K.top) * Math.min(1, t / K.fade), alpha = 1 - Math.min(1, Math.max(0, (t - K.melt) / (1 - K.melt))) ** 2
-      pos.push(b[0], b[1], b[2]); uv.push(q[3], q[4]); col.push(dark, dark, dark, alpha)
+  const nor = g.attributes.normal
+  if (nor) {
+    const acc = new Float32Array(p.count * 3), va = new THREE.Vector3(), vb = new THREE.Vector3(), vd = new THREE.Vector3()
+    for (let i = 0; i < keep.length; i += 3) {
+      const a = keep[i], b = keep[i + 1], d = keep[i + 2]
+      if (!moved[a] && !moved[b] && !moved[d]) continue
+      va.fromBufferAttribute(p, a); vb.fromBufferAttribute(p, b).sub(va); vd.fromBufferAttribute(p, d).sub(va).cross(vb).negate()
+      for (const k of [a, b, d]) if (moved[k]) { acc[k * 3] += vd.x; acc[k * 3 + 1] += vd.y; acc[k * 3 + 2] += vd.z }
     }
+    const nOut = new Float32Array(p.count * 3)
+    for (let i = 0; i < p.count; i++) {
+      if (moved[i]) {
+        const l = Math.hypot(acc[i * 3], acc[i * 3 + 1], acc[i * 3 + 2])
+        if (l > 1e-6) { nOut[i * 3] = acc[i * 3] / l; nOut[i * 3 + 1] = acc[i * 3 + 1] / l; nOut[i * 3 + 2] = acc[i * 3 + 2] / l; continue }
+      }
+      nOut[i * 3] = nor.getX(i); nOut[i * 3 + 1] = nor.getY(i); nOut[i * 3 + 2] = nor.getZ(i)
+    }
+    g.setAttribute('normal', new THREE.BufferAttribute(nOut, 3))
   }
-  const row = K.steps + 1
-  for (let i = 0; i < n; i++) { const i2 = (i + 1) % n; for (let j = 0; j < K.steps; j++) { const a = i * row + j, b = i2 * row + j, d = i * row + j + 1, e = i2 * row + j + 1; idx.push(a, d, b, b, d, e) } }
-  const nor = new Float32Array(pos.length)
-  for (let t = 0; t < idx.length; t += 3) {
-    const a = idx[t] * 3, b = idx[t + 1] * 3, d = idx[t + 2] * 3, ux = pos[b] - pos[a], uy = pos[b + 1] - pos[a + 1], uz = pos[b + 2] - pos[a + 2], vx = pos[d] - pos[a], vy = pos[d + 1] - pos[a + 1], vz = pos[d + 2] - pos[a + 2]
-    const nx = uy * vz - uz * vy, ny = uz * vx - ux * vz, nz = ux * vy - uy * vx
-    for (const k of [a, b, d]) { nor[k] += nx; nor[k + 1] += ny; nor[k + 2] += nz }
-  }
-  for (let k = 0; k < nor.length; k += 3) { const l = Math.hypot(nor[k], nor[k + 1], nor[k + 2]) || 1; nor[k] /= l; nor[k + 1] /= l; nor[k + 2] /= l }
-  const g = new THREE.BufferGeometry(); g.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3)); g.setAttribute('normal', new THREE.BufferAttribute(nor, 3)); g.setAttribute('uv', new THREE.Float32BufferAttribute(uv, 2)); g.setAttribute('color', new THREE.Float32BufferAttribute(col, 4)); g.setIndex(idx); g.computeBoundingSphere()
-  const material = source.material.clone(); material.vertexColors = true; material.roughness = 1; material.metalness = 0; material.needsUpdate = true
-  const mesh = new THREE.Mesh(g, material); mesh.castShadow = mesh.receiveShadow = false; mesh.frustumCulled = false; mesh.name = 'faust_neck'
-  return mesh
+  g.computeBoundingSphere()
 }
 function faustHeadInstall() {
   const F = faustState, lod = faustHeadModel
@@ -15095,6 +15143,86 @@ function faustHeadInstall() {
   if (F.headMesh) { F.headMesh.parent?.remove(F.headMesh); F.headMesh.geometry.dispose(); F.headMesh.material.dispose(); F.headMesh = null }
   const at = FAUST.head.model.position, G = FAUST.globe
   lod.position.set(at[0] - G.x, at[1] - G.y, at[2] - G.z); lod.updateMatrix(); F.skyTurn.add(lod)
+  if (!faustEyeU.map.value && !faustEyeLoad) faustEyeTextures(lod.levels?.[0]?.object?.material?.map)
+}
+function faustSkyHorizon(far) {
+  const F = faustState, src = F.skyHorizonData
+  if (!src?.length) return
+  const skirt = [], rng = genRng((F.seed ^ 0x484f525a) >>> 0), A = F.S * 48
+  for (let side = 0; side < 4; side++) for (let ring = 0; ring < 3; ring++) {
+    const d0 = A + 70 + ring * 260, span = A + 140 + ring * 240, step = 155 + ring * 35
+    for (let u = -span; u <= span; u += step) {
+      const jit = (rng() - 0.5) * 48, d = d0 + (rng() - 0.5) * 70
+      const cx = side < 2 ? u + jit : (side === 2 ? d : -d), cz = side < 2 ? (side === 0 ? d : -d) : u + jit
+      const h = (ring === 0 ? 22 + rng() * 18 : ring === 1 ? 12 + rng() * 12 : 5 + rng() * 7)
+      const ex = 42 + rng() * 34, ez = 42 + rng() * 34
+      skirt.push(cx, h * 0.5 - 2, cz, ex, h * 0.5 + 2, ez, 0.11, 0.13, 0.17)
+    }
+  }
+  const boxes = (src.length + skirt.length) / 9, pos = new Float32Array(boxes * 60), nor = new Float32Array(boxes * 60), col = new Float32Array(boxes * 60)
+  const idx = boxes * 20 > 65535 ? new Uint32Array(boxes * 30) : new Uint16Array(boxes * 30)
+  let pv = 0, iv = 0, vc = 0
+  const face = (x0, y0, z0, x1, y1, z1, x2, y2, z2, x3, y3, z3, nx, ny, nz, r, g, b) => {
+    const o = vc; vc += 4
+    pos[pv] = x0; pos[pv + 1] = y0; pos[pv + 2] = z0; nor[pv] = nx; nor[pv + 1] = ny; nor[pv + 2] = nz; col[pv] = r; col[pv + 1] = g; col[pv + 2] = b; pv += 3
+    pos[pv] = x1; pos[pv + 1] = y1; pos[pv + 2] = z1; nor[pv] = nx; nor[pv + 1] = ny; nor[pv + 2] = nz; col[pv] = r; col[pv + 1] = g; col[pv + 2] = b; pv += 3
+    pos[pv] = x2; pos[pv + 1] = y2; pos[pv + 2] = z2; nor[pv] = nx; nor[pv + 1] = ny; nor[pv + 2] = nz; col[pv] = r; col[pv + 1] = g; col[pv + 2] = b; pv += 3
+    pos[pv] = x3; pos[pv + 1] = y3; pos[pv + 2] = z3; nor[pv] = nx; nor[pv + 1] = ny; nor[pv + 2] = nz; col[pv] = r; col[pv + 1] = g; col[pv + 2] = b; pv += 3
+    idx[iv++] = o; idx[iv++] = o + 1; idx[iv++] = o + 2; idx[iv++] = o; idx[iv++] = o + 2; idx[iv++] = o + 3
+  }
+  const emit = data => {
+    for (let i = 0; i < data.length; i += 9) {
+      const cx = data[i], cy = data[i + 1], cz = data[i + 2], ex = data[i + 3], ey = data[i + 4], ez = data[i + 5], r = data[i + 6], g = data[i + 7], b = data[i + 8]
+      const x0 = cx - ex, x1 = cx + ex, y0 = cy - ey, y1 = cy + ey, z0 = cz - ez, z1 = cz + ez
+      face(x0, y0, z1, x1, y0, z1, x1, y1, z1, x0, y1, z1, 0, 0, 1, r, g, b)
+      face(x1, y0, z0, x0, y0, z0, x0, y1, z0, x1, y1, z0, 0, 0, -1, r, g, b)
+      face(x1, y0, z1, x1, y0, z0, x1, y1, z0, x1, y1, z1, 1, 0, 0, r, g, b)
+      face(x0, y0, z0, x0, y0, z1, x0, y1, z1, x0, y1, z0, -1, 0, 0, r, g, b)
+      face(x0, y1, z1, x1, y1, z1, x1, y1, z0, x0, y1, z0, 0, 1, 0, r, g, b)
+    }
+  }
+  emit(src); emit(skirt)
+  const geo = new THREE.BufferGeometry()
+  geo.setAttribute('position', new THREE.BufferAttribute(pos, 3))
+  geo.setAttribute('skyHorN', new THREE.BufferAttribute(nor, 3))
+  geo.setAttribute('color', new THREE.BufferAttribute(col, 3))
+  geo.setIndex(new THREE.BufferAttribute(idx, 1))
+  geo.computeBoundingSphere()
+  const U = F.skyHorizonU = { haze: { value: new THREE.Color(LV.theme.fog[0]) }, fog: { value: 0 }, real: { value: 0 }, ink: { value: 0 }, clip: { value: 1600 } }
+  const mat = new THREE.MeshBasicMaterial({ vertexColors: true, fog: false })
+  mat.userData.inkNoEdge = true
+  mat.onBeforeCompile = shader => {
+    shader.uniforms.uSkyHorHaze = U.haze; shader.uniforms.uSkyHorFog = U.fog; shader.uniforms.uSkyHorReal = U.real; shader.uniforms.uSkyHorInk = U.ink; shader.uniforms.uSkyHorClip = U.clip
+    shader.vertexShader = 'attribute vec3 skyHorN; varying vec3 vSkyHorP; varying vec3 vSkyHorN;\n' + shader.vertexShader.replace('#include <begin_vertex>', '#include <begin_vertex>\n vSkyHorP = position; vSkyHorN = skyHorN;')
+    shader.fragmentShader = 'varying vec3 vSkyHorP; varying vec3 vSkyHorN; uniform vec3 uSkyHorHaze; uniform float uSkyHorFog; uniform float uSkyHorReal; uniform float uSkyHorInk; uniform float uSkyHorClip;\n' + shader.fragmentShader.replace('#include <color_fragment>', `#include <color_fragment>
+      float horDist = length(vSkyHorP - cameraPosition);
+      if (horDist < uSkyHorClip) discard;
+      vec3 horN = normalize(vSkyHorN);
+      float horSh = 0.48 + 0.52 * max(0.0, dot(horN, normalize(vec3(-28.0, 18.0, 14.0))));
+      float horU = abs(horN.z) > 0.5 ? vSkyHorP.x : vSkyHorP.z;
+      vec2 horWuv = vec2(horU / 10.0, vSkyHorP.y / 14.0);
+      float horWpx = max(length(dFdx(horWuv)), length(dFdy(horWuv)));
+      vec2 horCell = floor(horWuv);
+      float horHash = fract(sin(dot(horCell, vec2(127.1, 311.7))) * 43758.5453);
+      float horWvis = (1.0 - smoothstep(0.22, 0.56, horWpx)) * (1.0 - smoothstep(2600.0, 5600.0, horDist));
+      float horWin = (1.0 - step(0.5, abs(horN.y))) * smoothstep(14.0, 32.0, vSkyHorP.y) * step(0.84, horHash) * horWvis;
+      float horLow = smoothstep(54.0, 6.0, vSkyHorP.y) * (1.0 - smoothstep(1050.0, 1750.0, max(abs(vSkyHorP.x), abs(vSkyHorP.z))));
+      if (uSkyHorInk > 0.5) {
+        float horInk = mix(0.032, 0.11, horSh) * (1.0 - 0.25 * smoothstep(2800.0, 11000.0, horDist));
+        vec3 horCol = mix(vec3(horInk), vec3(0.82, 0.52, 0.18), horWin * 0.28);
+        diffuseColor.rgb = horCol * (1.0 - 0.85 * uSkyHorFog);
+      } else {
+        vec3 horBody = mix(vec3(0.005, 0.008, 0.015), vec3(0.003, 0.005, 0.010), uSkyHorReal) + diffuseColor.rgb * horSh * mix(0.11, 0.08, uSkyHorReal);
+        vec3 horGlow = vec3(0.76, 0.48, 0.18) * (horWin * 0.34 + horLow * 0.035 * (1.0 - 0.45 * smoothstep(3500.0, 10500.0, horDist)));
+        float horHaze = mix(mix(0.07, 0.19, smoothstep(2200.0, 11000.0, horDist)), mix(0.09, 0.24, smoothstep(2200.0, 11000.0, horDist)), uSkyHorReal);
+        horHaze = mix(horHaze, 0.86, uSkyHorFog * 0.84);
+        diffuseColor.rgb = mix(horBody + horGlow, uSkyHorHaze, horHaze);
+      }`)
+  }
+  mat.customProgramCacheKey = () => 'faust-sky-horizon-3'
+  const mesh = F.skyHorizon = new THREE.Mesh(geo, mat)
+  mesh.castShadow = mesh.receiveShadow = false; mesh.visible = false; mesh.name = 'sky-horizon'
+  far.add(mesh)
 }
 function faustMonument() {
   faustDisposeSky()
@@ -15173,6 +15301,7 @@ function faustMonument() {
     m.position.set(H[0] - G0.x, H[1] - G0.y + FAUST_MOUTH[1], H[2] - G0.z + FAUST_MOUTH[0]); m.frustumCulled = false; m.renderOrder = 8; m.visible = false; turn.add(m)
   }
   faustSkyWeather(far)
+  faustSkyHorizon(far)
   F.skyOccluder = new THREE.Scene(); F.skyStand = new THREE.MeshBasicMaterial({ colorWrite: false })
   const G = FAUST.globe, occTurn = F.skyOccTurn = new THREE.Group(); occTurn.position.set(G.x, G.y, G.z); F.skyOccluder.add(occTurn)
   const globeOcc = new THREE.Mesh(globeGeometry, F.skyStand); globeOcc.position.set(-G.x, -G.y, -G.z); occTurn.add(globeOcc)
@@ -28778,7 +28907,9 @@ function inkPrepare(root, inSky = root === faustState?.skyScene) {
               }
             #endif`)
           .replace('#include <emissivemap_fragment>', '#include <emissivemap_fragment>\n if (inkEnabled) totalEmissiveRadiance *= 1.0 - inkGridFade * ' + (farSky ? '0.45' : '1.0') + ';')
-        const normalOutput = m.depthWrite && !m.isSpriteMaterial
+        const normalOutput = m.userData.inkNoEdge
+          ? 'inkNormalOutput = vec4(0.0, 0.0, 0.0, 0.25);'
+          : m.depthWrite && !m.isSpriteMaterial
           ? `inkNormalOutput = inkWriteNormals ? vec4(${lit ? 'inkSurfaceNormal' : 'normalize(cross(dFdx(inkViewPosition), dFdy(inkViewPosition)))'} * 0.5 + 0.5, 1.0) : vec4(0.0);`
           : `inkNormalOutput = vec4(${m.blending === THREE.MultiplyBlending ? '1.0' : '0.0'});`
         shader.fragmentShader = shader.fragmentShader.replace('#include <opaque_fragment>', `${normalOutput}\nif (inkEnabled) { ${shade} }\n#include <opaque_fragment>${character ? '\nif (inkEnabled) gl_FragColor.a = 0.9;' : ''}`)
@@ -57698,22 +57829,22 @@ function airInstall() {
 const AIR_FILE = 'zeppelin.59c58b16.glb'
 const airKits = { zep: { file: AIR_FILE, lods: ['zep_lod0', 'zep_lod1', 'zep_lod2'], scene: null, ask: false } }
 let airView = null
-const airHazeColor = { value: new THREE.Color(0x243044) }, airSkyColor = { value: new THREE.Color(0x243044) }
+const airHazeColor = { value: new THREE.Color(0x243044) }, airSkyColor = { value: new THREE.Color(0x243044) }, airFogLevel = { value: 0 }
 const airFadeGLSL = () => `smoothstep(${AIR.fade[0].toFixed(1)}, ${AIR.fade[1].toFixed(1)}, airD)`
 function airMaterial(m) {
   if (!m.isMeshStandardMaterial) return m
   m.fog = false
   m.onBeforeCompile = sh => {
     faustLampHook(sh)
-    sh.uniforms.airHaze = airHazeColor; sh.uniforms.airSky = airSkyColor
-    sh.fragmentShader = 'uniform vec3 airHaze;\nuniform vec3 airSky;\n' + sh.fragmentShader.replace('#include <fog_fragment>', `#include <fog_fragment>
+    sh.uniforms.airHaze = airHazeColor; sh.uniforms.airSky = airSkyColor; sh.uniforms.airFog = airFogLevel
+    sh.fragmentShader = 'uniform vec3 airHaze;\nuniform vec3 airSky;\nuniform float airFog;\n' + sh.fragmentShader.replace('#include <fog_fragment>', `#include <fog_fragment>
       float airD = length(vViewPosition);
       gl_FragColor.rgb = mix(gl_FragColor.rgb, airHaze, 0.85 * (1.0 - exp(-airD / 2400.0)));
-      float airF = ${airFadeGLSL()};
+      float airF = clamp(${airFadeGLSL()} + airFog * 0.94 * smoothstep(220.0, 2000.0, airD), 0.0, 1.0);
       gl_FragColor.rgb = mix(gl_FragColor.rgb, airSky, airF);
       if (airF > fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715))))) discard;`)
   }
-  m.customProgramCacheKey = () => 'air-haze-3'
+  m.customProgramCacheKey = () => 'air-haze-4'
   m.userData.shared = true
   return m
 }
@@ -57776,14 +57907,15 @@ function airLights(kind = 'zep') {
     g.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3)); g.setAttribute('color', new THREE.Float32BufferAttribute(col, 3))
     const m = new THREE.PointsMaterial({ size, sizeAttenuation: false, vertexColors: true, transparent: true, depthWrite: false, fog: false, toneMapped: false, blending: THREE.AdditiveBlending })
     m.onBeforeCompile = sh => {
-      sh.vertexShader = 'varying float airLit;\n' + sh.vertexShader.replace('#include <fog_vertex>', `#include <fog_vertex>
+      sh.uniforms.airFog = airFogLevel
+      sh.vertexShader = 'uniform float airFog;\nvarying float airLit;\n' + sh.vertexShader.replace('#include <fog_vertex>', `#include <fog_vertex>
         float airD = length(mvPosition.xyz);
-        airLit = 1.0 - ${airFadeGLSL()};
+        airLit = (1.0 - ${airFadeGLSL()}) * (1.0 - min(0.98, airFog * 1.04 * smoothstep(180.0, 1800.0, airD)));
         gl_PointSize *= 0.5 + 0.5 * airLit;`)
       sh.fragmentShader = 'varying float airLit;\n' + sh.fragmentShader.replace('#include <fog_fragment>', `#include <fog_fragment>
         gl_FragColor.rgb *= airLit * airLit;`)
     }
-    m.customProgramCacheKey = () => 'air-lights-1'
+    m.customProgramCacheKey = () => 'air-lights-2'
     m.userData.shared = true; L = airLightGeos[kind] = { g, m }
   }
   const p = new THREE.Points(L.g, L.m); p.frustumCulled = false; return p
@@ -57834,6 +57966,9 @@ function airDraw() {
   for (const [key, v] of planeViews) if (v.seen < planeFrame - 1) { v.root.visible = false; if (v.shadow) v.shadow.visible = false; if (v.seen < planeFrame - 600) { v.root.removeFromParent(); v.shadow?.removeFromParent(); v.shadow?.material?.dispose(); planeViews.delete(key) } }
   if (V.far.parent !== faustState?.skyScene && faustState?.skyScene) faustState.skyScene.add(V.far)
   const cp = camera.position, bg = scene?.background
+  airFogLevel.value = WEATHER_LOOKS[activeLook] ? weather.fog : 0
+  if (activeLook === 'realistic' && realState?.fog) airHazeColor.value.copy(realState.fog.color)
+  else if (scene?.fog?.color) airHazeColor.value.copy(scene.fog.color)
   airSkyColor.value.copy(bg?.isColor ? bg : airHazeColor.value)
   let z0 = null, d0 = 190, z1 = null, d1 = 190
   for (const s of V.ships) {
@@ -61709,8 +61844,61 @@ function dockCanopyAt(x, y, z) {
   }
   return false
 }
+let rainBoxes = new Float64Array(64 * 6), rainBoxesN = 0, rainBoxesMaxY = -1e9, rainBoxX = 1e9, rainBoxZ = 1e9, rainBoxCk = -1
+function rainBoxesFill(cx, cz, pad) {
+  if (!faustState || !LV.faust) { rainBoxesN = 0; rainBoxesMaxY = -1e9; rainBoxCk = -1; return }
+  const ck = faustState.chunks.size
+  if (ck === rainBoxCk && Math.abs(cx - rainBoxX) < 2 && Math.abs(cz - rainBoxZ) < 2) return
+  rainBoxX = cx; rainBoxZ = cz; rainBoxCk = ck; rainBoxesN = 0; rainBoxesMaxY = -1e9
+  const S = LV.grow.S, ci0 = Math.max(0, Math.floor((cx - pad + ARENA) / 96)), ci1 = Math.min(S - 1, Math.floor((cx + pad + ARENA) / 96))
+  const cj0 = Math.max(0, Math.floor((cz - pad + ARENA) / 96)), cj1 = Math.min(S - 1, Math.floor((cz + pad + ARENA) / 96))
+  for (let ci = ci0; ci <= ci1; ci++) for (let cj = cj0; cj <= cj1; cj++) {
+    const c = faustState.chunks.get(faustKey(ci, cj))
+    if (!c) continue
+    const lots = c.plan.lots
+    for (let i = 0; i < lots.length; i++) {
+      const l = lots[i]
+      if (Math.abs(cx - l.x) > l.w + pad || Math.abs(cz - l.z) > l.d + pad) continue
+      const ms = l.mass
+      for (let j = 0; j < ms.length; j++) {
+        const m = ms[j]
+        if (Math.abs(cx - m.cx) > m.ex + pad || Math.abs(cz - m.cz) > m.ez + pad) continue
+        if ((rainBoxesN + 1) * 6 > rainBoxes.length) { const next = new Float64Array(rainBoxes.length * 2); next.set(rainBoxes); rainBoxes = next }
+        const o = rainBoxesN++ * 6, top = m.cy + m.ey - 0.05
+        if (top > rainBoxesMaxY) rainBoxesMaxY = top
+        rainBoxes[o] = m.cx - m.ex + 0.02; rainBoxes[o + 1] = m.cx + m.ex - 0.02
+        rainBoxes[o + 2] = m.cy - m.ey > 0.5 ? m.cy - m.ey - 0.1 : -8; rainBoxes[o + 3] = top
+        rainBoxes[o + 4] = m.cz - m.ez + 0.02; rainBoxes[o + 5] = m.cz + m.ez - 0.02
+      }
+    }
+  }
+}
+function rainInBuilding(x, y, z) {
+  if (y > rainBoxesMaxY) return false
+  for (let i = 0, n = rainBoxesN * 6; i < n; i += 6)
+    if (x >= rainBoxes[i] && x <= rainBoxes[i + 1] && y >= rainBoxes[i + 2] && y <= rainBoxes[i + 3] && z >= rainBoxes[i + 4] && z <= rainBoxes[i + 5]) return true
+  return false
+}
+function faustBuildingIndoor(x, y, z) {
+  if (!faustState || !LV.faust || y < -1) return false
+  const ci = Math.floor((x + ARENA) / 96), cj = Math.floor((z + ARENA) / 96)
+  if (ci < 0 || cj < 0 || ci >= LV.grow.S || cj >= LV.grow.S) return false
+  const c = faustState.chunks.get(faustKey(ci, cj))
+  if (!c) return false
+  const lots = c.plan.lots
+  for (let i = 0; i < lots.length; i++) {
+    const l = lots[i]
+    if (y > l.height + 5 || Math.abs(x - l.x) > l.w + 0.5 || Math.abs(z - l.z) > l.d + 0.5) continue
+    const ms = l.mass
+    for (let j = 0; j < ms.length; j++) {
+      const m = ms[j]
+      if (Math.abs(x - m.cx) <= m.ex - 0.02 && Math.abs(z - m.cz) <= m.ez - 0.02 && y >= (m.cy - m.ey > 0.5 ? m.cy - m.ey - 0.1 : -1) && y <= m.cy + m.ey - 0.05) return true
+    }
+  }
+  return false
+}
 function weatherUnder(x, y, z) {
-  if (skyLairIndoor(x, y, z) || dockCanopyAt(x, y, z) || faustPortIndoor(x, y, z)) return 1
+  if (skyLairIndoor(x, y, z) || dockCanopyAt(x, y, z) || faustPortIndoor(x, y, z) || rainInBuilding(x, y, z)) return 1
   const R = rainState, g = R.g
   if (!g) return R.indoor
   const ix = Math.floor(x / ROOF.cell), iz = Math.floor(z / ROOF.cell), s = roofSlot(ix, iz)
@@ -61741,7 +61929,7 @@ function weatherCover(dt) {
     try {
       const up = staticRay(c.x, c.y + 0.3, c.z, 0, 1, 0, 30), around = [[2, 0], [-2, 0], [0, 2], [0, -2]].map(([ox, oz]) => staticRay(c.x + ox, c.y + 0.3, c.z + oz, 0, 1, 0, 30))
       const all = [up, ...around], under = up < 29.5, covered = all.filter(v => v < 29.5).length / 5, roofed = all.filter(v => v < ROOM.ceil - 0.01).length >= 4
-      let room = !!faustIn?.camera || skyLairIndoor(c.x, c.y, c.z) || faustPortIndoor(c.x, c.y, c.z) || (!!LV.faust && !!faustState && c.y < FAUST_SEW.ceil + 0.5 && faustSewUnitsNear(faustSewers(faustState.seed, faustState.S), c.x, c.z, 0.5).length > 0)
+      let room = !!faustIn?.camera || faustBuildingIndoor(c.x, c.y, c.z) || skyLairIndoor(c.x, c.y, c.z) || faustPortIndoor(c.x, c.y, c.z) || (!!LV.faust && !!faustState && c.y < FAUST_SEW.ceil + 0.5 && faustSewUnitsNear(faustSewers(faustState.seed, faustState.S), c.x, c.z, 0.5).length > 0)
       if (under || room) {
         const W = R.wall, y = c.y, K = ROOM.ray
         W[0] = staticRay(c.x, y, c.z, 1, 0, 0, K); W[1] = staticRay(c.x, y, c.z, -1, 0, 0, K); W[2] = staticRay(c.x, y, c.z, 0, 0, 1, K); W[3] = staticRay(c.x, y, c.z, 0, 0, -1, K)
@@ -61757,7 +61945,7 @@ function weatherCover(dt) {
 function weatherInside(rx, rz) {
   const R = rainState
   if (R.indoor < 0.01) return 0
-  const lim = Math.abs(rx) > Math.abs(rz) ? (rx > 0 ? R.wall[0] : R.wall[1]) : (rz > 0 ? R.wall[2] : R.wall[3]), d = Math.sqrt(rx * rx + rz * rz), k = Math.min(1, Math.max(0, (d - lim + 0.3) / 0.6))
+  const dx = rx > 0 ? R.wall[0] - rx : R.wall[1] + rx, dz = rz > 0 ? R.wall[2] - rz : R.wall[3] + rz, k = Math.min(1, Math.max(0, (0.3 - Math.min(dx, dz)) / 0.6))
   return R.indoor * (1 - k)
 }
 function weatherPush(a) {
@@ -61800,6 +61988,7 @@ function rainDraw(dt, level, fx, look) {
   const P = R.streaks.geometry.attributes.position, K = R.streaks.geometry.attributes.color, pa = P.array, ka = K.array
   const vx = wx * 0.9, vz = wz * 0.9
   const pix = 1.3 * 2 * Math.tan(camera.fov * Math.PI / 360) / Math.max(1, renderer.domElement.height)
+  rainBoxesFill(c.x, c.z, RAIN.box * 0.5 + 6)
   for (let i = 0; i < n; i++) {
     const v = A.v[i]
     const rx = rainWrap(A.x[i] + R.ox - c.x, B) - B / 2, rz = rainWrap(A.z[i] + R.oz - c.z, B) - B / 2
@@ -61813,7 +62002,7 @@ function rainDraw(dt, level, fx, look) {
     const k = i * 12
     pa[k] = px - sx; pa[k + 1] = py - sy; pa[k + 2] = pz - sz; pa[k + 3] = px + sx; pa[k + 4] = py + sy; pa[k + 5] = pz + sz
     pa[k + 6] = tx - sx; pa[k + 7] = ty - sy; pa[k + 8] = tz - sz; pa[k + 9] = tx + sx; pa[k + 10] = ty + sy; pa[k + 11] = tz + sz
-    const near = Math.min(1, Math.max(0, (dist - 0.7) / 2.5)), far = 1 - Math.min(1, Math.max(0, (dist - 14) / 16)), a = amax * A.a[i] * near * far * (1 - weatherInside(rx, rz)) * (1 - Math.max(weatherUnder(px, py, pz), cab ? weatherCabin(px, py, pz, me, gy) : 0))
+    const near = Math.min(1, Math.max(0, (dist - 0.7) / 2.5)), far = 1 - Math.min(1, Math.max(0, (dist - 14) / 16)), under = weatherUnder(px, py, pz) || (rainBoxesN > 0 && rainInBuilding(tx, ty, tz) ? 1 : 0), a = amax * A.a[i] * near * far * (1 - weatherInside(rx, rz)) * (1 - Math.max(under, cab ? weatherCabin(px, py, pz, me, gy) : 0))
     const q = i * 16, col = i & 1 ? col1 : col0
     ka[q] = col[0]; ka[q + 1] = col[1]; ka[q + 2] = col[2]; ka[q + 3] = a
     ka[q + 4] = col[0]; ka[q + 5] = col[1]; ka[q + 6] = col[2]; ka[q + 7] = a
