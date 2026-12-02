@@ -33390,13 +33390,48 @@ function realSlSkinMaterial(orig, R, o) {
   m.defines = { USE_SKINNING: '', ...(dancer ? { SL_DANCER: '' } : {}), ...(look ? { SL_LOOK: '', REAL_HAS_SL_SKIN: 1 } : {}) }
   m.onBeforeCompile = shader => {
     shader.uniforms.slAnim = slAnim; shader.uniforms.slGoreI = slGoreI; shader.uniforms.slGoreW = slGoreW; shader.uniforms.slGoreB = slGoreB
+    shader.uniforms.slLens = slLensU; shader.uniforms.slLensF = slLensFU
     shader.uniforms.realWet = R.uniforms.wet
     shader.uniforms.uRealPosScale = posScaleU
     faustLampHook(shader, 'pbr')
     Object.assign(shader.uniforms, { faustHeroFill: faustLampUniforms.faustHeroFill })
     shader.vertexShader = 'uniform float uRealPosScale;\nvarying vec3 vRealCharP;\n' + shader.vertexShader
       .replace('#include <begin_vertex>', '#include <begin_vertex>\n vRealCharP = position * uRealPosScale;')
+      .replace('#include <project_vertex>', `#include <project_vertex>
+#ifdef DEPTH_PACKING
+vSlFade = 1.0;
+#else
+vSlFade = slLensFade(mvPosition.xyz);
+#endif`)
       .replace('#include <skinning_pars_vertex>', `uniform highp sampler2D slAnim;
+uniform vec4 slLens;
+uniform vec3 slLensF;
+varying float vSlFade;
+float slSegD(vec3 c, vec3 t) {
+  float L = length(t);
+  if (L < 0.01) return 9.0;
+  float s = clamp(dot(c, t) / (L * L), 0.0, 1.0);
+  if ((1.0 - s) * L < 0.7) return 9.0;
+  return length(c - t * s);
+}
+float slBodyD(mat4 m, float y) {
+  vec3 c = (m * vec4(0.0, y, 0.0, 1.0)).xyz;
+  return min(slSegD(c, slLens.xyz), slSegD(c, slLensF));
+}
+float slLensFade(vec3 mv) {
+  float f = smoothstep(0.35, 0.95, length(mv));
+#ifdef USE_INSTANCING
+  if (slLens.w < 1.0) {
+    vec3 slO = (modelViewMatrix * vec4(instanceMatrix[3].xyz, 1.0)).xyz;
+    if (min(slSegD(slO, slLens.xyz), slSegD(slO, slLensF)) < 2.6) {
+      mat4 slMI = modelViewMatrix * instanceMatrix;
+      float d = min(slBodyD(slMI, 0.3), min(slBodyD(slMI, 0.9), slBodyD(slMI, 1.5)));
+      f = min(f, mix(slLens.w, 1.0, smoothstep(0.45, 0.75, d)));
+    }
+  }
+#endif
+  return f;
+}
 attribute vec4 slFrame;${look ? '\nattribute vec4 slLook;\nvarying vec4 vSlLook;\nvarying vec3 vSlLimb;' : ''}
 mat4 slBone(float i, float f) { int x = int(i) * 3, y = int(f);
   vec4 a = texelFetch(slAnim, ivec2(x, y), 0), b = texelFetch(slAnim, ivec2(x + 1, y), 0), c = texelFetch(slAnim, ivec2(x + 2, y), 0);
@@ -33426,6 +33461,13 @@ transformed.y -= slDrop * 0.85;
 int slLy = int(slLayer + 0.5);
 if (slLy > 0 && (slAll & (16 << slLy)) != 0) transformed = vec3(0.0, -50.0, 0.0);`)
     shader.fragmentShader = 'uniform vec4 faustHeroFill;\n' + shader.fragmentShader
+      .replace('#include <common>', '#include <common>\nvarying float vSlFade;')
+      .replace('#include <clipping_planes_fragment>', `#include <clipping_planes_fragment>
+  if (vSlFade < 0.999) {
+    float slGx = floor(gl_FragCoord.x), slGy = floor(gl_FragCoord.y), slLv = 0.0;
+    for (int i = 0; i < 3; i++) { slLv = 4.0 * slLv + mod(2.0 * mod(slGx, 2.0) + 3.0 * mod(slGy, 2.0), 4.0); slGx = floor(slGx * 0.5); slGy = floor(slGy * 0.5); }
+    if (vSlFade <= (slLv + 0.5) / 64.0) discard;
+  }`)
       .replace('#include <common>', '#include <common>\nvarying float vSlRed;\nfloat realSlSkinFlag = 0.0;\n#ifdef SL_DANCER\n#define SL_TM 0.7\n#else\n#define SL_TM 1.0\n#endif' + (look ? SL_LOOK_GLSL : ''))
       .replace('#include <lights_physical_pars_fragment>', '#include <lights_physical_pars_fragment>\n' + REAL_CHAR_PARS)
       .replace('#include <map_fragment>', '#include <map_fragment>\n#if defined(USE_COLOR) || defined(USE_INSTANCING_COLOR)\n vec3 slTex = diffuseColor.rgb;\n#endif')
@@ -39761,11 +39803,24 @@ function lensFade(o) {
   if (want >= 1 && e.v > 0.995) { lensView.ease.delete(o.id); return 1 }
   return e.v
 }
+function lensSeg(r, tx, ty, tz, o, hh) {
+  const dx = tx - r.x, dy = ty - r.y, dz = tz - r.z, L2 = dx * dx + dy * dy + dz * dz
+  if (L2 < 1e-4) return 1
+  const s = clamp(((o.x - r.x) * dx + (o.y - r.y) * dy + (o.z - r.z) * dz) / L2, 0, 1)
+  if ((1 - s) * Math.sqrt(L2) < 0.7) return 1
+  const px = r.x + dx * s, py = r.y + dy * s, pz = r.z + dz * s
+  const d = Math.hypot(px - o.x, Math.max(0, Math.abs(py - o.y) - hh), pz - o.z)
+  return THREE.MathUtils.lerp(lensView.cap[settings.look] ?? 0.3, 1, THREE.MathUtils.smoothstep(d, 0.45, 0.75))
+}
 function lensChar(o) {
-  const r = lensView.r
+  const r = lensView.r, me = lensView.me
   if (!r) return 1
   const hh = (o.h || 1.8) / 2
-  return clamp((Math.hypot(r.x - o.x, r.y - clamp(r.y, o.y - hh, o.y + hh), r.z - o.z) - 0.55) / 0.65, 0, 1)
+  const near = clamp((Math.hypot(r.x - o.x, r.y - clamp(r.y, o.y - hh, o.y + hh), r.z - o.z) - 0.55) / 0.65, 0, 1)
+  if (!me || me.dead > 0 || o.id === me.id) return near
+  const reach = THREE.MathUtils.lerp(0.7, 0, THREE.MathUtils.smoothstep(Math.hypot(o.x - me.x, o.z - me.z), 2, 2.8))
+  const line = Math.min(lensSeg(r, me.x, me.y + me.h * 0.55, me.z, o, hh), lensSeg(r, me.x, me.y - me.h - me.r + 0.3, me.z, o, hh))
+  return Math.min(near, Math.max(reach, line))
 }
 const objCounts = [], objListedSet = new Set(), objLimbSeen = new Set(), objHeldSet = new Set()
 function drawObjects(list, wheelsAt = () => null, byId = null) {
@@ -55636,18 +55691,62 @@ function slAccDraw(kit, ag, K, p, agLook, gone) {
 const SL_STUMP = 0.2, SL_LIMBS = [[1, 'upperarm_l'], [2, 'upperarm_r'], [4, 'thigh_l'], [8, 'thigh_r'], [16, 'Head']]
 const SL_LIMB_BONES = [[1, /^(upperarm|lowerarm|hand|grip|index|middle|ring|pinky|thumb).*_l$/], [2, /^(upperarm|lowerarm|hand|grip|index|middle|ring|pinky|thumb).*_r$/], [4, /^(thigh|calf|foot|ball).*_l$/], [8, /^(thigh|calf|foot|ball).*_r$/], [16, /^(Head|mouth)$/]]
 const slGore0 = { I: SL_LIMBS.map(() => new THREE.Matrix4()), W: SL_LIMBS.map(() => new THREE.Matrix4()), B: SL_LIMBS.map(() => 0) }
+const slLensU = { value: new THREE.Vector4(0, 0, 0, 1) }, slLensFU = { value: new THREE.Vector3() }, slLensV = new THREE.Vector3()
 function slSkinPatch(tex, blend, gore = slGore0, look = false) {
   return shader => {
     shader.uniforms.slGoreI = { value: gore.I }; shader.uniforms.slGoreW = { value: gore.W }; shader.uniforms.slGoreB = { value: gore.B }
     faustLampHook(shader)
     shader.uniforms.slAnim = { value: tex }
-    shader.fragmentShader = shader.fragmentShader.replace('#include <map_fragment>', '#include <map_fragment>\n#if defined(USE_COLOR) || defined(USE_INSTANCING_COLOR)\n vec3 slTex = diffuseColor.rgb;\n#endif')
+    shader.uniforms.slLens = slLensU; shader.uniforms.slLensF = slLensFU
+    shader.fragmentShader = shader.fragmentShader
+      .replace('#include <common>', '#include <common>\nvarying float vSlFade;')
+      .replace('#include <clipping_planes_fragment>', `#include <clipping_planes_fragment>
+  if (vSlFade < 0.999) {
+    float slGx = floor(gl_FragCoord.x), slGy = floor(gl_FragCoord.y), slLv = 0.0;
+    for (int i = 0; i < 3; i++) { slLv = 4.0 * slLv + mod(2.0 * mod(slGx, 2.0) + 3.0 * mod(slGy, 2.0), 4.0); slGx = floor(slGx * 0.5); slGy = floor(slGy * 0.5); }
+    if (vSlFade <= (slLv + 0.5) / 64.0) discard;
+  }`)
+      .replace('#include <map_fragment>', '#include <map_fragment>\n#if defined(USE_COLOR) || defined(USE_INSTANCING_COLOR)\n vec3 slTex = diffuseColor.rgb;\n#endif')
       .replace('#include <color_fragment>', `#include <color_fragment>
 #ifdef USE_COLOR
   if (max(vColor.r, max(vColor.g, vColor.b)) > 1.4) { float slMx = max(slTex.r, max(slTex.g, slTex.b)), slSat = slMx > 0.0001 ? (slMx - min(slTex.r, min(slTex.g, slTex.b))) / slMx : 0.0; diffuseColor.rgb = mix(slTex, slTex * vColor.rgb * SL_TM, 1.0 - smoothstep(0.04, 0.12, slSat)); }
 #endif`)
     shader.vertexShader = shader.vertexShader
+      .replace('#include <project_vertex>', `#include <project_vertex>
+#ifdef DEPTH_PACKING
+vSlFade = 1.0;
+#else
+vSlFade = slLensFade(mvPosition.xyz);
+#endif`)
       .replace('#include <skinning_pars_vertex>', `uniform highp sampler2D slAnim;
+uniform vec4 slLens;
+uniform vec3 slLensF;
+varying float vSlFade;
+float slSegD(vec3 c, vec3 t) {
+  float L = length(t);
+  if (L < 0.01) return 9.0;
+  float s = clamp(dot(c, t) / (L * L), 0.0, 1.0);
+  if ((1.0 - s) * L < 0.7) return 9.0;
+  return length(c - t * s);
+}
+float slBodyD(mat4 m, float y) {
+  vec3 c = (m * vec4(0.0, y, 0.0, 1.0)).xyz;
+  return min(slSegD(c, slLens.xyz), slSegD(c, slLensF));
+}
+float slLensFade(vec3 mv) {
+  float f = smoothstep(0.35, 0.95, length(mv));
+#ifdef USE_INSTANCING
+  if (slLens.w < 1.0) {
+    vec3 slO = (modelViewMatrix * vec4(instanceMatrix[3].xyz, 1.0)).xyz;
+    if (min(slSegD(slO, slLens.xyz), slSegD(slO, slLensF)) < 2.6) {
+      mat4 slMI = modelViewMatrix * instanceMatrix;
+      float d = min(slBodyD(slMI, 0.3), min(slBodyD(slMI, 0.9), slBodyD(slMI, 1.5)));
+      f = min(f, mix(slLens.w, 1.0, smoothstep(0.45, 0.75, d)));
+    }
+  }
+#endif
+  return f;
+}
 attribute vec4 slFrame;${look ? '\nattribute vec4 slLook;\nvarying vec4 vSlLook;\nvarying vec3 vSlLimb;' : ''}
 mat4 slBone(float i, float f) { int x = int(i) * 3, y = int(f);
   vec4 a = texelFetch(slAnim, ivec2(x, y), 0), b = texelFetch(slAnim, ivec2(x + 1, y), 0), c = texelFetch(slAnim, ivec2(x + 2, y), 0);
@@ -68911,7 +69010,8 @@ function draw(dt, t) {
     bodyState(o.id, o, t)
     background.acc('bodyState')
     m.visible = rigShown(o.id, o.dead)
-    ghost(m, o.prot || 0, lensChar(o))
+    const lensF = lensChar(o)
+    ghost(m, o.prot || 0, lensF)
     m.position.set(o.x, o.y, o.z)
     const C = GAME.participant(o.id, o.cid)
     o.ceil = o.anim === 4 && C.climb && !C.wallRun && ceilAbove(o.x, o.y, o.z, C.r, 0.1)
@@ -68938,7 +69038,7 @@ function draw(dt, t) {
     drawStruck(o.id, t)
     drawAura(o.id, o.anim || 0, dt)
     background.acc('effects')
-    drawHeld(o.id, (!sits.has(o.id) || armed) && o, t)
+    drawHeld(o.id, (!sits.has(o.id) || armed) && o, t, null, lensF)
     background.acc('held')
     bodyDraw(o.id, o, t, dt)
     background.acc('bodyDraw')
@@ -69026,6 +69126,12 @@ function draw(dt, t) {
   background.sec('aim')
   moveCameraFade(me, cam)
   lensView.r = cam.ray ? { x: cam.ray.x, y: cam.ray.y, z: cam.ray.z, aim: cam.ray.aim } : null; lensView.me = me; lensView.mine = seatOf(me)?.[0]?.id ?? me.ride?.[0]
+  if (cam.ray && !fpView && !(me.dead > 0)) {
+    camera.updateMatrixWorld()
+    slLensV.set(me.x, me.y + me.h * 0.55, me.z).applyMatrix4(camera.matrixWorldInverse)
+    slLensU.value.set(slLensV.x, slLensV.y, slLensV.z, lensView.cap[settings.look] ?? 0.3)
+    slLensFU.value.set(me.x, me.y - me.h - me.r + 0.3, me.z).applyMatrix4(camera.matrixWorldInverse)
+  } else slLensU.value.w = 1
   meMesh.visible = meMesh.visible && !cam.hideSelf && cam.fade > 0.001
   if (!meSoftWarm.has(meMesh) && !landingBusy() && !startingGame) { meSoftWarm.add(meMesh)
     try { ghost(meMesh, 0, 0.5, true); renderer.compileAsync(meMesh, camera, scene).catch(() => { failN[188]++ }) } catch (e) { failN[190]++ } }
