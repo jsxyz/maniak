@@ -32541,6 +32541,45 @@ function* warmSceneSteps(name, roots = null) {
     }
   }
 }
+const FIRST_DRAW = { layer: 31, frameMs: 3 }
+function* lookFirstDrawSteps(name) {
+  const R = realState, target = name === 'realistic' ? R?.t?.hdr || null : name === 'ink' ? inkPost?.target || null : null
+  if (renderHeadless || !renderer || !camera || !rawRender || !target || softGL()) return
+  background.mark('first draws ' + name)
+  const passes = [[target, false]]
+  if (name === 'ink' && inkPost?.separateNormals && inkPost.normalTarget) passes.push([inkPost.normalTarget, true])
+  const seen = new Set(), list = []
+  scene.traverseVisible(o => {
+    if (!o.isMesh || !o.material || Array.isArray(o.material)) return
+    const g = o.geometry, key = o.material.uuid + '/' + [o.type, !!o.isInstancedMesh, !!o.instanceColor, o.receiveShadow, g?.attributes.color?.itemSize, !!g?.attributes.skinIndex, g?.morphAttributes.position?.length || 0, !!g?.attributes.tangent, !!g?.attributes.uv, !!g?.attributes.uv1, !!g?.attributes.normal, o.fxKind || '', o.fxSolid ? 1 : 0].join('/')
+    if (!seen.has(key)) { seen.add(key); list.push(o) }
+  })
+  const gl = renderer.getContext(), L = FIRST_DRAW.layer, box = new THREE.Vector4()
+  let t0 = realNow()
+  for (const o of list) {
+    if (!o.parent || !o.visible || !o.material) continue
+    while (graphics.state === 'lost' || gl.isContextLost()) yield 'frame'
+    const lights = sceneLights(scene).filter(l => l.layers.test(camera.layers))
+    for (const [tg, normal] of passes) {
+      const undo = warmSetup(name, tg, R, normal, false)(o) || (() => {})
+      const sm = renderer.shadowMap, auto = sm.autoUpdate, need = sm.needsUpdate, culls = o.frustumCulled, mask = camera.layers.mask, own = o.layers.mask
+      const lightMasks = lights.map(l => l.layers.mask), before = scene.onBeforeRender, cut = tg.scissorTest
+      box.copy(tg.scissor)
+      try {
+        sm.autoUpdate = false; sm.needsUpdate = false; o.frustumCulled = false; scene.onBeforeRender = () => {}
+        o.layers.enable(L); for (const l of lights) l.layers.enable(L); camera.layers.set(L)
+        tg.scissorTest = true; tg.scissor.set(0, 0, 1, 1); renderer.setRenderTarget(tg)
+        rawRender(scene, camera)
+        gl.getError()
+      } finally {
+        camera.layers.mask = mask; o.layers.mask = own; lights.forEach((l, i) => { l.layers.mask = lightMasks[i] })
+        scene.onBeforeRender = before; o.frustumCulled = culls; sm.autoUpdate = auto; sm.needsUpdate = need
+        tg.scissorTest = cut; tg.scissor.copy(box); undo()
+      }
+    }
+    if (realNow() - t0 > FIRST_DRAW.frameMs) { yield 'frame'; t0 = realNow() }
+  }
+}
 function* inkPrepSteps(w, h) {
   const outlines = settings.quality !== 'low', field = outlines && (IS_TOUCH || settings.quality === 'medium')
   const D = outlines ? inkDisplaySize(renderer.getSize(new THREE.Vector2())) : null, dw = outlines ? D.x : w, dh = outlines ? D.y : h
@@ -32689,6 +32728,8 @@ function requestLook(name) {
       const faceStyle = name === 'ink' || name === 'realistic' ? name : 'plain'
       if (faceStyle !== FAUST_FACE_STYLE) { FAUST_FACE_STYLE = faceStyle; yield* faustEyesUploadSteps(++faustPosterSeq) }
       yield* warmSceneSteps(name)
+      if (lookPending !== pending || lookKey(name) !== key) return
+      yield* lookFirstDrawSteps(name)
       if (lookPending !== pending || lookKey(name) !== key) return
       const previous = activeLook
       activeLook = name; inkUniforms.inkEnabled.value = name === 'ink'
@@ -35884,7 +35925,7 @@ function pageResumed() {
   GAME.audio.apply()
 }
 const COMPILE_WAIT_MS = 30000, COMPILE_PROBE_MS = 8000, compileSignal = { epoch: -1, seen: false, broken: false, cuts: 0 }
-const PROGRAM_WAIT = { wait: true }, PROGRAM_WAIT_MS = 1500, QUIET_FRAME_MS = 40, QUIET_CAP_MS = 250
+const PROGRAM_WAIT = { wait: true }, PROGRAM_WAIT_MS = 1500, PROGRAM_WAIT_MAX_MS = 30000, QUIET_FRAME_MS = 40, QUIET_CAP_MS = 250
 let programGate = false, gateHits = 0, gateMat = null, gateObj = null
 const gateList = [], gateSeen = new WeakMap()
 const gateOk = (m, o) => {
@@ -35976,7 +36017,7 @@ function initGraphicsLifecycle() {
         const now = realNow()
         let g = gateSeen.get(program)
         if (!g) { g = { t0: now, f0: renderer.info.render.frame, f1: 0, skips: 0, ms: 0, late: false, who: gateName(gateMat, gateObj) }; gateSeen.set(program, g); if (gateList.length < 400) gateList.push(g) }
-        if (now - g.t0 < PROGRAM_WAIT_MS) { g.skips++; g.f1 = renderer.info.render.frame; g.ms = now - g.t0; gateHits++; throw PROGRAM_WAIT }
+        if (now - g.t0 < (compileSignal.broken ? PROGRAM_WAIT_MS : PROGRAM_WAIT_MAX_MS)) { g.skips++; g.f1 = renderer.info.render.frame; g.ms = now - g.t0; gateHits++; throw PROGRAM_WAIT }
         g.late = true
       }
       return get(program, name)
