@@ -4547,17 +4547,24 @@ const faustBoxingMemo = new Map()
 function faustBoxingCell(seed, S = 20) {
   const key = (seed >>> 0) + ':' + S
   if (faustBoxingMemo.has(key)) return faustBoxingMemo.get(key).cell
-  const rail = faustRail(seed, S), ind = faustIndustry(seed)
-  let cell = null, best = Infinity
+  const rail = faustRail(seed, S), ind = faustIndustry(seed), net = faustNet(seed, S)
+  let cell = null, best = Infinity, fallback = null, fbest = Infinity
   for (let ci = 0; ci < S; ci++) for (let cj = 0; cj < S; cj++) {
     const gx = ci - S / 2, gz = cj - S / 2, c = faustCell(seed, gx, gz)
     if (c.district !== 'industrial' || c.plaza || c.diagonal || (gx + 2) % 4 === 0 && (gz + 2) % 4 === 0) continue
     if (Array.from({ length: 16 }, (_, k) => k).some(k => faustClubAt(seed, gx, gz, k))) continue
     const role = ind.shapes[c.industry]?.id
     if (role === 'yard' || role === 'marsh' || role === 'scrap' || rail.byCell.has(faustKey(ci, cj)) || faustChanCell(seed, S, gx, gz)) continue
+    const NC = net.lots(gx, gz)
+    if (NC.g.kind === 'prison' || NC.g.kind === 'park' || !NC.slots.length) continue
+    const valid = NC.slots.filter(sl => !sl.prison && !(Math.abs(sl.x) < 48 && sl.z > 192 && sl.z < 720 || rail.lots.has(faustKey(sl.x, sl.z))))
+    if (!valid.length) continue
+    const room = valid[0].hw >= 11 && valid[0].hd >= 13
     const h = cityHash(faustMix(seed ^ 0x626f7869, gx, gz))
-    if (h < best) { best = h; cell = { ci, cj } }
+    if (room) { if (h < best) { best = h; cell = { ci, cj } } }
+    else if (h < fbest) { fbest = h; fallback = { ci, cj } }
   }
+  cell ||= fallback
   faustBoxingMemo.set(key, { cell, at: null })
   return cell
 }
@@ -5992,12 +5999,16 @@ function faustPlan(seed, ci, cj, S = 20) {
     const lot = { x, z, w, d, height: H, gothic, district: cath ? 'civic' : style, stop, tint, mass, skyMass, seed: faustMix(seed, gx * 4 + (i & 3) + (i >> 2) * 100003, gz), slot: i, tile: [sl.b[0] - 1.2, sl.b[1] - 1.2, sl.b[2] + 1.2, sl.b[3] + 1.2], ...al && { alley: { side: i & 1 ? -1 : 1, half: inCm(al.G / 2) } } }
     if (landmark && !stop && (landmark !== 'cathedral' || cath)) lot.landmark = landmark
     if (store && !stop && !lot.landmark) lot.landmark = 'store'
-    if (!isClub && !lot.landmark && !boxDone && boxCell && boxCell.ci === ci && boxCell.cj === cj) {
+    if (!sl.prison && !isClub && !lot.landmark && !boxDone && boxCell && boxCell.ci === ci && boxCell.cj === cj) {
       boxDone = true
       const dx = x - 0.6 * w, r = v => Math.round(v * 100) / 100, hs = faustClubHash(seed, gx, gz, i) >>> 8, al = lot.alley
+      if (style === 'industrial' && mass[2]) {
+        mass[2].cx = r(Math.max(x - w + 4.2, x + w - 4.2))
+        mass[2].cz = r(Math.min(z + d - 6.2, z - d + 6.2))
+      }
       lot.venue = 'boxing'; lot.landmark = 'boxing'
       lot.boxing = { name: hs % 3, door: [r(dx), r(z + d)], bouncer: [r(dx + 1.7), r(z + d + 0.9)], queue: [1, 2, 3].map(k => [r(dx + 1.7 + k * 0.9), r(z + d + 0.9)]),
-        back: al ? [r(x + al.side * w), r(z + (hs >>> 5 & 1 ? 1 : -1) * 0.45 * d)] : [r(x + (hs >>> 5 & 1 ? 1 : -1) * 0.45 * w), r(z - d)], backOut: al ? [al.side, 0] : [0, -1] }
+        back: al ? [r(x + al.side * w), r(z + (al.side > 0 ? 0.45 : (hs >>> 5 & 1 ? 1 : -1) * 0.45) * d)] : [r(x - 0.45 * w), r(z - d)], backOut: al ? [al.side, 0] : [0, -1] }
     }
     if (isClub && !lot.landmark) {
       const dx = style === 'industrial' ? x - 0.6 * w : x, r = v => Math.round(v * 100) / 100, hs = faustClubHash(seed, gx, gz, i) >>> 8, al = lot.alley
@@ -7096,9 +7107,28 @@ function faustStorey(B, k) {
     return side === 0 ? { x: along, y: py, z: R.z0 + 0.01, w, h, face: 16, p } : side === 1 ? { x: along, y: py, z: R.z1 - 0.01, w, h, face: 32, p }
       : side === 2 ? { x: R.x0 + 0.01, y: py, z: along, w, h, face: 1, p } : { x: R.x1 - 0.01, y: py, z: along, w, h, face: 2, p }
   }
+  function boxingCenter() {
+    const hc = 3.2, wallPad = 2.0, frontPad = 6.2
+    const xLo = R.x0 + hc + wallPad, xHi = R.x1 - hc - wallPad
+    const zLo = R.z0 + hc + wallPad, zHi = R.z1 - hc - frontPad
+    const midX = (R.x0 + R.x1) / 2
+    const baseCx = xLo <= xHi ? Math.min(Math.max(midX, xLo), xHi) : midX
+    const baseCz = zLo <= zHi ? Math.min(Math.max(R.z1 - 13, zLo), zHi) : (R.z0 + R.z1) / 2
+    const coreGap = (px, pz) => Math.hypot(Math.max(0, C.x0 - (px + hc), (px - hc) - C.x1), Math.max(0, C.z0 - (pz + hc), (pz - hc) - C.z1))
+    if (coreGap(baseCx, baseCz) >= 3.0) return [inCm(baseCx), inCm(baseCz)]
+    let best = [baseCx, baseCz], bestScore = coreGap(baseCx, baseCz)
+    const candsX = xLo <= xHi ? [baseCx, xLo, (xLo + baseCx) / 2, (baseCx + xHi) / 2, xHi] : [baseCx]
+    const candsZ = zLo <= zHi ? [baseCz, zHi, (baseCz + zHi) / 2, zLo, (zLo + baseCz) / 2] : [baseCz]
+    for (const px of candsX) for (const pz of candsZ) {
+      const g = coreGap(px, pz), score = Math.min(g, 3.6) - Math.hypot(px - baseCx, pz - baseCz) * 0.02
+      if (score > bestScore) { bestScore = score; best = [px, pz] }
+    }
+    return [inCm(best[0]), inCm(best[1])]
+  }
   function fitBoxing() {
     const dr = B.door, fy = y + 0.06, hc = 3.2, hr = 3.0
-    const cx = (R.x0 + R.x1) / 2, cz = R.z1 - 13, top = fy + 0.14, rf = { r: ring }
+    const [cx, cz] = boxingCenter(), top = fy + 0.14, rf = { r: ring }
+    const boxFree = (x0, x1, z0, z1, pad = 0.5) => x0 >= R.x0 + 0.3 && x1 <= R.x1 - 0.3 && z0 >= R.z0 + 0.3 && z1 <= R.z1 - 0.3 && !(x0 < C.x1 + pad && x1 > C.x0 - pad && z0 < C.z1 + pad + 0.8 && z1 > C.z0 - pad)
     const col = (x0, x1, y0, y1, z0, z1, t, o) => box(x0, x1, y0, y1, z0, z1, t, { c: 1, ...o })
     col(cx - hc, cx + hc, fy, top, cz - hc, cz + hc, 0x5f5a4c, { f: 63 ^ 8, ...rf })
     box(cx - 3.0, cx - 2.0, top, top + 0.015, cz - 3.0, cz - 2.0, 0x2a4a8a, { f: 4, ...rf }); box(cx + 2.0, cx + 3.0, top, top + 0.015, cz + 2.0, cz + 3.0, 0x9a2a24, { f: 4, ...rf })
@@ -7117,10 +7147,13 @@ function faustStorey(B, k) {
     for (const [lx, lz] of [[cx - 1.7, cz - 1.7], [cx + 1.7, cz - 1.7], [cx - 1.7, cz + 1.7], [cx + 1.7, cz + 1.7]]) panel(lx, lz, 0.4, 1.1)
     for (const [lx, lz] of [[cx - 3.5, cz - 8.4], [cx + 3.5, cz - 8.4], [cx, cz - 11.5]]) panel(lx, lz, 0.3, 1.0)
     const zb = cz - 5.6, tw0 = cx - 3.9, tw1 = cx + 3.9
-    col(tw0, tw1, fy, fy + 0.9, zb, zb + 0.8, IN_TINT.woodLight, { f: 63 ^ 8, ...rf }); col(tw0, tw1, fy, fy + 0.45, zb + 0.8, zb + 1.6, IN_TINT.wood, { f: 63 ^ 8, ...rf })
-    for (const sx of [-2.7, -0.9, 0.9, 2.7]) spots.push({ kind: 'seat', x: cx + sx, y: fy + 0.9, z: zb + 0.4, face: [0, 1] })
-    for (const sx of [-1.8, 0, 1.8]) spots.push({ kind: 'seat', x: cx + sx, y: fy + 0.45, z: zb + 1.2, face: [0, 1] })
-    for (const [sx, sz, f] of [[-4.2, -1.2, [1, 0]], [-4.2, 1.2, [1, 0]], [4.2, -1.2, [-1, 0]], [4.2, 1.2, [-1, 0]], [-2.0, 4.3, [0, -1]], [2.0, 4.3, [0, -1]]]) spots.push({ kind: 'stand', x: cx + sx, y: fy, z: cz + sz, face: f })
+    if (boxFree(tw0, tw1, zb, zb + 1.6, 0.6)) {
+      col(tw0, tw1, fy, fy + 0.9, zb, zb + 0.8, IN_TINT.woodLight, { f: 63 ^ 8, ...rf }); col(tw0, tw1, fy, fy + 0.45, zb + 0.8, zb + 1.6, IN_TINT.wood, { f: 63 ^ 8, ...rf })
+      for (const sx of [-2.7, -0.9, 0.9, 2.7]) spots.push({ kind: 'seat', x: cx + sx, y: fy + 0.9, z: zb + 0.4, face: [0, 1] })
+      for (const sx of [-1.8, 0, 1.8]) spots.push({ kind: 'seat', x: cx + sx, y: fy + 0.45, z: zb + 1.2, face: [0, 1] })
+    }
+    for (const [sx, sz, f] of [[-4.2, -1.2, [1, 0]], [-4.2, 1.2, [1, 0]], [4.2, -1.2, [-1, 0]], [4.2, 1.2, [-1, 0]], [-2.0, 4.3, [0, -1]], [2.0, 4.3, [0, -1]]])
+      if (boxFree(cx + sx - 0.4, cx + sx + 0.4, cz + sz - 0.4, cz + sz + 0.4, 0.4)) spots.push({ kind: 'stand', x: cx + sx, y: fy, z: cz + sz, face: f })
     spots.push({ kind: 'corner', x: cx - 2.2, y: top, z: cz - 2.2, face: [1, 1] }, { kind: 'corner', x: cx + 2.2, y: top, z: cz + 2.2, face: [-1, -1] },
       { kind: 'wait', x: cx - 1.5, y: fy, z: cz - 3.6, face: [0, 1] }, { kind: 'wait', x: cx + 1.5, y: fy, z: cz - 3.6, face: [0, 1] },
       { kind: 'referee', x: cx, y: top, z: cz + 0.8, face: [0, -1] })
@@ -7135,10 +7168,10 @@ function faustStorey(B, k) {
     spots.push({ kind: 'counter', x: (kx0 + kx1) / 2, y: fy, z: kz - 1.0, face: [0, -1] })
     light((kx0 + kx1) / 2, y + 3.0, kz - 1.5, ring, 0.9, B.atrium ? 0xa9bfcc : 0xffb878); light(dr.x, y + 3.1, kz - 2.0, ring, 0.8, B.atrium ? 0xa9bfcc : 0xffc880)
     spots.push({ kind: 'bouncer', x: dr.x + 0.9, y: fy, z: kz - 1.0, face: [0, 1] }, { kind: 'bouncer', x: dr.x - 0.9, y: fy, z: kz - 1.0, face: [0, 1] })
-    for (const [bx, bz] of [[cx - 5.2, cz - 4.4], [cx + 5.2, cz - 4.4]]) {
+    for (const [bx, bz] of [[cx - 5.2, cz - 4.4], [cx + 5.2, cz - 4.4]]) if (boxFree(bx - 0.3, bx + 0.3, bz - 0.3, bz + 0.3, 0.5)) {
       col(bx - 0.28, bx + 0.28, fy, fy + 0.9, bz - 0.28, bz + 0.28, IN_TINT.steel, { m: 1, ...rf }); box(bx - 0.08, bx + 0.08, fy + 0.9, fy + 0.94, bz - 0.08, bz + 0.08, 0xff7a30, { m: 2, ...rf }); light(bx, fy + 1.2, bz, ring, 0.35, 0xff7a30)
     }
-    for (const [qx, qz] of [[cx - 5.6, cz + 1.0], [cx - 5.6, cz + 2.0]]) col(qx - 0.3, qx + 0.3, fy, fy + 0.5, qz - 0.3, qz + 0.3, IN_TINT.crate, { ...rf })
+    for (const [qx, qz] of [[cx - 5.6, cz + 1.0], [cx - 5.6, cz + 2.0]]) if (boxFree(qx - 0.35, qx + 0.35, qz - 0.35, qz + 0.35, 0.5)) col(qx - 0.3, qx + 0.3, fy, fy + 0.5, qz - 0.3, qz + 0.3, IN_TINT.crate, { ...rf })
     posters.push({ x: dr.x - 2.5, y: fy + 1.9, z: R.z1 - 0.01, w: 0.8, h: 1.1, face: 32, p: 'poster' })
     const faustBoxDress = () => {
       const band = [0x3b2a22, 0x2c2420], steel = 0x5d656b
@@ -7227,7 +7260,7 @@ function faustStorey(B, k) {
     enter(ring)
     const fy = y + (k === 0 ? 0.06 : 0)
     const ax = Math.min(Math.max(B.door.x, R.x0 + 2.2), R.x1 - 2.2), cz0 = C.z1 + 0.2, cz1 = C.z1 + 2.6
-    const bxBack = R.z1 - 20, rows = [], main = [], lane = side => wins.some(q => q.face === side) ? 1.4 : 0.6
+    const bxBack = kind === 'boxing' ? Math.min(R.z1 - 20, boxingCenter()[1] - 6.8) : R.z1 - 20, rows = [], main = [], lane = side => wins.some(q => q.face === side) ? 1.4 : 0.6
     for (let rz = R.z0 + Math.max(1.2, lane(1)); rz + 1.1 < R.z1 - Math.max(1.2, lane(0)); rz += 3.3) rows.push(rz)
     for (const rz of kind === 'boxing' ? rows.filter(q => q + 1.1 < bxBack - 0.6) : rows) {
       const z0 = rz, z1 = rz + 1.1
