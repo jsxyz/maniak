@@ -10679,9 +10679,9 @@ function faustRingsFrame() {
 }
 function* faustRingWarm(kinds, real, set) {
   if (renderHeadless || !renderer?.compileAsync || !scene || !camera) return
-  const name = activeLook || 'plain'
-  if (name === 'ink') return
-  const R = realState, out = name === 'realistic' ? R?.t?.hdr || null : null, probe = new THREE.Group()
+  const targets = [activeLook || 'plain']
+  if (lookPending?.name && !targets.includes(lookPending.name)) targets.push(lookPending.name)
+  const R = realState, probe = new THREE.Group()
   for (const k of kinds) {
     const t = set[k]; if (!t) continue
     const p = new THREE.InstancedMesh(t.geometry, real(k), 1)
@@ -10695,7 +10695,11 @@ function* faustRingWarm(kinds, real, set) {
   }
   probe.traverse(n => { n.visible = true })
   inkPrepare(probe)
-  yield* compileObjects(probe, camera, scene, warmSetup(name, out, R))
+  for (const name of targets) {
+    const out = name === 'realistic' ? R?.t?.hdr || null : name === 'ink' ? inkPost?.target || null : null
+    if (name !== 'plain' && !out) continue
+    yield* compileObjects(probe, camera, scene, warmSetup(name, out, R))
+  }
 }
 function faustRingsTick(points) {
   const F = faustState
@@ -19071,7 +19075,9 @@ function* sceneNodes(root) {
 function* uploadTextures(root, preNodes = null) {
   const seen = new Set(), textures = [], mats = new Set()
   const nodes = preNodes || (yield* sceneNodes(root))
+  let t0 = realNow(), ni = 0
   for (const o of nodes) {
+    if ((++ni & 255) === 0 && realNow() - t0 > 2) { yield; t0 = realNow() }
     if (!o.material) continue
     for (const m of Array.isArray(o.material) ? o.material : [o.material]) if (m && !mats.has(m)) {
       mats.add(m)
@@ -19112,7 +19118,7 @@ function* compileObjects(root, cam = camera, target = scene, setup = null, lit =
     const visit = o.traverse, undo = setup?.(o) || (() => {})
     try {
       const rt = renderer.getRenderTarget(), mats = Array.isArray(o.material) ? o.material : [o.material]
-      const state = [mats.map(warmMatSig).join(','), kind, rt ? rt.texture.type + ':' + rt.texture.colorSpace + ':' + rt.samples + ':' + (rt.count || 1) : 'screen',
+      const state = [mats.map(warmMatSig).join(','), kind, rt ? rt.texture.type + ':' + rt.texture.colorSpace + ':' + rt.samples + ':' + (rt.textures ? rt.textures.length : 1) : 'screen',
         renderer.toneMapping, target.fog ? (target.fog.isFogExp2 ? 'exp2' : 'fog') : '0', target.environment?.uuid, lights.length, renderer.shadowMap.enabled, graphics.lost].join('|')
       if (!warmedPrograms.has(state)) {
         warmedPrograms.add(state)
@@ -19128,8 +19134,7 @@ function* compileObjects(root, cam = camera, target = scene, setup = null, lit =
       if (ownWalk) target.traverseVisible = walk; else delete target.traverseVisible
       undo()
     }
-    const lastMs = background.frames(1)[0]?.ms || 0
-    const maxBatch = startingGame ? 4 : heavy || lastMs >= QUIET_FRAME_MS ? 1 : 4
+    const maxBatch = startingGame ? 4 : 1
     if (made && !softGL() && made >= maxBatch || realNow() - t0 > 2.5) {
       if (batch.length) yield Promise.all(batch)
       if (made && !startingGame && (background.frames(1)[0]?.ms || 0) >= QUIET_FRAME_MS) yield* quietFrames()
@@ -28022,7 +28027,7 @@ function buildScenery(boxes, unit = ARENA / 72) {
   return K.root
 }
 
-let lookPending = null, lookPreparedKey = '', lookSerial = 0, warmDepth = null, inkWarmNormal = null, inkWarmTarget = null, warmShadowTarget = null, interiorProbe = null, mcWarmProbes = null, dsProbe = null, dsProbeState = null
+let lookPending = null, lookPreparedKey = '', lookSerial = 0, warmDepth = null, inkWarmNormal = null, inkWarmTarget = null, warmShadowTarget = null, interiorProbe = null, mcWarmProbes = null, dsProbe = null, dsProbeState = null, ringProbe = null, ringProbeState = null
 const DEPTH_SIDE = { [THREE.FrontSide]: THREE.BackSide, [THREE.BackSide]: THREE.FrontSide, [THREE.DoubleSide]: THREE.DoubleSide }
 let rigProbe = null, rigProbeSig = ''
 function rigWarmProbe(only) {
@@ -28171,6 +28176,8 @@ function warmSetup(name, target, R, normal = false, sky = false) {
         if (m === undefined) R.swaps.set(orig, m = realSwapFor(R, orig, o))
         if (m && m !== 'beam') {
           if (m === R.mats.facade || m === R.mats.ornament) realBoxes(o.geometry)
+          if (m === R.mats.ornament && o.userData.feat && o.geometry?.attributes.position && !o.geometry.attributes.faustLayer)
+            o.geometry.setAttribute('faustLayer', new THREE.BufferAttribute(new Float32Array(o.geometry.attributes.position.count).fill(-2), 1))
           put(o, 'material', m)
           if (!sky) inkPrepare({ traverse: fn => fn(o) })
         }
@@ -28229,22 +28236,57 @@ function* realBoxesWarm(root, preNodes = null) {
     yield* geometryWarm(root, [o], addBytes)
   }
 }
+function ringWarmProbe() {
+  const F = faustState
+  if (renderHeadless || serving || !LV?.faust || !F?.materials) return null
+  if (ringProbe && ringProbeState === F) return ringProbe
+  ringProbeState = F
+  const S = F.ringShapes ||= faustRingShapes(), grp = ringProbe = new THREE.Group()
+  grp.name = 'ring probe'
+  const add = (g, mat, rs = false, ic = true) => {
+    const m = new THREE.InstancedMesh(g, mat, 1)
+    if (ic) m.instanceColor = new THREE.InstancedBufferAttribute(new Float32Array(3), 3)
+    m.castShadow = false; m.receiveShadow = rs; m.frustumCulled = false; grp.add(m)
+  }
+  add(faustSurfaceGeometry(S.flat, 1), faustSurfaceMaterial(F, 'flat'), true)
+  add(faustSurfaceGeometry(S.body, 1), faustSurfaceMaterial(F, 'body'), false)
+  add(faustSurfaceGeometry(S.pane, 1), faustSurfaceMaterial(F, 'pane'), false)
+  add(S.light, faustGlowMaterial(F), false)
+  add(S.crown, faustFoliageMaterial(F), false)
+  add(S.body, F.materials.stone, false)
+  add(S.far, F.materials.far, false, true)
+  add(S.far, F.materials.far, false, false)
+  return grp
+}
+function* inkPrepareSteps(nodes, inSky) {
+  let t0 = realNow(), n = 0
+  for (const o of nodes) {
+    if (o.material) {
+      const ms = Array.isArray(o.material) ? o.material : (inkOne[0] = o.material, inkOne)
+      let need = false
+      for (let i = 0; i < ms.length; i++) if (ms[i] && !inkPatched.has(ms[i])) { need = true; break }
+      if (need) inkPrepare({ traverse: fn => fn(o) }, inSky)
+    }
+    if ((++n & 255) === 0 && realNow() - t0 > 2) { yield; t0 = realNow() }
+  }
+}
 function* warmSceneSteps(name, roots = null) {
   if (renderHeadless || !renderer || !camera || !scene.fog) return
-  const all = roots || [interiorWarmProbe(), dsWarmProbe(), scene, faustState?.skyScene, fxWarmed, rigWarmProbe(), ...(periodFleet?.warmRoots || []), ...(mcWarmProbes || []), slBabyWarmProbe || slBabyKit?.pool?.[0]?.o].filter(Boolean), R = realState
+  const all = roots || [interiorWarmProbe(), dsWarmProbe(), ringWarmProbe(), scene, faustState?.skyScene, faustState?.skyOccluder, fxWarmed, rigWarmProbe(), ...(periodFleet?.warmRoots || []), ...(mcWarmProbes || []), slBabyWarmProbe || slBabyKit?.pool?.[0]?.o].filter(Boolean), R = realState
   const target = name === 'realistic' ? R?.t?.hdr || null : name === 'ink' ? inkPost?.target || null : null
   for (const root of all) {
     const part = 'warm ' + name + ' ' + (root === scene ? 'scene' : root === faustState?.skyScene ? 'sky' : root.name || 'part')
+    const sky = root === faustState?.skyScene || !!root.userData?.skyWarm
     background.mark(part + ' upload')
     const nodes = yield* sceneNodes(root)
     if (name === 'realistic' && R?.env) yield* realBoxesWarm(root, nodes)
-    inkPrepare(root)
+    yield* inkPrepareSteps(nodes, sky)
     yield* uploadTextures(root, nodes)
     background.mark(part + ' compile')
-    const sky = root === faustState?.skyScene || !!root.userData?.skyWarm, cam = sky && faustState?.skyCamera ? faustState.skyCamera : camera, targetScene = sky && faustState?.skyScene ? faustState.skyScene : scene
+    const cam = sky && faustState?.skyCamera ? faustState.skyCamera : camera, targetScene = sky && faustState?.skyScene ? faustState.skyScene : scene
     yield* compileObjects(root, cam, targetScene, warmSetup(name, target, R, false, sky), null, nodes)
     if (name === 'ink' && inkPost?.separateNormals)
-      yield* compileObjects(root, cam, targetScene, warmSetup(name, inkPost.normalTarget, R, true), null, nodes)
+      yield* compileObjects(root, cam, targetScene, warmSetup(name, inkPost.normalTarget, R, true, sky), null, nodes)
     if (renderer.shadowMap.enabled) {
       background.mark(part + ' shadows')
       const shadows = nodes.filter(o => o.isMesh && o.castShadow)
@@ -28280,7 +28322,10 @@ function* inkPrepSteps(w, h) {
   const D = outlines ? inkDisplaySize(renderer.getSize(new THREE.Vector2())) : null, dw = outlines ? D.x : w, dh = outlines ? D.y : h
   const separate = outlines && !IS_TOUCH && settings.quality === 'high' && (w !== dw || h !== dh)
   const P = inkTarget(w, h, outlines, dw, dh, separate, field)
-  for (const t of new Set([P.target, P.aaTarget, P.normalTarget, P.lineTarget].filter(Boolean))) { renderer.initRenderTarget(t); yield 'frame' }
+  for (const t of new Set([P.target, P.aaTarget, P.aoTarget, P.normalTarget, P.lineTarget].filter(Boolean))) {
+    if (t.width * t.height >= 262144) for (let k = 0; k < 30 && !background.gate.open; k++) yield 'frame'
+    renderer.initRenderTarget(t); yield 'frame'
+  }
   const into = t => () => { const old = renderer.getRenderTarget(); renderer.setRenderTarget(t); return () => renderer.setRenderTarget(old) }
   for (const r of [P.aaScene, P.aoScene, P.scene, P.composeScene]) if (r) inkPrepare(r)
   yield* compileObjects(P.aaScene, P.camera, P.aaScene, into(P.outlines ? P.aaTarget : null))
@@ -28288,6 +28333,10 @@ function* inkPrepSteps(w, h) {
   if (P.outlines) yield* compileObjects(P.scene, P.camera, P.scene, into(P.field ? P.lineTarget : null))
   if (P.composeScene) yield* compileObjects(P.composeScene, P.camera, P.composeScene, into(null))
 }
+const realPostTarget = (k, T, tier) =>
+  k === 'ao' ? T.aoA : k === 'blur' ? T.aoB : k === 'ssr' ? T.ssrA : k === 'glossy' ? T.ssrB :
+  k === 'shafts' ? T.shaft : k === 'composite' ? T.comp : k === 'down' ? T.down[0] : k === 'up' ? T.up[0] :
+  k === 'final' ? (tier.msaa ? null : T.ldr) : k === 'fxaa' ? (tier.msaa ? undefined : null) : undefined
 function* realPrepSteps(w, h, ratio) {
   background.mark('real init')
   if (!realState) yield* realInitSteps()
@@ -28315,8 +28364,10 @@ function* realPrepSteps(w, h, ratio) {
   for (const t of T.all) { if (t.width * t.height >= 262144) for (let k = 0; k < 30 && !background.gate.open; k++) yield 'frame'; renderer.initRenderTarget(t); yield 'frame' }
   background.mark('real post')
   for (const [k, m] of Object.entries(R.pass)) {
+    const tg = realPostTarget(k, T, tier)
+    if (tg === undefined) continue
     R.quad.material = m
-    yield* compileObjects(R.quad, R.postCam, R.post, warmSetup('plain', k === 'fxaa' || k === 'final' && tier.msaa ? null : k === 'final' ? T.ldr : T.comp || T.hdr, R))
+    yield* compileObjects(R.quad, R.postCam, R.post, warmSetup('plain', tg, R))
   }
   background.mark('real dome')
   inkPrepare(R.dome)
@@ -28325,12 +28376,45 @@ function* realPrepSteps(w, h, ratio) {
 function* inkPostDrawOnce() {
   const P = inkPost
   if (renderHeadless || !renderer || !P || !rawRender || document.hidden) return
-  const old = { rt: renderer.getRenderTarget(), sc: renderer.getScissorTest(), box: renderer.getScissor(new THREE.Vector4()) }
-  for (const [sc, tg] of [[P.aaScene, P.aaTarget], [P.aoScene, P.aoTarget], [P.scene, P.field ? P.lineTarget : null], [P.composeScene, null]]) {
+  for (const [sc, tg] of [[P.aaScene, P.outlines ? P.aaTarget : null], [P.outlines ? P.aoScene : null, P.aoTarget], [P.outlines ? P.scene : null, P.field ? P.lineTarget : null], [P.composeScene, null]]) {
     if (!sc) continue
+    for (let k = 0; k < 30 && !background.gate.open; k++) yield 'frame'
+    const old = { rt: renderer.getRenderTarget(), sc: renderer.getScissorTest(), box: renderer.getScissor(new THREE.Vector4()), reset: renderer.info.autoReset, check: renderer.debug.checkShaderErrors }
+    const ri = renderer.info.render, keep = { calls: ri.calls, triangles: ri.triangles, points: ri.points, lines: ri.lines }
+    renderer.info.autoReset = false; if (phase === 'playing') renderer.debug.checkShaderErrors = false
     renderer.setRenderTarget(tg); renderer.setScissorTest(true); renderer.setScissor(0, 0, 1, 1)
-    try { rawRender(sc, P.camera) } catch (e) { frameFailed('ink post warm', e) }
-    renderer.setScissorTest(old.sc); renderer.setScissor(old.box); renderer.setRenderTarget(old.rt)
+    try { rawRender(sc, P.camera); background.gpu('cell') } catch (e) { frameFailed('ink post warm', e) }
+    finally { renderer.setScissorTest(old.sc); renderer.setScissor(old.box); renderer.setRenderTarget(old.rt); renderer.info.autoReset = old.reset; renderer.debug.checkShaderErrors = old.check; Object.assign(ri, keep) }
+    yield 'frame'
+  }
+}
+function* realPostDrawOnce() {
+  const R = realState, T = R?.t
+  if (renderHeadless || !renderer || !R || !T || !rawRender || document.hidden) return
+  const tier = realTier(), U = R.pass
+  for (const m of Object.values(U)) {
+    const u = m.uniforms; u.tDepth.value = T.hdr.depthTexture; u.uTexel.value.set(1 / T.w, 1 / T.h)
+    if (camera) { u.uProj.value.copy(camera.projectionMatrix); u.uProjInv.value.copy(camera.projectionMatrixInverse) }
+  }
+  U.ao.uniforms.uSamples.value = 1; U.blur.uniforms.tSrc.value = (T.aoA || T.hdr).texture; U.blur.uniforms.uStep.value.set(1 / T.hw, 0)
+  U.ssr.uniforms.tColor.value = T.hdr.texture; U.ssr.uniforms.uSteps.value = 1
+  U.glossy.uniforms.tColor.value = T.hdr.texture; U.glossy.uniforms.tSrc.value = (T.ssrA || T.hdr).texture
+  U.shafts.uniforms.uCones.value = 0; U.shafts.uniforms.uSamples.value = 1
+  U.composite.uniforms.tColor.value = T.hdr.texture; U.composite.uniforms.tAO.value = T.aoA?.texture || null; U.composite.uniforms.tSSR.value = T.ssrA?.texture || null; U.composite.uniforms.tShaft.value = T.shaft?.texture || null
+  U.down.uniforms.tSrc.value = (T.comp || T.hdr).texture; U.down.uniforms.uSrcTexel.value.set(1 / T.w, 1 / T.h); U.down.uniforms.uFirst.value = 1
+  if (T.down[0]) { U.up.uniforms.tSrc.value = T.down[0].texture; U.up.uniforms.tLow.value = (T.down[1] || T.down[0]).texture; U.up.uniforms.uLowTexel.value.set(1 / T.down[0].width, 1 / T.down[0].height) }
+  U.final.uniforms.tColor.value = (T.comp || T.hdr).texture; U.final.uniforms.tBloom.value = (T.up[0] || T.down[0] || T.hdr).texture
+  if (T.ldr) U.fxaa.uniforms.tColor.value = T.ldr.texture
+  for (const [k, m] of Object.entries(U)) {
+    const tg = realPostTarget(k, T, tier)
+    if (tg === undefined) continue
+    for (let j = 0; j < 30 && !background.gate.open; j++) yield 'frame'
+    const old = { rt: renderer.getRenderTarget(), sc: renderer.getScissorTest(), box: renderer.getScissor(new THREE.Vector4()), ac: renderer.autoClear, reset: renderer.info.autoReset, check: renderer.debug.checkShaderErrors }
+    const ri = renderer.info.render, keep = { calls: ri.calls, triangles: ri.triangles, points: ri.points, lines: ri.lines }
+    R.quad.material = m; renderer.autoClear = false; renderer.info.autoReset = false; if (phase === 'playing') renderer.debug.checkShaderErrors = false
+    renderer.setRenderTarget(tg); renderer.setScissorTest(true); renderer.setScissor(0, 0, 1, 1)
+    try { rawRender(R.post, R.postCam); background.gpu('cell') } catch (e) { frameFailed('real post warm', e) }
+    finally { renderer.setScissorTest(old.sc); renderer.setScissor(old.box); renderer.setRenderTarget(old.rt); renderer.autoClear = old.ac; renderer.info.autoReset = old.reset; renderer.debug.checkShaderErrors = old.check; Object.assign(ri, keep) }
     yield 'frame'
   }
 }
@@ -28377,6 +28461,8 @@ function requestLook(name) {
       else if (name === 'ink') yield* inkPrepSteps(w, h)
       yield* warmSceneSteps(name)
       if (name === 'ink' && inkPost) yield* inkPostDrawOnce()
+      else if (name === 'realistic' && realState?.t) yield* realPostDrawOnce()
+      if (name !== 'plain') yield* warmSceneSteps(name)
       if (lookPending !== pending || lookKey(name) !== key) return
       const previous = activeLook
       activeLook = name; inkUniforms.inkEnabled.value = name === 'ink'
@@ -30132,7 +30218,7 @@ function pageResumed() {
   if (renderer?.getContext().isContextLost()) graphicsLost()
   GAME.audio.apply()
 }
-const COMPILE_WAIT_MS = 2000, compileSignal = { epoch: -1, seen: false, broken: false, cuts: 0 }
+const COMPILE_WAIT_MS = 30000, COMPILE_PROBE_MS = 8000, compileSignal = { epoch: -1, seen: false, broken: false, cuts: 0 }
 const PROGRAM_WAIT = { wait: true }, PROGRAM_WAIT_MS = 1500, QUIET_FRAME_MS = 40, QUIET_CAP_MS = 250
 let programGate = false, gateHits = 0, gateMat = null, gateObj = null
 const gateList = [], gateSeen = new WeakMap()
@@ -30168,7 +30254,22 @@ function compileForContext(root, cam, target) {
   catch (e) { if (gl.isContextLost()) { const p = Promise.resolve(root); p.ready = true; return p } return Promise.reject(e) }
   if (!pending.length) { const p = Promise.resolve(root); p.ready = true; return p }
   return new Promise((resolve, reject) => {
-    const until = realNow() + COMPILE_WAIT_MS, count = pending.length
+    const t0 = realNow(), count = pending.length, toReflect = []
+    const reflectStep = () => {
+      if (epoch !== graphics.lost || gl.isContextLost()) { resolve(root); return }
+      const rt0 = realNow(), prevCheck = renderer.debug.checkShaderErrors
+      if (phase === 'playing') renderer.debug.checkShaderErrors = false
+      try {
+        while (toReflect.length) {
+          const prog = toReflect.shift()
+          if (prog?.program) { prog.getUniforms(); prog.getAttributes() }
+          if (realNow() - rt0 >= 2) break
+        }
+      } catch (e) { if (!gl.isContextLost()) { reject(e); return } }
+      finally { renderer.debug.checkShaderErrors = prevCheck }
+      if (toReflect.length) setTimeout(reflectStep, 16)
+      else resolve(root)
+    }
     const poll = () => {
       if (epoch !== graphics.lost || gl.isContextLost()) { resolve(root); return }
       try {
@@ -30176,19 +30277,19 @@ function compileForContext(root, cam, target) {
         for (let i = 0; i < pending.length; i++) {
           const pair = pending[i], m = pair[0], program = pair[1]
           if (!program || renderer.properties.get(m).programs?.get(program.cacheKey) !== program) continue
-          if (program.isReady()) { readyPrograms.add(program); continue }
+          if (program.isReady()) { readyPrograms.add(program); toReflect.push(program); continue }
           next.push(pair)
         }
         pending = next
         if (pending.length < count) compileSignal.seen = true
-        if (!pending.length) resolve(root)
-        else if (compileSignal.broken || realNow() > until + (compileSignal.seen ? 0 : 6000)) {
+        if (!pending.length) reflectStep()
+        else if (compileSignal.broken || realNow() - t0 > (compileSignal.seen ? COMPILE_WAIT_MS : COMPILE_PROBE_MS)) {
           compileSignal.cuts += pending.length; if (!compileSignal.seen) compileSignal.broken = true
           resolve(root)
-        } else setTimeout(poll, 8)
+        } else setTimeout(poll, 16)
       } catch (e) { reject(e) }
     }
-    setTimeout(poll, 8)
+    setTimeout(poll, 16)
   })
 }
 function initGraphicsLifecycle() {
