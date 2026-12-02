@@ -9086,7 +9086,7 @@ function faustRoadsFrame() {
       else { const bytes = geometryBytes(rm); while (!background.uploadSlot(bytes)) yield 'frame' }
       v.mesh = rm; worldGroup.add(rm); still(rm)
       } finally { if (!v.mesh) g.dispose() }
-    }, { valid: () => faustState === F && F.roadLooks === V && V.get(k) === v }).catch(e => frameFailed('roads', e))
+    }, { stream: true, valid: () => faustState === F && F.roadLooks === V && V.get(k) === v }).catch(e => frameFailed('roads', e))
   }
 }
 function faustRoadsMapLayer() {
@@ -9737,7 +9737,7 @@ function faustChanFrame() {
       if (GEO_WARM.on && !renderHeadless && rawRender && !nearFoot) { yield* geometryWarm(cm, [cm]); yield* geometryWarm(wm, [wm]) }
       faustChanWaterPlace(wm, ch, GAME.faustland.channels.water.level)
       v.mesh = cm; v.water = wm; worldGroup.add(cm); still(cm); worldGroup.add(wm); still(wm)
-    }, { priority: () => { const d = chanNear(); return d < 350 ? 2.4 : d < 600 ? 1.2 : 0 }, valid: () => faustState === F && F.chanLooks === V && V.get(key) === v }).catch(e => frameFailed('channels', e))
+    }, { priority: () => { const d = chanNear(); return d < 350 ? 2.4 : d < 600 ? 1.2 : 0 }, stream: true, valid: () => faustState === F && F.chanLooks === V && V.get(key) === v }).catch(e => frameFailed('channels', e))
   }
 }
 function faustChanMapLayer() {
@@ -10791,7 +10791,7 @@ function faustWaterFrame() {
         worldGroup.add(m); surf.push(m); if (sf.rim) { v.rise.push([m, sf.rim]); m.position.y = faustWaterRise(sf.rim) } else still(m)
       }
       v.surf = surf
-    }, { priority: prio, valid: () => faustState === F && F.waterLooks === V && V.get(key) === v }).catch(e => frameFailed('water', e))
+    }, { priority: prio, stream: true, valid: () => faustState === F && F.waterLooks === V && V.get(key) === v }).catch(e => frameFailed('water', e))
   }
   for (const b of w.bodies) if (b.dam) {
     const key = 'dam:' + b.id, i = Math.floor(b.dam.x / 96), j = Math.floor(b.dam.z / 96)
@@ -22667,16 +22667,23 @@ const background = (() => {
   const gpuEvent = e => { gpuLog.push({ t: Math.round(performance.now()), i: frameNo + 1, ...e }); if (gpuLog.length > 3000) gpuLog.shift() }
   const UPLOAD_KB = 4096
   let scheduled = false, order = 0, current = null, gpuPause = false, fairTurn = false
-  const FAIR_MS = 1500
+  const FAIR_MS = 1500, FAIR_LONG_MS = 8
   function starved(at) {
-    let best = null
+    let best = null, picked = null
+    const rest = lookPending?.name ? 'warm-rest:' + lookPending.name : ''
     for (let ji = 0; ji < jobListTmp.length; ji++) {
       const j = jobListTmp[ji]
-      if (j.stream || j.waiting || jobs.get(j.key) !== j || at - j.ranAt < FAIR_MS || !(j._p >= 0)) continue
+      if (j.stream || j.waiting || jobs.get(j.key) !== j || !(j._p >= 0)) continue
+      if (j.key === 'look' || j.key === rest) { picked ||= j; continue }
+      if (at - j.ranAt < FAIR_MS || j.lastMs >= FAIR_LONG_MS) continue
       if (!best || j._p > best._p || j._p === best._p && j.ranAt < best.ranAt) best = j
     }
-    if (best && !alive(best)) { finish(best, false); return null }
-    return best && !(best.gpu && (gpuPause || graphics.state === 'lost' || renderer?.getContext().isContextLost())) ? best : null
+    for (const j of [picked, best]) {
+      if (!j) continue
+      if (!alive(j)) { finish(j, false); continue }
+      if (!(j.gpu && (gpuPause || graphics.state === 'lost' || renderer?.getContext().isContextLost()))) return j
+    }
+    return null
   }
   const alive = j => { try { return !j.valid || !!j.valid() } catch (e) { if (typeof frameFailed === 'function') frameFailed('background ' + j.key, e); return false } }
   const prio = j => typeof j.priority === 'function' ? j.priority() : j.priority
@@ -22753,7 +22760,7 @@ const background = (() => {
             Promise.resolve(r.value).then(v => { j.value = v; j.waiting = false; schedule() }, e => { j.error = e; j.waiting = false; schedule() })
           } else if (r.value === 'frame' || r.value === 'wait') deferred.add(j)
         } catch (e) { finish(j, false, e) }
-        const stepMs = realNow() - t; open.bgMs = (open.bgMs || 0) + stepMs; const linked = (renderer?.info.programs?.length || 0) - progs0; current = null
+        const stepMs = realNow() - t; j.lastMs = stepMs; open.bgMs = (open.bgMs || 0) + stepMs; const linked = (renderer?.info.programs?.length || 0) - progs0; current = null
         if (linked > 0 && !soft) { stats.last = j.key; stats.steps++; open.steps.push((fairPick ? '~' : '') + j.key + (j.phase ? '/' + j.phase : '') + ' ' + Math.round(stepMs) + ' +' + linked + 'p'); break }
         if ((stepMs >= 1 || linked > 0) && open.steps.length < 40) open.steps.push((fairPick ? '~' : '') + j.key + (j.phase ? '/' + j.phase : '') + ' ' + Math.round(stepMs) + (linked > 0 ? ' +' + linked + 'p' : ''))
         if (stepMs >= 50) { stats.long.push(j.key + (j.phase ? '/' + j.phase : '') + ' ' + Math.round(stepMs)); if (stats.long.length > 12) stats.long.shift() }
