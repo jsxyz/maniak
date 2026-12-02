@@ -12108,7 +12108,7 @@ function faustDrop(c) {
     { let w = 0; for (let r = 0; r < BOXES.length; r++) if (!gone.has(BOXES[r])) BOXES[w++] = BOXES[r]; BOXES.length = w }
     grown.delete(c.key)
   }
-  if (c.visual) { worldGroup.remove(c.visual); c.visual.traverse(n => n.geometry?.dispose()); faustSkyCell(c, true) }
+  if (c.visual) { scarChunkDrop(c); worldGroup.remove(c.visual); c.visual.traverse(n => n.geometry?.dispose()); faustSkyCell(c, true) }
   faustState.chunks.delete(c.key); faustState.stats.dropped++
 }
 function faustDropQueue(F) {
@@ -19195,7 +19195,7 @@ const background = (() => {
     seconds(n = 1200) { return secLog.slice(-n) },
     simAdd(name, ms) { simMap.set(name, (simMap.get(name) || 0) + ms); if (name === 'tick') simTicks++ },
     signaled(i) { fenceOn = true; if (i > signaledFrame) signaledFrame = i },
-    get gate() { return { frame: gateFrame, signaled: signaledFrame, open: !fenceOn || signaledFrame >= gateFrame } },
+    get gate() { return { frame: gateFrame, signaled: signaledFrame, open: !fenceOn || signaledFrame >= gateFrame || realNow() - gateAt >= 100 } },
     uploadSlot(bytes) { if (gpuPause && !paceOff()) return false; const kb = bytes / 1024, cap = uploadCapKB(); if (planKB && planKB + kb > cap && !paceOff()) return false; planKB += kb; return true },
     gpu(kind, n = 1, what = '') {
       if (kind === 'up') { gpuOpen.upKB += n / 1024; gpuOpen.uploads = (gpuOpen.uploads || 0) + 1; if (current) gpuOpen.bgKB = (gpuOpen.bgKB || 0) + n / 1024
@@ -22889,6 +22889,25 @@ function dropObject(o) {
   inWorld(o)
   if (o.car) dropCar(o)
   dropBody({ body: o.body, ms: o.body.getMotionState(), shape: o.shape })
+  if (isHost) for (const sent of objSent.values()) sent.delete(o.id)
+}
+const objLiveBits = new Uint8Array(OBJ_MAX >> 3)
+function objLiveRow() {
+  objLiveBits.fill(0)
+  for (const o of objs) if (o.id >= 0 && o.id < OBJ_MAX) objLiveBits[o.id >> 3] |= 1 << (o.id & 7)
+  let s = ''
+  for (const b of objLiveBits) s += (b < 16 ? '0' : '') + b.toString(16)
+  return '"' + s + '"'
+}
+function takeLive(v) {
+  if (typeof v !== 'string' || v.length !== OBJ_MAX >> 2 || /[^0-9a-f]/.test(v)) return
+  for (const id of [...objTracks.keys()]) {
+    if (parseInt(v.substr(id >> 3 << 1, 2), 16) >> (id & 7) & 1) continue
+    for (let seat = 0; seat < 8; seat++) objSeats.delete(id * 8 + seat)
+    const o = objs.find(o => o.id === id)
+    if (o) { dropObject(o); objs.splice(objs.indexOf(o), 1) }
+    objTracks.delete(id); objVel?.delete(id); settledAt.delete(id); wheelState.delete(id); objFirst.delete(id); objEase.delete(id)
+  }
 }
 function objState(o) {
   const v = o.body.getLinearVelocity(), w = o.body.getAngularVelocity()
@@ -42127,7 +42146,7 @@ function openHostPeer(attempt) {
       const had = conns.delete(id), p = roster.get(id)
       const gone = p && hooked['player.leave'] && players.has(id) && { player: hookWho(players.get(id)), reason: hookGone.get(id) || 'left' }
       hookGone.delete(id)
-      if (players.has(id)) { clearSeat(players.get(id)); detachBody(players.get(id)) }
+      if (players.has(id)) { clearSeat(players.get(id)); chainClear(players.get(id)); detachBody(players.get(id)) }
       players.delete(id); roster.delete(id); GAME.lifecycle.left(id); inputs.delete(id); pkSent.delete(id); tierSent.delete(id); objSent.delete(id)
       inputSeq.delete(id); lastChatSeq.delete(id); lastChatAt.delete(id); lastSeen.delete(id); nickForget(id)
       inQ.delete(id); inAck.delete(id)
@@ -42507,6 +42526,7 @@ const GUEST_MSGS = {
   GAME.audio.takeRadio(d.or)
   if (d.vh !== undefined) vehHp = Number.isInteger(d.vh) && d.vh >= 0 && d.vh <= 1e6 ? d.vh : null
   trafficTake(d.tf)
+  takeLive(d.ol)
   if (d.o && !guestLoading) takeObjects(d.o, d.t)
   if (d.fx && d.fx.length) {
     if (drawing() && d.fx.length) {
@@ -61545,7 +61565,7 @@ function sendSnapshot(s) {
   const k = tierK(snapRateNow()), seq = ++snapSeq
   const seats = JSON.stringify(objs.flatMap(o => o.V ? o.riders.flatMap((p, i) => p === undefined ? [] : [o.id, i, p]) : []))
   const held = JSON.stringify(objs.flatMap(o => o.heldBy === undefined ? [] : [o.id, o.heldBy]))
-  const traffic = JSON.stringify(trafficRows())
+  const traffic = JSON.stringify(trafficRows()), live = objLiveRow()
   const tuned = JSON.stringify(objs.flatMap(o => o.V && o.radio !== RADIO_START ? [o.id, o.radio] : []))
   const rows = s.P.map(r => ({ id: r[GAME.schema.col.id], json: JSON.stringify(wireRow(r)), state: rowState(r), c: players.get(r[GAME.schema.col.id]) }))
   const head = '{"k":"s","t":' + JSON.stringify(s.t) + ',"P":['
@@ -61589,7 +61609,7 @@ function sendSnapshot(s) {
     const sp = me?.dead > 0 && me.spawnPick ? ',"sp":' + JSON.stringify([Math.round(me.spawnPick[0] * 100) / 100, Math.round(me.spawnPick[2] * 100) / 100]) : ''
     const vh = sat ? Math.round(Math.max(0, sat.hp)) : null
     const vhs = vh === null ? '' : repeatField(sent, 'vh', vh)
-    const ot = repeatField(sent, 'tf', traffic) + repeatField(sent, 'or', tuned) + repeatField(sent, 'cb', JSON.stringify(chainMarks)) + dsWireFor(gid)
+    const ot = repeatField(sent, 'tf', traffic) + repeatField(sent, 'ol', live) + repeatField(sent, 'or', tuned) + repeatField(sent, 'cb', JSON.stringify(chainMarks)) + dsWireFor(gid)
     const withPk = pkSent.get(gid) !== pk, end = (ob.length ? ',"o":[' + ob + ']' : '') + oh + ot + ov + pv + sp + vhs
     const msg = head + out.join(',') + (end ? tail(withPk).slice(0, -1) + end + '}' : tail(withPk))
     try { c.send(msg); bytesUp += msg.length; if (withPk) pkSent.set(gid, pk) } catch (e) { failN[182]++ }
@@ -64622,7 +64642,7 @@ function mapWorkerSource() {
     const text = parts.join('\n'), want = new Set(text.match(/\b(?:map[A-Z]\w*|MAP_\w+|faust[A-Z]\w*|FAUST_\w+|city[A-Z]\w*)\b/g) || []); let added = 0
     for (const n of want) {
       if (own.has(n)) continue
-      let v; try { v = eval(n) } catch (e) { failCount('addConst:swallow1'); continue }
+      let v; try { v = eval(n) } catch (e) { if (!new RegExp('\\b(?:const|let|var)\\s+' + n + '\\b').test(text)) failCount('addConst:swallow1'); continue }
       if (typeof v === 'function') { addFn(n, v); added++ }
       else if (v !== null && v !== undefined && typeof v !== 'symbol') { const j = JSON.stringify(v); if (j && j.length < 400000) { addConst(n, v); added++ } }
     }
