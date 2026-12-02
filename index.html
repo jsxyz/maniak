@@ -5154,9 +5154,30 @@ const FAUST_EYE_MESHES = new Set(), FAUST_EYE_COLOR = new THREE.Color()
 function faustEyesTrack(mesh, ranges) {
   if (ranges?.length) { mesh.userData.eyeRanges = ranges; FAUST_EYE_MESHES.add(new WeakRef(mesh)) }
 }
-function faustEyesRefresh() {
-  FAUST_ATLAS?.repaint()
-  for (const [kind, m] of FAUST_POSTER_MATS) m.map = faustPosterTex(kind)
+let faustPosterSeq = 0
+function* faustEyesUploadSteps(seq) {
+  const mats = [...FAUST_POSTER_MATS], texs = mats.map(([kind]) => faustPosterTex(kind))
+  if (FAUST_ATLAS) {
+    const at = FAUST_ATLAS.tex, bytes = at?.image ? at.image.width * at.image.height * 4 : 0
+    if (at && renderer && typeof background !== 'undefined') {
+      for (let k = 0; k < 180 && (!background.gate.open || !background.uploadSlot(bytes)); k++) yield 'frame'
+      if (seq !== faustPosterSeq) return
+      FAUST_ATLAS.repaint()
+      if (graphics.state !== 'lost' && !renderer.getContext().isContextLost()) renderer.initTexture(at)
+      yield 'frame'
+    } else FAUST_ATLAS.repaint()
+  }
+  if (renderer && typeof initTexturePaced === 'function') for (const t of texs) { if (seq !== faustPosterSeq) return; yield* initTexturePaced(t) }
+  if (seq === faustPosterSeq) for (let i = 0; i < mats.length; i++) mats[i][1].map = texs[i]
+}
+function faustEyesRefresh(sync = false) {
+  const seq = ++faustPosterSeq
+  if (sync || !renderer || typeof background === 'undefined') {
+    FAUST_ATLAS?.repaint()
+    for (const [kind, m] of FAUST_POSTER_MATS) m.map = faustPosterTex(kind)
+    return
+  }
+  background.run('faust-posters', () => faustEyesUploadSteps(seq), { gpu: true, priority: 0.4 }).catch(e => frameFailed('poster refresh', e))
 }
 function faustEyesSet(on) {
   const next = on ? 'red' : 'white'
@@ -15105,7 +15126,12 @@ function faustHeadLoad() {
     lod.traverse(n => { n.updateMatrix(); n.matrixAutoUpdate = false })
     await background.run('head', function* () {
       while (!faustState?.skyScene) yield 'frame'
-      lod.userData.skyWarm = true; inkPrepare(lod); yield* uploadTextures(lod); yield* warmSceneSteps(activeLook || 'plain', [lod])
+      if (!faustEyeBeam) faustEyeBeam = faustEyeBeamMake()
+      if (faustEyeBeam.parent !== lod) lod.add(faustEyeBeam)
+      lod.userData.skyWarm = true; inkPrepare(lod, true); yield* uploadTextures(lod)
+      if (GEO_WARM.on && !renderHeadless && rawRender) yield* geometryWarm(lod)
+      yield* warmSceneSteps(activeLook || 'plain', [lod])
+      if (lookPending?.name && lookPending.name !== (activeLook || 'plain')) yield* warmSceneSteps(lookPending.name, [lod])
       faustHeadModel = lod; faustHeadInstall()
     }, { gpu: true, valid: () => !faustHeadModel || faustHeadModel === lod })
   }).catch(e => { failN[5]++; console.warn('Faust head: keeping the placeholder,', e?.message || e) })
@@ -15341,6 +15367,12 @@ function faustMonument() {
   F.globeShells = [globe, globeOcc]; F.globeCut = globeGeometry
   F.skyBounds = [[G.x, G.y, G.z, G.radius]]
   faustSkyHead()
+  if (GEO_WARM.on && !renderHeadless) background.run('faust-sky-geo', function* () {
+    while (!rawRender && faustState === F) yield 'frame'
+    if (faustState !== F || !F.skyScene) return
+    const list = [globe, F.skyHorizon].filter(Boolean)
+    if (list.length) yield* geometryWarm(F.skyScene, list)
+  }, { gpu: true, valid: () => faustState === F && !!F.skyScene }).catch(e => frameFailed('sky warm', e))
 }
 function faustSkyHead(p) {
   const F = faustState, t = faustHeadTrisMemo, b = faustHeadBound
@@ -15518,7 +15550,7 @@ function faustFieldsFrame() {
     f.mesh.geometry.dispose(); f.mesh.geometry = g; f.at = cx + ' ' + cz; placed = true
     yield 'frame'
     } finally { if (!placed) g.dispose() }
-  }, { valid: () => faustState === F && F.fields === f }).catch(e => frameFailed('fields', e)).finally(() => { f.job = null })
+  }, { priority: () => { const p = (f.at || '0 0').split(' '); return camera && Math.max(Math.abs(camera.position.x - (+p[0] || 0)), Math.abs(camera.position.z - (+p[1] || 0))) > FAUST_FIELDS.reach - 480 ? 0.85 : 0.08 }, valid: () => faustState === F && F.fields === f }).catch(e => frameFailed('fields', e)).finally(() => { f.job = null })
 }
 function faustOutskirts() { return drain(faustOutskirtsSteps()) }
 function* faustOutskirtsSteps() {
@@ -15527,6 +15559,12 @@ function* faustOutskirtsSteps() {
   const fields = new THREE.Mesh(geometry, faustSurfaceMaterial(F, 'body')); fields.position.y = -0.02; fields.receiveShadow = true; worldGroup.add(fields)
   F.fields = { mesh: fields, at: '0 144', job: null }
   F.roadLooks = new Map(); F.roadStamp = ''; faustRoadsMapLayer(); F.ringStamp = ''; F.ringMeshes = []; faustRingsMapLayer(); F.chanLooks = new Map(); F.chanStamp = ''; faustChanMapLayer(); F.waterLooks = new Map(); F.waterStamp = ''; faustWaterMapLayer()
+  {
+    const holes = [{ a0: -ARENA, a1: ARENA, b0: -ARENA, b1: ARENA }, ...faustChannels(F.seed, F.S).rects, ...faustWaterRectsIn(F.seed, F.S, -W, -W, W, W)]
+    const slabs = subtractRects({ a0: -W, a1: W, b0: -W, b1: W }, holes), base = faustRoadBuf(false), bt = FAUST_FIELDS.tints[0]
+    for (const q of slabs) if (q.a1 - q.a0 > 0.05 && q.b1 - q.b0 > 0.05) base.face([q.a0, -0.28, q.b0], [q.a0, -0.28, q.b1], [q.a1, -0.28, q.b1], [q.a1, -0.28, q.b0], [0, 1, 0], bt, 0)
+    const bm = new THREE.Mesh(base.geometry(), faustSurfaceMaterial(F, 'body')); bm.receiveShadow = true; bm.frustumCulled = false; worldGroup.add(bm); still(bm)
+  }
   const H = 36, pylons = Math.ceil((2 * W - 200) / 400), wall = faustBatch(4 * 36 * (2 + 2 * pylons), true)
   for (const side of [-1, 1]) for (const axis of [0, 1]) {
     const at = (u, eu, ey, ev, y) => axis ? faustBox(side * (W + ev), y, u, ev, ey, eu) : faustBox(u, y, side * (W + ev), eu, ey, ev)
@@ -15860,7 +15898,7 @@ function faustInteriorTick(participants) {
       ;(stand.get(at.B.id) || stand.set(at.B.id, new Set()).get(at.B.id)).add(k)
       for (let q = k - 1; q <= k + 1; q++) w.add(q)
     }
-    for (const id of inDoorsNear(p[0], p[1], p[3])) if (!want.has(id)) want.set(id, new Set([0]))
+    if (p[2] < 12) for (const id of inDoorsNear(p[0], p[1], p[3])) if (!want.has(id)) want.set(id, new Set([0]))
     if (faustIn.broken.size && !p[4]) for (const id of faustIn.broken.keys()) {
       const B = inBuilding(id)
       if (Math.abs(p[0] - B.x) > B.w + 9 || Math.abs(p[1] - B.z) > B.d + 9) continue
@@ -15873,8 +15911,11 @@ function faustInteriorTick(participants) {
       }
     }
   }
+  let openedNew = 0
   for (const [id, ks] of want) {
-    const O = inOpen(id)
+    if (!faustIn.open.has(id) && !stand.has(id) && openedNew >= 1) continue
+    const wasOpen = faustIn.open.has(id), O = inOpen(id)
+    if (O && !wasOpen) openedNew++
     if (!O) continue
     O.seen = now_; O.want = ks; O.keep ||= {}
     for (const k of ks) { inStoreyBodies(O, k, stand.get(id)?.has(k)); O.keep[k] = now_ }
@@ -16888,9 +16929,11 @@ function* inDrawSteps(D, k) {
     g.setAttribute('uv', new THREE.Float32BufferAttribute(new Float32Array(kit.n * 2), 2)); g.setIndex(kit.n > 65535 ? new THREE.Uint32BufferAttribute(kit.idx, 1) : new THREE.Uint16BufferAttribute(kit.idx, 1))
     g.computeBoundingSphere()
     const mesh = new THREE.Mesh(g, mats[0]); mesh.castShadow = false; mesh.receiveShadow = false; mesh.position.set(m.pivot[0], 0, m.pivot[1])
+    if (GEO_WARM.on && !renderHeadless && rawRender) yield* geometryWarm(mesh, [mesh])
     const c = { mesh, q: m, open: 0, clear: 9 }
     ;(D.curtains ||= new Map()).set(q.id, c); faustIn.root.add(mesh); inCurtainApply(c)
   }
+  if (GEO_WARM.on && !renderHeadless && rawRender) yield* geometryWarm(group)
   group.userData.interior = [B.id, k]
   D.storeys.set(k, group); faustIn.root.add(group); still(group); faustIn.doorsDirty = true
 }
@@ -16968,16 +17011,7 @@ function faustInteriorFrame(cam) {
   if (!LV.faust || renderHeadless || !faustState || !cam?.isCamera) return
   if (!faustIn.root) { faustIn.root = new THREE.Group(); faustIn.root.name = 'interiors'; faustIn.root.matrixAutoUpdate = false; skipStill(faustIn.root); scene.add(faustIn.root) }
   else if (!faustIn.rootSkip) { faustIn.root.matrixAutoUpdate = false; skipStill(faustIn.root); faustIn.rootSkip = true }
-  if (faustIn.warm !== activeLook && renderer.compileAsync) {
-    faustIn.warm = activeLook
-    const g = new THREE.BufferGeometry(), group = new THREE.Group()
-    for (const [k, n] of [['position', 3], ['normal', 3], ['color', 3], ['inLight', 3], ['uv', 2]]) g.setAttribute(k, new THREE.Float32BufferAttribute(new Float32Array(3 * n), n))
-    for (const m of inMaterials()) group.add(new THREE.Mesh(g, m))
-    group.position.copy(cam.position); group.updateMatrixWorld(true)
-    if (activeLook === 'ink') inkPrepare(group)
-    scene.add(group)
-    renderer.compileAsync(group, cam, scene).catch(() => { failN[7]++ }).finally(() => { scene.remove(group); g.dispose() })
-  }
+  faustIn.warm = activeLook
   if (faustIn.frame !== last) {
     faustIn.frame = last
     const p = cam.position, at = inAt(p.x, p.y, p.z), want = new Map(), me = isHost ? players.get(0) : predicted
@@ -19247,7 +19281,7 @@ function* uploadTextures(root, preNodes = null) {
       if (m.uniforms) for (const u of Object.values(m.uniforms)) { const v = u?.value; if (v?.isTexture && !v.isRenderTargetTexture && !seen.has(v)) { seen.add(v); textures.push(v) } }
     }
   }
-  for (const texture of textures) if (!renderer.properties.get(texture).__webglInit) yield* initTexturePaced(texture)
+  for (const texture of textures) { const p = renderer.properties.get(texture); if (!p.__webglInit || p.__version !== texture.version) yield* initTexturePaced(texture) }
 }
 const sceneLights = target => { const lights = []; target.traverseVisible(o => { if (o.isLight) lights.push(o) }); return lights }
 const warmedPrograms = new Set(), warmedShadows = new Set()
@@ -19277,7 +19311,7 @@ function* compileObjects(root, cam = camera, target = scene, setup = null, lit =
     if (seen.has(key)) continue
     seen.add(key)
     while (graphics.state === 'lost' || renderer.getContext().isContextLost()) yield 'frame'
-    const visit = o.traverse, undo = setup?.(o) || (() => {})
+    const visit = o.traverse, ownVis = Object.hasOwn(o, 'traverseVisible'), visWalk = o.traverseVisible, wasVis = o.visible, undo = setup?.(o) || (() => {})
     try {
       const rt = renderer.getRenderTarget(), mats = Array.isArray(o.material) ? o.material : [o.material]
       const state = [mats.map(warmMatSig).join(','), kind, rt ? rt.texture.type + ':' + rt.texture.colorSpace + ':' + rt.samples + ':' + (rt.textures ? rt.textures.length : 1) : 'screen',
@@ -19285,18 +19319,19 @@ function* compileObjects(root, cam = camera, target = scene, setup = null, lit =
       if (!warmedPrograms.has(state)) {
         warmedPrograms.add(state)
         if (mats.some(m => (m?.customProgramCacheKey?.() || '').startsWith('real-city-'))) heavy = true
-        o.traverse = fn => fn(o); target.traverseVisible = fn => { for (const l of lights) fn(l) }
+        o.visible = true; o.traverse = fn => fn(o); o.traverseVisible = fn => fn(o); target.traverseVisible = fn => { for (const l of lights) fn(l) }
         const before = renderer.info.programs.length
         const p = renderer.compileAsync(o, cam, target)
         made += renderer.info.programs.length - before
         if (!p.ready) batch.push(p)
       }
     } finally {
-      o.traverse = visit
+      o.visible = wasVis; o.traverse = visit
+      if (ownVis) o.traverseVisible = visWalk; else delete o.traverseVisible
       if (ownWalk) target.traverseVisible = walk; else delete target.traverseVisible
       undo()
     }
-    const maxBatch = startingGame ? 4 : 1
+    const maxBatch = startingGame ? 4 : 3
     if (made && !softGL() && made >= maxBatch || realNow() - t0 > 2.5) {
       if (batch.length) yield Promise.all(batch)
       if (made && !startingGame && (background.frames(1)[0]?.ms || 0) >= QUIET_FRAME_MS) yield* quietFrames()
@@ -24211,24 +24246,49 @@ function trafficRoute(start, target, avoid, V, heading, exit) {
   trafficNear(target.x, target.z, 1)
   const T = trafficState, candidates = [...T.nodes.values()].filter(n => n.out.some(e => trafficFits(e, V)))
   const goal = candidates.reduce((a, b) => Math.hypot(b.x - target.x, b.z - target.z) < Math.hypot(a.x - target.x, a.z - target.z) ? b : a, start)
-  const first = { node: start, edge: heading, cost: 0, prev: null }, open = [first], costs = new Map(), done = new Set()
+  const mx = (start.x + goal.x) * 0.5, mz = (start.z + goal.z) * 0.5, span = Math.max(384, Math.hypot(goal.x - start.x, goal.z - start.z) * 1.4 + 240)
+  const first = { node: start, edge: heading, cost: 0, f: Math.hypot(start.x - goal.x, start.z - goal.z), prev: null }, open = [first], costs = new Map(), done = new Set()
+  const push = item => {
+    let i = open.length; open.push(item)
+    while (i > 0) { const p = (i - 1) >> 1; if (open[p].f <= item.f) break; open[i] = open[p]; i = p }
+    open[i] = item
+  }
+  const pop = () => {
+    const top = open[0], last = open.pop()
+    if (open.length) {
+      let i = 0, n = open.length
+      for (;;) {
+        let l = i * 2 + 1, r = l + 1, m = i, bf = last.f
+        if (l < n && open[l].f < bf) { m = l; bf = open[l].f }
+        if (r < n && open[r].f < bf) m = r
+        if (m === i) break
+        open[i] = open[m]; i = m
+      }
+      open[i] = last
+    }
+    return top
+  }
+  const build = q => { const out = []; for (let p = q; p.prev; p = p.prev) out.unshift(p.edge); return out }
   const key = q => q.node.key + '/' + (q.edge ? q.edge.dx + ':' + q.edge.dz : '')
   costs.set(key(first), 0)
-  for (let tries = 0; open.length && tries < 8192; tries++) {
-    open.sort((a, b) => a.cost + Math.hypot(a.node.x - goal.x, a.node.z - goal.z) - b.cost - Math.hypot(b.node.x - goal.x, b.node.z - goal.z))
-    const q = open.shift(), n = q.node, k = key(q)
+  let fallback = null
+  for (let tries = 0; open.length && tries < 1536; tries++) {
+    const q = pop(), n = q.node, k = key(q)
     if (done.has(k)) continue
-    if (n === goal && (!exit || trafficCanTurn(q.edge, exit))) {
-      const out = []; for (let p = q; p.prev; p = p.prev) out.unshift(p.edge)
-      return out
+    if (n === goal) {
+      if (!exit || trafficCanTurn(q.edge, exit)) return build(q)
+      fallback ||= q
     }
-    done.add(k); trafficNear(n.x, n.z)
+    done.add(k)
+    if (Math.abs(n.x - mx) <= span && Math.abs(n.z - mz) <= span) trafficNear(n.x, n.z, 0)
     for (const e of n.out) if (!(q === first && e.to === avoid) && trafficFits(e, V) && trafficCanTurn(q.edge, e)) {
-      const next = { node: e.to, edge: e, cost: q.cost + e.length * (e.kind === 'side' ? 1.5 : 1), prev: q }, nk = key(next)
-      if (!done.has(nk) && next.cost < (costs.get(nk) ?? Infinity)) { costs.set(nk, next.cost); open.push(next) }
+      if (Math.abs(e.to.x - mx) > span + 192 || Math.abs(e.to.z - mz) > span + 192) continue
+      const cost = q.cost + e.length * (e.kind === 'side' ? 1.5 : 1)
+      const next = { node: e.to, edge: e, cost, f: cost + Math.hypot(e.to.x - goal.x, e.to.z - goal.z), prev: q }, nk = key(next)
+      if (!done.has(nk) && cost < (costs.get(nk) ?? Infinity)) { costs.set(nk, cost); push(next) }
     }
   }
-  return null
+  return fallback ? build(fallback) : null
 }
 function trafficNext(a) {
   const e = a.edge; trafficNear(e.to.x, e.to.z)
@@ -25169,7 +25229,7 @@ function trafficTick(dt, all) {
   const warm = people.map(p => FAUSTLAND_API.cellAt(p.x,p.z).join(':')).join('|')
   if (warm !== T.warm) {
     const t0 = performance.now()
-    for (const p of people) if (Math.max(Math.abs(p.x), Math.abs(p.z)) <= ARENA + 96) trafficNear(p.x, p.z, 3)
+    for (const p of people) if (Math.max(Math.abs(p.x), Math.abs(p.z)) <= ARENA + 96) trafficNear(p.x, p.z, 1)
     T.warm=warm; T.queue=[...faustRange(people.map(p=>[p.x,p.z]),4)].filter(key=>!T.cells.has(key))
     background.simAdd('traffic cells', performance.now() - t0)
   }
@@ -26424,6 +26484,7 @@ function ownMaterials(root) {
     if (!n.material) return
     if (!copies.has(n.material)) {
       const m = n.material.clone()
+      if ((m.userData.capCloth || m.userData.ghostDither || m.userData.gunFinish) && typeof inkPrepare === 'function') inkPrepare({ traverse: fn => fn({ material: m, geometry: n.geometry }) })
       if (m.userData.capCloth) capFabric(m)
       if (m.userData.ghostDither) ghostMaterial(m)
       if (m.userData.gunFinish) gunFinish(m, m.userData.gunFinish)
@@ -27581,7 +27642,10 @@ function onRigLoaded(M, gltf, anims, priority = 2) {
     M.proto = root
     rebuildAvatars()
     modelDiag.ownBuiltMs = Math.round(performance.now())
-    background.run('rig-warm:' + M.file, function* () { yield* uploadTextures(root); yield* warmSceneSteps(activeLook || 'plain', [root]) }, { gpu: true, priority })
+    background.run('rig-warm:' + M.file, function* () {
+      yield* uploadTextures(root); yield* warmSceneSteps(activeLook || 'plain', [root])
+      if (lookPending?.name && lookPending.name !== (activeLook || 'plain')) yield* warmSceneSteps(lookPending.name, [root])
+    }, { gpu: true, priority })
       .catch(e => frameFailed('model warm-up', e))
     return Promise.resolve(true)
   }
@@ -27592,6 +27656,7 @@ function onRigLoaded(M, gltf, anims, priority = 2) {
   yield* uploadTextures(root)
   M.proto = root; const probe = rigWarmProbe(M); M.proto = null
   yield* warmSceneSteps(activeLook || 'plain', [root, probe])
+  if (lookPending?.name && lookPending.name !== (activeLook || 'plain')) yield* warmSceneSteps(lookPending.name, [root, probe])
   M.proto = root
   rebuildAvatars()
   }, { gpu: true, priority })
@@ -28433,9 +28498,20 @@ function dsWarmProbe() {
   }
   const gbm = new THREE.MeshBasicMaterial({ color: 0xffffff, toneMapped: false }), gbMesh = new THREE.Mesh(new THREE.BoxGeometry(0.1, 0.1, 0.1), gbm)
   inkPrepare(gbMesh); ghostMaterial(gbm, gbMesh); dsProbe.add(gbMesh)
+  for (const kind of ['metal', 'wood']) for (const rs of [false, true]) {
+    const gm = new THREE.MeshStandardMaterial({ color: 0x383c42, roughness: 0.45, metalness: 0.6 }), m = new THREE.Mesh(new THREE.BoxGeometry(0.1, 0.1, 0.1), gm)
+    inkPrepare(m); ghostMaterial(gm, m); gunFinish(gm, kind); m.receiveShadow = rs; dsProbe.add(m)
+  }
+  dsProbe.add(new THREE.Mesh(new THREE.BoxGeometry(0.1, 0.1, 0.1), new THREE.MeshBasicMaterial({ color: 0x0b0b0d })))
+  dsProbe.add(new THREE.Mesh(new THREE.BoxGeometry(0.1, 0.1, 0.1), new THREE.MeshBasicMaterial({ color: 0xffffff, toneMapped: false })))
+  if (typeof epSpotWarm === 'function') for (const m of epSpotWarm()) dsProbe.add(m)
   if (typeof faustCivicGlowMesh === 'function' && faustState?.materials) dsProbe.add(faustCivicGlowMesh({ p: [0, 0, 0, 1, 0, 0, 0, 1, 0], c: [1, 1, 1, 1, 1, 1, 1, 1, 1] }))
   if (typeof screenMeshes === 'function') dsProbe.add(screenMeshes([{ x: 0, y: 5, z: 0, w: 2, h: 1, yaw: 0, framed: false, ground: 0 }]))
-  if (faustState?.beamMaterial) dsProbe.add(new THREE.Mesh(new THREE.CylinderGeometry(1, 1, 1, 8, 1, true), faustState.beamMaterial))
+  if (faustState?.beamMaterial) {
+    const bg = new THREE.CylinderGeometry(1, 1, 1, 8, 1, true)
+    bg.setAttribute('faustBeamFade', new THREE.BufferAttribute(new Float32Array(bg.attributes.position.count), 1))
+    dsProbe.add(new THREE.Mesh(bg, faustState.beamMaterial))
+  }
   return dsProbe
 }
 function interiorWarmProbe() {
@@ -28514,6 +28590,19 @@ function warmSetup(name, target, R, normal = false, sky = false) {
     const oldTarget = renderer.getRenderTarget()
     renderer.setRenderTarget(target)
     put(inkUniforms.inkEnabled, 'value', name === 'ink')
+    if (faustState?.beamInk) {
+      const bInk = name === 'ink' ? 1 : 0
+      put(faustState.beamInk, 'value', bInk)
+      for (const bm of [faustState.beamMaterial, faustState.beamPoolMaterial]) if (bm) {
+        for (const k of ['blending', 'blendEquation', 'blendSrc', 'blendDst', 'blendSrcAlpha', 'blendDstAlpha']) put(bm, k, bm[k])
+        if (bInk) { bm.blending = THREE.NormalBlending; bm.blendSrcAlpha = null; bm.blendDstAlpha = null } else faustBeamBlend(bm)
+      }
+    }
+    if (!normal && o.userData?.water) {
+      const info = o.userData.water, on = !!WATER_LOOKS[name] || name === 'realistic' && !!WATER_WHITE[info.kind]
+      const wm = on ? (WATER_WHITE[info.kind] ? (o.userData.waterWhite ||= waterMaterialFor(info.kind, info)) : waterMaterialFor(info.kind || 'lake')) : (o.userData.waterStone || o.material)
+      if (wm && wm !== o.material) { put(o, 'material', wm); if (!sky) inkPrepare({ traverse: fn => fn(o) }) }
+    }
     if (normal) { put(o, 'material', o.userData.normalMaterial || inkPost?.normalMaterial || (inkWarmNormal ||= new THREE.MeshNormalMaterial({ toneMapped: false }))); if (o.userData.normalMaterial) put(scene, 'fog', null) }
     else if (name === 'realistic' && R?.env) {
       const orig = o.material
@@ -28600,9 +28689,23 @@ function ringWarmProbe() {
   add(faustSurfaceGeometry(S.pane, 1), faustSurfaceMaterial(F, 'pane'), false)
   add(S.light, faustGlowMaterial(F), false)
   add(S.crown, faustFoliageMaterial(F), false)
+  if (S.crownTop) add(S.crownTop, faustFoliageMaterial(F), false)
   add(S.body, F.materials.stone, false)
   add(S.far, F.materials.far, false, true)
   add(S.far, F.materials.far, false, false)
+  {
+    const rb = faustRoadBuf(true)
+    rb.tri([[0, -50, 0], [1, -50, 0], [0, -50, 1]], [0, 1, 0], 0x555555, 0)
+    const cm = new THREE.Mesh(rb.geometry(), faustSurfaceMaterial(F, 'body'))
+    cm.castShadow = false; cm.receiveShadow = true; cm.frustumCulled = false; grp.add(cm)
+    const sg = new THREE.BufferGeometry()
+    sg.setAttribute('position', new THREE.BufferAttribute(new Float32Array([0, -50, 0, 1, -50, 0, 0, -50, 1]), 3))
+    sg.setAttribute('normal', new THREE.BufferAttribute(new Float32Array([0, 1, 0, 0, 1, 0, 0, 1, 0]), 3))
+    sg.setAttribute('color', new THREE.BufferAttribute(new Float32Array([0.2, 0.2, 0.2, 0.2, 0.2, 0.2, 0.2, 0.2, 0.2]), 3))
+    sg.setAttribute('faustGlow', new THREE.BufferAttribute(new Float32Array(3), 1))
+    const sm = new THREE.Mesh(sg, F.materials.stone)
+    sm.castShadow = false; sm.receiveShadow = true; sm.frustumCulled = false; grp.add(sm)
+  }
   return grp
 }
 function* inkPrepareSteps(nodes, inSky) {
@@ -28806,15 +28909,16 @@ function requestLook(name) {
       const w = Math.floor(innerWidth * ratio), h = Math.floor(innerHeight * ratio)
       if (name === 'realistic') yield* realPrepSteps(w, h, ratio)
       else if (name === 'ink') yield* inkPrepSteps(w, h)
-      yield* warmSceneSteps(name)
       if (name === 'ink' && inkPost) yield* inkPostDrawOnce()
       else if (name === 'realistic' && realState?.t) yield* realPostDrawOnce()
-      if (name !== 'plain') yield* warmSceneSteps(name)
+      const faceStyle = name === 'ink' || name === 'realistic' ? name : 'plain'
+      if (faceStyle !== FAUST_FACE_STYLE) { FAUST_FACE_STYLE = faceStyle; yield* faustEyesUploadSteps(++faustPosterSeq) }
+      yield* warmSceneSteps(name)
       if (lookPending !== pending || lookKey(name) !== key) return
       const previous = activeLook
       activeLook = name; inkUniforms.inkEnabled.value = name === 'ink'
       lookPreparedKey = key; lookPending = null; success = true
-      if (previous !== name) LOOKS[previous]?.teardown?.(renderer, scene)
+      if (previous !== name) { if (previous === 'realistic') realTeardown(true); else LOOKS[previous]?.teardown?.(renderer, scene) }
       if (pending.told && phase === 'playing') sysMsg('§7The ' + LOOKS[name].label + ' look is ready.', 'b')
       applySettings()
     } finally {
@@ -28861,7 +28965,7 @@ function inkPrepare(root, inSky = root === faustState?.skyScene) {
     for (const m of Array.isArray(o.material) ? o.material : (inkOne[0] = o.material, inkOne)) {
       if (!m || inkPatched.has(m)) continue
       if (m.userData?.geoWarm || m.isMeshDepthMaterial || m.isMeshDistanceMaterial || m.isMeshNormalMaterial) continue
-      if (m.onBeforeCompile?.inkHook) { inkPatched.add(m); continue }
+      if (m.onBeforeCompile?.inkHook) { if (m.onBeforeCompile.inkCacheKey) m.customProgramCacheKey = m.onBeforeCompile.inkCacheKey; inkPatched.add(m); continue }
       if (!(m.isMeshStandardMaterial || m.isMeshLambertMaterial || m.isMeshPhongMaterial || m.isMeshBasicMaterial || m.isSpriteMaterial)) {
         inkPatched.add(m)
         const previous = m.onBeforeCompile, cache = m.customProgramCacheKey()
@@ -28879,7 +28983,7 @@ function inkPrepare(root, inSky = root === faustState?.skyScene) {
             }`)
         }
         m.onBeforeCompile.inkHook = true
-        m.customProgramCacheKey = () => cache + (m.isPointsMaterial ? '|ink-output-2' : '|ink-output-1'); m.needsUpdate = true
+        m.customProgramCacheKey = m.onBeforeCompile.inkCacheKey = () => cache + (m.isPointsMaterial ? '|ink-output-2' : '|ink-output-1'); m.needsUpdate = true
         continue
       }
       inkPatched.add(m)
@@ -29065,7 +29169,7 @@ function inkPrepare(root, inSky = root === faustState?.skyScene) {
           }`)
       }
       m.onBeforeCompile.inkHook = true
-      m.customProgramCacheKey = () => key + '|ink-9|' + Number(paper) + Number(cloud) + Number(globe) + Number(sky) + Number(facade) + Number(farSky) + Number(groundLight) + Number(character) + Number(signal) + Number(vehicleLamp) + Number(vehicleLamps) + Number(inkWallMask) + (water ? 'w' : '')
+      m.customProgramCacheKey = m.onBeforeCompile.inkCacheKey = () => key + '|ink-9|' + Number(paper) + Number(cloud) + Number(globe) + Number(sky) + Number(facade) + Number(farSky) + Number(groundLight) + Number(character) + Number(signal) + Number(vehicleLamp) + Number(vehicleLamps) + Number(inkWallMask) + (water ? 'w' : '')
       m.needsUpdate = true
     }
   })
@@ -30501,15 +30605,22 @@ function realCones(R, cam, tier) {
   realHeadStop(R, tier)
   u.uCamWorld.value.copy(cam.matrixWorld); u.uCamPos.value.setFromMatrixPosition(cam.matrixWorld); u.uTime.value = R.uniforms.time.value
 }
-function realTeardown() {
+let realTeardownSeq = 0
+function realTeardown(paced = false) {
   const R = realState; if (!R) return
   realState = null
   if (faustState) faustState.beamShafts = false
-  realDisposeTargets(R)
-  for (const m of [...Object.values(R.mats), ...Object.values(R.pass), ...R.owned, R.dome.material]) m?.dispose()
-  R.dome.geometry.dispose(); R.quad.geometry.dispose(); R.env.dispose()
-  R.uniforms.albedo.value?.dispose(); R.uniforms.normal.value?.dispose()
   Object.assign(realStats, { ready: false, targetMB: 0, textureMB: 0 })
+  const items = [...(R.t?.all || []), R.t?.hdr?.depthTexture, ...Object.values(R.mats), ...Object.values(R.pass), ...R.owned, R.dome?.material, R.dome?.geometry, R.quad?.geometry, R.env, R.uniforms.albedo.value, R.uniforms.normal.value].filter(Boolean)
+  R.t = null
+  if (!paced || !renderer || typeof background === 'undefined' || phase !== 'playing') { for (const x of items) x.dispose?.(); return }
+  background.run('real-teardown:' + (++realTeardownSeq), function* () {
+    while (items.length) {
+      for (let k = 0; k < 15 && !background.gate.open; k++) yield 'frame'
+      for (let i = 0; i < 2 && items.length; i++) items.pop()?.dispose?.()
+      yield 'frame'
+    }
+  }, { gpu: true, priority: -0.5 }).catch(e => frameFailed('realistic teardown', e))
 }
 function realScale(quality) { return (REAL_TIERS[quality] || REAL_TIERS.high).scale }
 GAME.realistic = { tiers: REAL_TIERS, grade: REAL_GRADE, sky: REAL_SKY, stats: realStats, override: realOverride, get state() { return realState } }
@@ -30592,24 +30703,32 @@ function compileForContext(root, cam, target) {
   if (compileSignal.epoch !== epoch) { Object.assign(compileSignal, { epoch, seen: false, broken: false }); readyPrograms = new WeakSet() }
   if (gl.isContextLost()) { const p = Promise.resolve(root); p.ready = true; return p }
   let pending
+  const prevCompileCheck = renderer.debug.checkShaderErrors
+  renderer.debug.checkShaderErrors = false
   try { pending = [...renderer.compile(root, cam, target)].flatMap(m => [...(renderer.properties.get(m).programs?.values() || [])].map(p => [m, p])).filter(([, p]) => p && !readyPrograms.has(p)) }
   catch (e) { if (gl.isContextLost()) { const p = Promise.resolve(root); p.ready = true; return p } return Promise.reject(e) }
+  finally { renderer.debug.checkShaderErrors = prevCompileCheck }
   if (!pending.length) { const p = Promise.resolve(root); p.ready = true; return p }
   return new Promise((resolve, reject) => {
     const t0 = realNow(), count = pending.length, toReflect = []
+    const nextReflect = () => {
+      if (typeof document !== 'undefined' && !document.hidden && phase === 'playing' && !startingGame) requestAnimationFrame(() => setTimeout(reflectStep, 0))
+      else setTimeout(reflectStep, 16)
+    }
     const reflectStep = () => {
       if (epoch !== graphics.lost || gl.isContextLost()) { resolve(root); return }
+      const playing = phase === 'playing' && !startingGame
       const rt0 = realNow(), prevCheck = renderer.debug.checkShaderErrors
-      if (phase === 'playing') renderer.debug.checkShaderErrors = false
+      renderer.debug.checkShaderErrors = false
       try {
         while (toReflect.length) {
           const prog = toReflect.shift()
           if (prog?.program) { prog.getUniforms(); prog.getAttributes() }
-          if (realNow() - rt0 >= 2) break
+          if (realNow() - rt0 >= (playing ? 1.5 : 2)) break
         }
       } catch (e) { if (!gl.isContextLost()) { reject(e); return } }
       finally { renderer.debug.checkShaderErrors = prevCheck }
-      if (toReflect.length) setTimeout(reflectStep, 16)
+      if (toReflect.length) nextReflect()
       else resolve(root)
     }
     const poll = () => {
@@ -35801,26 +35920,57 @@ function decalOp({ level, meshes: rows = [], jobs = [], clear, drop = [], hole }
   return { reply: { pos, nrm, uv }, transfer: [pos.buffer, nrm.buffer, uv.buffer] }
 }
 
-let scarAtlas, scarMesh, scarBusy = true, scarsLater = false
+let scarAtlas, scarMat, scarMesh, scarBusy = true, scarsLater = false
 const scarQueue = [], scarSurfaces = []
+function scarMaterial() {
+  return scarMat ||= new THREE.MeshStandardMaterial({ map: scarMap(), transparent: true, alphaTest: .02, depthWrite: false, polygonOffset: true, polygonOffsetFactor: -2, polygonOffsetUnits: -2 })
+}
+function scarDummyGeo() {
+  const g = new THREE.BufferGeometry()
+  g.setAttribute('position', new THREE.BufferAttribute(new Float32Array([0, -50, 0, 1, -50, 0, 0, -50, 1]), 3))
+  g.setAttribute('normal', new THREE.BufferAttribute(new Float32Array([0, 1, 0, 0, 1, 0, 0, 1, 0]), 3))
+  g.setAttribute('uv', new THREE.BufferAttribute(new Float32Array(6), 2))
+  return g
+}
 function scarChunkPatch(c, hit, r) {
   const ids = c.scarIds ||= [], keys = c.scarKeys ||= new Set(), R = r + 0.6, rows = []
   if (ids.length >= 48) return
-  const x0 = hit[0] - R, x1 = hit[0] + R, y0 = hit[1] - R, y1 = hit[1] + R, z0 = hit[2] - R, z1 = hit[2] + R, P = new THREE.Vector3()
+  const x0 = hit[0] - R, x1 = hit[0] + R, y0 = hit[1] - R, y1 = hit[1] + R, z0 = hit[2] - R, z1 = hit[2] + R
   c.visual.traverse(m => {
     const g = m.geometry
     if (!m.isMesh || m.isInstancedMesh || !g?.attributes.position || !g.attributes.normal) return
     const key = m.id + ':' + Math.round(hit[0] / 2) + ':' + Math.round(hit[2] / 2)
     if (keys.has(key)) return
     m.updateWorldMatrix(true, false)
-    const A = g.attributes.position, N = g.attributes.normal, I = g.index, n = I ? I.count : Math.min(A.count, g.drawRange.count || A.count), pos = [], nrm = []
-    const e = m.matrixWorld.elements, w = (i, o) => { P.fromBufferAttribute(A, i).applyMatrix4(m.matrixWorld); o.push(P.x, P.y, P.z) }
-    for (let t = 0; t + 2 < n; t += 3) {
-      const a = I ? I.getX(t) : t, b = I ? I.getX(t + 1) : t + 1, d = I ? I.getX(t + 2) : t + 2
-      let lo = [1e9, 1e9, 1e9], hi = [-1e9, -1e9, -1e9]
-      for (const i of [a, b, d]) { P.fromBufferAttribute(A, i).applyMatrix4(m.matrixWorld); lo = [Math.min(lo[0], P.x), Math.min(lo[1], P.y), Math.min(lo[2], P.z)]; hi = [Math.max(hi[0], P.x), Math.max(hi[1], P.y), Math.max(hi[2], P.z)] }
-      if (hi[0] < x0 || lo[0] > x1 || hi[1] < y0 || lo[1] > y1 || hi[2] < z0 || lo[2] > z1) continue
-      for (const i of [a, b, d]) { w(i, pos); nrm.push(N.getX(i), N.getY(i), N.getZ(i)) }
+    const e = m.matrixWorld.elements, e0 = e[0], e1 = e[1], e2 = e[2], e4 = e[4], e5 = e[5], e6 = e[6], e8 = e[8], e9 = e[9], e10 = e[10], e12 = e[12], e13 = e[13], e14 = e[14]
+    const bs = g.boundingSphere || (g.computeBoundingSphere(), g.boundingSphere)
+    if (bs) {
+      const sx = Math.hypot(e0, e1, e2), sy = Math.hypot(e4, e5, e6), sz = Math.hypot(e8, e9, e10), ms = Math.max(sx, sy, sz)
+      const cx = e0 * bs.center.x + e4 * bs.center.y + e8 * bs.center.z + e12, cy = e1 * bs.center.x + e5 * bs.center.y + e9 * bs.center.z + e13, cz = e2 * bs.center.x + e6 * bs.center.y + e10 * bs.center.z + e14
+      const br = bs.radius * ms + R
+      if (Math.abs(hit[0] - cx) > br || Math.abs(hit[1] - cy) > br || Math.abs(hit[2] - cz) > br) return
+    }
+    const A = g.attributes.position, N = g.attributes.normal, I = g.index, pa = A.array, na = N.array, ia = I?.array
+    const n = I ? I.count : Math.min(A.count, g.drawRange.count || A.count), pos = [], nrm = []
+    if (pa && na && A.itemSize === 3 && N.itemSize === 3 && !A.isInterleavedBufferAttribute && !N.isInterleavedBufferAttribute) {
+      const ident = e0 === 1 && e5 === 1 && e10 === 1 && e1 === 0 && e2 === 0 && e4 === 0 && e6 === 0 && e8 === 0 && e9 === 0
+      for (let t = 0; t + 2 < n; t += 3) {
+        const a = ia ? ia[t] * 3 : t * 3, b = ia ? ia[t + 1] * 3 : (t + 1) * 3, d = ia ? ia[t + 2] * 3 : (t + 2) * 3
+        let ax, ay, az, bx, by, bz, dx, dy, dz
+        if (ident) {
+          ax = pa[a] + e12; ay = pa[a + 1] + e13; az = pa[a + 2] + e14
+          bx = pa[b] + e12; by = pa[b + 1] + e13; bz = pa[b + 2] + e14
+          dx = pa[d] + e12; dy = pa[d + 1] + e13; dz = pa[d + 2] + e14
+        } else {
+          const pax = pa[a], pay = pa[a + 1], paz = pa[a + 2], pbx = pa[b], pby = pa[b + 1], pbz = pa[b + 2], pdx = pa[d], pdy = pa[d + 1], pdz = pa[d + 2]
+          ax = e0 * pax + e4 * pay + e8 * paz + e12; ay = e1 * pax + e5 * pay + e9 * paz + e13; az = e2 * pax + e6 * pay + e10 * paz + e14
+          bx = e0 * pbx + e4 * pby + e8 * pbz + e12; by = e1 * pbx + e5 * pby + e9 * pbz + e13; bz = e2 * pbx + e6 * pby + e10 * pbz + e14
+          dx = e0 * pdx + e4 * pdy + e8 * pdz + e12; dy = e1 * pdx + e5 * pdy + e9 * pdz + e13; dz = e2 * pdx + e6 * pdy + e10 * pdz + e14
+        }
+        if ((ax < x0 && bx < x0 && dx < x0) || (ax > x1 && bx > x1 && dx > x1) || (ay < y0 && by < y0 && dy < y0) || (ay > y1 && by > y1 && dy > y1) || (az < z0 && bz < z0 && dz < z0) || (az > z1 && bz > z1 && dz > z1)) continue
+        pos.push(ax, ay, az, bx, by, bz, dx, dy, dz)
+        nrm.push(na[a], na[a + 1], na[a + 2], na[b], na[b + 1], na[b + 2], na[d], na[d + 1], na[d + 2])
+      }
     }
     keys.add(key)
     if (!pos.length) return
@@ -35857,7 +36007,7 @@ function clearScars() {
   geoLevelChanged()
   scarBusy = true
   scarQueue.length = scarSurfaces.length = 0; groundStale = false
-  if (scarMesh) { scarMesh.removeFromParent(); scarMesh.geometry.dispose(); scarMesh.material.dispose(); scarMesh = null }
+  if (scarMesh) { scarMesh.removeFromParent(); scarMesh.geometry.dispose(); scarMesh = null }
 }
 function scarAt(hit, kind, seed) {
   if (scarQueue.length < 128 && SCARS[kind]) scarQueue.push({ hit, kind, seed })
@@ -35871,10 +36021,10 @@ function queueScars(list) {
 }
 function prepareScars() {
   if (scarsLater) return
-  const m = scarMesh = new THREE.Mesh(new THREE.BufferGeometry(), new THREE.MeshStandardMaterial({ map: scarMap(), transparent: true, alphaTest: .02,
-    depthWrite: false, polygonOffset: true, polygonOffsetFactor: -2, polygonOffsetUnits: -2 }))
+  const m = scarMesh = new THREE.Mesh(scarDummyGeo(), scarMaterial())
   m.renderOrder = 1
-  renderer.compile?.(m, camera, scene); renderer.initTexture?.(scarAtlas)
+  if (typeof inkPrepare === 'function') inkPrepare(m)
+  renderer.initTexture?.(scarAtlas)
   m.visible = false
   scarSend(scarSurfaces, true)
 }
@@ -36944,7 +37094,11 @@ function warmEffects() {
   fxWarmed ||= new THREE.Group().add(fxRibbon(3, [0, 1, 2], { blending: THREE.AdditiveBlending }),
     fxRibbon(3, [0, 1, 2], { fog: false, blending: THREE.AdditiveBlending }), fxSolid(new THREE.PlaneGeometry()), struckMesh(),
     ...effectTypes.map(k => effectBatch(k, new THREE.PlaneGeometry(), 1)), ...WHEEL_PARTS.map(w => wheelPart(w, 1)), snowOf(1),
-    ...Object.values(EFFECT_LOOKS).map(L => lookMesh(L, 1)), fxBare(tornadoEdge()), fxBare(craterLook()), craterSoot([0, 0, 0, 1, 0, 0, 0, 0, 1], [{ x: 0, z: 0, r: 1 }]), waterWarm(), ...goreWarm(), ...epSpotWarm())
+    ...Object.values(EFFECT_LOOKS).map(L => lookMesh(L, 1)), fxBare(tornadoEdge()), fxBare(craterLook()), craterSoot([0, 0, 0, 1, 0, 0, 0, 0, 1], [{ x: 0, z: 0, r: 1 }]),
+    new THREE.Mesh(scarDummyGeo(), scarMaterial()),
+    ...[...new Set(Object.values(IMPACT_WORDS).flat())].map(w => new THREE.Sprite(new THREE.SpriteMaterial({ ...FX, map: impactTexOf(w), fog: false, toneMapped: false, depthTest: false }))),
+    new THREE.Sprite(new THREE.SpriteMaterial({ map: smashCloud(), transparent: true, depthWrite: false, color: 0xffffff })),
+    waterWarm(), ...goreWarm(), ...epSpotWarm())
   boomWarm()
   return background.run('effects', function* () { yield* warmSceneSteps(activeLook || 'plain', [fxWarmed]) }, { gpu: true }).catch(e => frameFailed('effect preparation', e))
 }
@@ -40709,14 +40863,21 @@ function hookSend() {
   return true
 }
 const hookCheck = (ok, what) => { if (!ok) throw new TypeError(what) }
-const capJobs = []
+const capJobs = [], capPool = []
 let capCanvas = null, capDir = null
 function captureFrames(o = {}) {
   const num = (v, d, lo, hi) => clamp(Number.isFinite(+v) && v !== null && v !== undefined ? Math.round(+v) : d, lo, hi)
   const q = Number(o.quality), job = { n: num(o.n, 1, 1, 150), every: num(o.every, 1, 1, 900), width: num(o.width, 480, 64, 1920),
-    q: clamp(q > 1 ? q / 100 : q > 0 ? q : 0.6, 0.1, 0.95), skip: 0, frames: [], t0: now(), rows: [] }
+    q: clamp(q > 1 ? q / 100 : q > 0 ? q : 0.6, 0.1, 0.95), skip: 0, taken: 0, pending: 0, closed: false, frames: [], t0: now(), rows: [] }
   return new Promise(resolve => {
-    job.done = partial => { const i = capJobs.indexOf(job); if (i >= 0) capJobs.splice(i, 1); clearTimeout(job.timer); resolve({ frames: job.frames, ms: Math.round(now() - job.t0), ...partial ? { partial } : {} }) }
+    job.done = partial => {
+      if (job.closed) return
+      job.closed = true
+      const i = capJobs.indexOf(job); if (i >= 0) capJobs.splice(i, 1)
+      clearTimeout(job.timer)
+      const frames = partial ? job.frames.filter(f => f && f.url) : job.frames
+      resolve({ frames, ms: Math.round(now() - job.t0), ...partial ? { partial } : {} })
+    }
     job.timer = setTimeout(() => job.done('no frames for ' + Math.round(job.n * job.every / 5 + 20) + ' s: tab hidden or the game stopped?'), (job.n * job.every / 5 + 20) * 1000)
     capJobs.push(job)
   })
@@ -40725,12 +40886,13 @@ function capAfterDraw() {
   const cv = renderer?.domElement, me = selfChar()
   if (!cv || !cv.width) return
   for (const job of [...capJobs]) {
+    if (job.closed || job.taken >= job.n) continue
     if (job.skip-- > 0) continue
     job.skip = job.every - 1
     const w = Math.min(job.width, cv.width), h = Math.max(1, Math.round(cv.height * w / cv.width))
-    capCanvas ||= document.createElement('canvas')
-    if (capCanvas.width !== w || capCanvas.height !== h) { capCanvas.width = w; capCanvas.height = h }
-    const g = capCanvas.getContext('2d'); g.drawImage(cv, 0, 0, w, h)
+    const slot = capPool.pop() || document.createElement('canvas')
+    if (slot.width !== w || slot.height !== h) { slot.width = w; slot.height = h }
+    const g = slot.getContext('2d'); g.drawImage(cv, 0, 0, w, h)
     try { background.gpu('capture', 1, w + 'x' + h) } catch (e) { failN[88]++ }
     const r = v => Math.round(v * 100) / 100, hd = headingOf(input.yaw)
     const r3 = v => Math.round(v * 1000) / 1000, pos = me && [me.x, me.y, me.z], mesh = avatars.get(myId)?.mesh, drawn = mesh && [mesh.position.x, mesh.position.y, mesh.position.z], prev = job.motion
@@ -40738,13 +40900,28 @@ function capAfterDraw() {
       displayedStep: prev ? drawn.map((v, i) => r3(v - prev.drawn[i])) : null, ack: me.ack | 0, reconcileErr: isHost ? 0 : Number.isFinite(reconcileErr) ? r3(reconcileErr) : null, replayed: isHost ? 0 : replaySteps } : null
     job.motion = motion ? { pos, drawn } : null
     capDir ||= new THREE.Vector3()
-    job.frames.push({ url: capCanvas.toDataURL('image/jpeg', job.q), row: { t: Math.round(now() - job.t0), fps: Math.round(fps), w, h,
+    const row = { t: Math.round(now() - job.t0), fps: Math.round(fps), w, h,
       x: me && r(me.x), y: me && r(me.y), z: me && r(me.z), vx: me && r(me.vx || 0), vy: me && r(me.vy || 0), vz: me && r(me.vz || 0), speed: me && r(Math.hypot(me.vx || 0, me.vz || 0)),
       heading: Math.round(hd), facing: facing(input.yaw), pitch: Math.round(input.pitch * 180 / Math.PI), look: lookStats.look, grounded: !!me?.grounded, seated: !!(me && seatOf(me)),
       draws: renderer.info.render.calls, tris: renderer.info.render.triangles, motion,
       ...(c => c && now() - c.at < 100 ? { carCam: { x: r(c.cam[0]), y: r(c.cam[1]), z: r(c.cam[2]), heading: Math.round(headingOf(c.yaw)), pitch: Math.round(Math.asin(clamp(camera.getWorldDirection(capDir).y, -1, 1)) * 180 / Math.PI),
-        target: c.target.map(r), want: r(c.want), back: r(c.back), len: r(c.len), dist: r(c.dist), lag: r(c.lag), alpha: r(c.alpha) } } : {})(me && seatOf(me) || me && rideOf(me) ? carCamLast : null) } })
-    if (job.frames.length >= job.n) job.done()
+        target: c.target.map(r), want: r(c.want), back: r(c.back), len: r(c.len), dist: r(c.dist), lag: r(c.lag), alpha: r(c.alpha) } } : {})(me && seatOf(me) || me && rideOf(me) ? carCamLast : null) }
+    const idx = job.taken++, entry = { url: '', row }
+    job.frames[idx] = entry; job.pending++
+    const finishSlot = url => {
+      if (capPool.length < 8) capPool.push(slot)
+      entry.url = url
+      if (--job.pending === 0 && job.taken >= job.n) job.done()
+    }
+    if (typeof slot.toBlob === 'function') {
+      slot.toBlob(blob => {
+        if (!blob || job.closed) { finishSlot(''); return }
+        const fr = new FileReader()
+        fr.onload = () => finishSlot(String(fr.result || ''))
+        fr.onerror = () => finishSlot('')
+        fr.readAsDataURL(blob)
+      }, 'image/jpeg', job.q)
+    } else finishSlot(slot.toDataURL('image/jpeg', job.q))
   }
 }
 const AUTO_NAMES = { fwd: ['w', 'forward', 'up'], back: ['s', 'back', 'backward'], left: ['a', 'left'], right: ['d', 'right'], jump: ['space', 'jump'],
@@ -47455,7 +47632,7 @@ function slVenue(cell, P, ci, cj) {
     }
   }
 }
-const SL_SUB = { porch: 0.8, lane: 0.59, lane2: 0.1, inset: 1, walkers: 17, dogs: 1, prams: 1, stop: [2, 6], max: 24, walk: [45, 130], gap: 0,
+const SL_SUB = { porch: 0.8, lane: 0.59, lane2: 0.1, inset: 1, walkers: 17, dogs: 1, prams: 1, stop: [2, 6], max: 24, walk: [45, 130], gap: 12,
   ride: { share: 0.95, kerb: 0.5, corner: 0.8, cornerV: 2.0, up: 8, down: 6, swing: 8, clear: 0.65, near: 2 } }
 function slSubCell(bi, bj, force) {
   const key = 'sub ' + bi + ' ' + bj, st = slState
@@ -48141,7 +48318,12 @@ function slLieNote(ag, p, cx, cz, T) {
 }
 const slBodiesBuf = [], slBodyPool = []
 function slPanicTouchesBox(ag, p) {
-  if (ag.carrier) return true
+  if (ag.carrier) {
+    const ck = carriers.get(ag.carrier), P = ck?.pose(p.t)
+    if (!P) return false
+    const span = p.r + (ag.carrier.startsWith('air:') ? 96 : 48)
+    return Math.abs(P.x - p.x) <= span && Math.abs(P.z - p.z) <= span && Math.abs((P.y || 0) - (p.y || 0)) <= 48
+  }
   const b = ag.box
   if (!b) return true
   return b[0] <= p.x + p.r && b[2] >= p.x - p.r && b[1] <= p.z + p.r && b[3] >= p.z - p.r && Math.abs((ag.y || 0) - (p.y || 0)) < 7.5
@@ -48264,27 +48446,42 @@ function slRecFor(ag, t) {
   for (let pi = 0; pi < st.panics.length; pi++) {
     const p = st.panics[pi]
     if (p.t > t || t - p.t >= back && !slHeld(ag.id, p.key) || best && best.t >= p.t || ag.kind === SL_K.cyclist || ag.kind === SL_K.exit || ag.venue === 'boxing' || ag.venue === 'prison') continue
-    const kn = ag.pan?.get(p.key)
+    const kn = p._caught?.get(ag.id)
     if (kn === false || (kn === undefined && !slPanicTouchesBox(ag, p))) continue
     if (kn || slCaught(ag, p)) best = p
   }
   return best
 }
 const slTmp = { x: 0, z: 0, yaw: 0, mode: 0, v: 0, s: 0, i: 0, u: 0 }
-function slCaught(ag, p) {
-  const st = slState, back = STREET.backS * 1000, own = st.byId.get(ag.id)
-  let busy = !!(own?.some(r => r.t <= p.t && (r.kind === 14 || p.t - r.t < back || slHeld(ag.id, r.key))))
-  if (!busy) for (const q of st.panics) if (q !== p && q.t < p.t && (p.t - q.t < back || slHeld(ag.id, q.key)) && (ag.pan?.get(q.key) ?? slCaught(ag, q))) { busy = true; break }
+function slCaughtSingle(ag, p, own, back, busyUntil) {
+  const known = p._caught?.get(ag.id)
+  if (known !== undefined) return known
+  let busy = p.t < busyUntil || !!(own?.some(r => r.t <= p.t && (r.kind === 14 || p.t - r.t < back || slHeld(ag.id, r.key))))
   let hit = false
-  if (!busy && !(ag.born > p.t)) {
+  if (!busy && !(ag.born > p.t) && slPanicTouchesBox(ag, p)) {
     const q = slAmbient(ag, p.t, slTmp), py = p.y || 0
     if (ag.carrier) {
       const ck = carriers.get(ag.carrier), P = ck?.pose(p.t), w = P && carrierWorld(P, q.x, ag.ly, q.z)
       hit = !!w && Math.abs(w[1] - py) < 5.5 && Math.hypot(w[0] - p.x, w[2] - p.z) < Math.min(p.r, ag.carrier.startsWith('air:') ? 36 : 12)
     } else hit = Math.abs((ag.y || 0) - py) < 7.5 && Math.hypot(q.x - p.x, q.z - p.z) < p.r
   }
-  ;(ag.pan ||= new Map()).set(p.key, hit); if (ag.pan.size > 32) ag.pan.delete(ag.pan.keys().next().value)
+  ;(p._caught ||= new Map()).set(ag.id, hit)
   return hit
+}
+function slCaught(ag, p) {
+  const cached = p._caught?.get(ag.id)
+  if (cached !== undefined) return cached
+  const st = slState, back = STREET.backS * 1000, own = st.byId.get(ag.id), panics = st.panics
+  let busyUntil = -Infinity
+  for (let i = 0; i < panics.length; i++) {
+    const q = panics[i]
+    if (q === p || q.t >= p.t) continue
+    const qHit = q._caught?.get(ag.id)
+    if (qHit === true) { busyUntil = Math.max(busyUntil, slHeld(ag.id, q.key) ? Infinity : q.t + back); continue }
+    if (qHit === false || (p.t - q.t >= back && !slHeld(ag.id, q.key)) || !slPanicTouchesBox(ag, q)) continue
+    if (slCaughtSingle(ag, q, own, back, busyUntil)) busyUntil = Math.max(busyUntil, slHeld(ag.id, q.key) ? Infinity : q.t + back)
+  }
+  return slCaughtSingle(ag, p, own, back, busyUntil)
 }
 const slAheadP = { x: 0, z: 0, yaw: 0 }
 function slAhead(R, o, d, yaw) {
@@ -48857,6 +49054,11 @@ function slDodge(ag, p, ux, uz, T) {
   slAddRec([SL_REC.dodge, ag.id, Math.round(T), slR2(p.x), slR2(p.z), dir])
 }
 function slPanic(x, z, T, r = STREET.scareR, y = 0) {
+  if (y > 24) {
+    let nearCarrier = false
+    for (const ck of carriers.values()) { const P = ck.pose(T); if (P && Math.abs((P.y || 0) - y) < 12 && Math.hypot(P.x - x, P.z - z) < r + 96) { nearCarrier = true; break } }
+    if (!nearCarrier) return
+  }
   for (const p of slState.panics) if (Math.abs(p.t - T) < 3000 && Math.hypot(p.x - x, (p.y || 0) - y, p.z - z) < 8) return
   slAddRec([SL_REC.panic, 0, Math.round(T), slR2(x), slR2(z), r, slR2(y)])
   if (y < 4) slFlocksNear(x, z, r + 6, f => slScatter(f, x, z, T))
@@ -48883,7 +49085,7 @@ function slAnyPanicNear(st, ag, T) {
   const back = STREET.backS * 1000
   for (let i = 0; i < st.panics.length; i++) {
     const p = st.panics[i]
-    if (p.t <= T && (T - p.t < back || slHeld(ag.id, p.key)) && ag.pan?.get(p.key) !== false && slPanicTouchesBox(ag, p)) return true
+    if (p.t <= T && (T - p.t < back || slHeld(ag.id, p.key)) && p._caught?.get(ag.id) !== false && slPanicTouchesBox(ag, p)) return true
   }
   return false
 }
@@ -49019,7 +49221,11 @@ function slHostTick() {
   lap('sl chain')
   if ((st.tick = (st.tick || 0) + 1) % 3) return
   slRetire(st, T); slPrune(T); slForget(st); lap('sl prune')
-  for (const f of tracers) if (!st.tracerSeen.has(f)) { st.tracerSeen.add(f); if (Number.isFinite(f[0]) && Number.isFinite(f[2])) slPanic(f[0], f[2], T, STREET.scareR, Number.isFinite(f[1]) ? f[1] : 0) }
+  for (const f of tracers) if (!st.tracerSeen.has(f)) {
+    st.tracerSeen.add(f)
+    if (f[7] === 12 || (f[8] === -1 && f[9] === 1 && (f[1] || 0) > 14)) continue
+    if (Number.isFinite(f[0]) && Number.isFinite(f[2])) slPanic(f[0], f[2], T, STREET.scareR, Number.isFinite(f[1]) ? f[1] : 0)
+  }
   for (const c of players.values()) {
     if (c.dead > 0 || seatOf(c)) continue
     slFlocksNear(c.x, c.z, STREET.pigeonR, f => slScatter(f, c.x, c.z, T))
@@ -49254,7 +49460,7 @@ function slWarmStep() {
   st.warmJob = true
   background.run('sl-warm', function* () {
     while (slState === st && st.warmQ?.size) {
-      if (performance.now() - (st.warmAt || 0) < SL_SUB.gap) { yield 'frame'; continue }
+      if (performance.now() - (st.warmAt || 0) < 4) { yield 'frame'; continue }
       const next = st.warmQ.entries().next()
       if (next.done) break
       const [k, [i, j]] = next.value; st.warmQ.delete(k)
@@ -50846,11 +51052,18 @@ function slFrame(t, dt, obl) {
   let people = 0
   const cellsNear = slCellsNear; cellsNear.length = 0
   const frMark = st.frame
+  const cellT0 = performance.now()
+  let builtCells = 0
   for (let i = Math.max(0, ci0 - m); i <= Math.min(st.S - 1, ci0 + m); i++) for (let j = Math.max(0, cj0 - m); j <= Math.min(st.S - 1, cj0 + m); j++) {
     const X = (i - st.S / 2) * 96 + 48, Z = (j - st.S / 2) * 96 + 48
     if (!near(X, Z, D.ped + 85) || !(seen(X, 10, Z, 105) || cy > 45 && seen(X, cy, Z, 115))) continue
-    const c = slCell(i, j); c._nearF = frMark; cellsNear.push(c)
+    const key = i + ' ' + j
+    if (!st.cells.has(key) && builtCells > 0 && performance.now() - cellT0 > 2.2) { (st.warmQ ||= new Map()).set(key, [i, j]); continue }
+    const wasCached = st.cells.has(key), c = slCell(i, j)
+    if (!wasCached) builtCells++
+    c._nearF = frMark; cellsNear.push(c)
   }
+  if (st.warmQ?.size) slWarmStep()
   slSubNear.length = 0
   for (const c of slSubCellsIn(cx - D.ped - 10, cz - D.ped - 10, cx + D.ped + 10, cz + D.ped + 10, slSubNear)) if (seen(c.X + 75, 10, c.Z + 75, 130)) { c._nearF = frMark; cellsNear.push(c) }
   if (st.byId.size || slHold.size) {
@@ -62497,11 +62710,22 @@ function waterProbe() {
 let waterPaint = null
 function waterDebug(on) { for (const m of waterMeshes) { if (on) { m.userData.dbg ||= m.material; m.material = waterPaint ||= new THREE.MeshBasicMaterial({ color: 0xff2030, depthTest: false, side: THREE.DoubleSide }); m.frustumCulled = false } else if (m.userData.dbg) { m.material = m.userData.dbg; m.userData.dbg = null } } return waterMeshes.size }
 function waterWarm() {
-  const g = new THREE.BufferGeometry()
-  g.setAttribute('position', new THREE.BufferAttribute(new Float32Array([0, -50, 0, 1, -50, 0, 0, -50, 1]), 3))
-  g.setAttribute('normal', new THREE.BufferAttribute(new Float32Array([0, 1, 0, 0, 1, 0, 0, 1, 0]), 3))
-  g.setAttribute('color', new THREE.BufferAttribute(new Float32Array([0.1, 0.2, 0.25, 0.1, 0.2, 0.25, 0.1, 0.2, 0.25]), 3))
-  return new THREE.Mesh(g, waterMaterialFor('lake'))
+  const mk = (uv, glow) => {
+    const g = new THREE.BufferGeometry()
+    g.setAttribute('position', new THREE.BufferAttribute(new Float32Array([0, -50, 0, 1, -50, 0, 0, -50, 1]), 3))
+    g.setAttribute('normal', new THREE.BufferAttribute(new Float32Array([0, 1, 0, 0, 1, 0, 0, 1, 0]), 3))
+    g.setAttribute('color', new THREE.BufferAttribute(new Float32Array([0.1, 0.2, 0.25, 0.1, 0.2, 0.25, 0.1, 0.2, 0.25]), 3))
+    if (uv) g.setAttribute('uv', new THREE.BufferAttribute(new Float32Array(6), 2))
+    if (glow) g.setAttribute('faustGlow', new THREE.BufferAttribute(new Float32Array(3), 1))
+    return g
+  }
+  const grp = new THREE.Group(), g0 = mk(false, false), g1 = mk(false, true), g2 = mk(true, true)
+  const add = (g, kind, rs) => {
+    const m = new THREE.Mesh(g, waterMaterialFor(kind))
+    m.castShadow = false; m.receiveShadow = rs; m.userData.water = { kind, level: -1 }; grp.add(m)
+  }
+  add(g0, 'lake', false); add(g1, 'river', true); add(g2, 'chute', false); add(g2, 'foam', false)
+  return grp
 }
 let waterTest = null
 function waterTestPatch(x, z, size = 24, y = -0.7, kind = 'lake') {
