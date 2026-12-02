@@ -14613,7 +14613,7 @@ const faustLamp = { texture: null, order: null, count: null, city: null, built: 
 const faustLampUniforms = { faustLampGrid: { value: null }, faustLampArea: { value: new THREE.Vector4() },
   faustLampLight: { value: new THREE.Vector4() }, faustLampFade: { value: new THREE.Vector4() },
   faustHeroFill: { value: new THREE.Vector4() }, faustHeroRim: { value: new THREE.Vector4() },
-  faustAirCab: { value: [new THREE.Vector4(), new THREE.Vector4(), new THREE.Vector4(), new THREE.Vector4()] } }
+  faustAirCab: { value: [new THREE.Vector4(), new THREE.Vector4(), new THREE.Vector4(), new THREE.Vector4()] }, faustMoonLamp: { value: 0 } }
 function faustLampGrid(plans = FAUST_NIGHT.grid.plans) {
   const F = faustState, G = FAUST_NIGHT.grid, L = FAUST_NIGHT.lamps, U = faustLampUniforms, S = faustLamp
   if (!F || !camera || !LV.faust) { U.faustLampArea.value.w = 0; U.faustAirCab.value[0].w = 0; U.faustAirCab.value[2].w = 0; return }
@@ -14736,6 +14736,8 @@ if (faustAirCab[0].w > 0.0) {
 }
 `
 const faustLampGlsl = mode => mode === 'pbr' ? `
+{
+vec3 faustLampD0 = reflectedLight.directDiffuse;
 if (faustLampArea.w > 0.0) {
   vec3 faustP = cameraPosition + geometryPosition * mat3(viewMatrix);
   vec2 faustG = (faustP.xz - faustLampArea.xy) * faustLampArea.z;
@@ -14755,6 +14757,15 @@ if (faustLampArea.w > 0.0) {
       RE_Direct(faustLight, geometryPosition, geometryNormal, geometryViewDir, geometryClearcoatNormal, material, reflectedLight);
     }
   }
+}
+#ifdef FAUST_MOON_SPLIT
+if (faustMoonLamp > 0.0) {
+  float faustLampY = dot(reflectedLight.directDiffuse - faustLampD0, vec3(0.2126, 0.7152, 0.0722)), faustMoonY = dot(faustMoonD, vec3(0.2126, 0.7152, 0.0722));
+  float faustMoonK = faustMoonLamp * faustLampY / (faustLampY + faustMoonY + 1e-5);
+  reflectedLight.directDiffuse -= faustMoonD * faustMoonK;
+  reflectedLight.directSpecular -= faustMoonS * faustMoonK;
+}
+#endif
 }
 ` : faustLampGlslDiffuse(mode)
 const faustLampGlslDiffuse = wet => `
@@ -14788,7 +14799,17 @@ if (faustLampArea.w > 0.0) {
 function faustLampHook(shader, mode = false) {
   if (!shader.fragmentShader.includes('#include <lights_fragment_end>')) return
   Object.assign(shader.uniforms, faustLampUniforms)
-  shader.fragmentShader = FAUST_LAMP_PARS + shader.fragmentShader.replace('#include <lights_fragment_end>', '#include <lights_fragment_end>' + faustLampGlsl(mode) + FAUST_AIRCAB_GLSL)
+  const fs = mode === 'pbr' ? faustMoonSplit(shader.fragmentShader) : shader.fragmentShader
+  shader.fragmentShader = FAUST_LAMP_PARS + (mode === 'pbr' && !shader.fragmentShader.includes('faustMoonLamp;') ? 'uniform float faustMoonLamp;\n' : '') + fs.replace('#include <lights_fragment_end>', '#include <lights_fragment_end>' + faustLampGlsl(mode) + FAUST_AIRCAB_GLSL)
+}
+function faustMoonSplit(fs) {
+  const cut = '#if ( NUM_DIR_LIGHTS > 0 ) && defined( RE_Direct )'
+  if (fs.includes('faustMoonD0')) return fs
+  const src = fs.includes('#include <lights_fragment_begin>') ? fs.replace('#include <lights_fragment_begin>', THREE.ShaderChunk.lights_fragment_begin) : fs
+  const a = src.indexOf(cut), b = a < 0 ? -1 : src.indexOf('#pragma unroll_loop_end', a), e = b < 0 ? -1 : src.indexOf('#endif', b)
+  if (e < 0) return fs
+  return src.slice(0, a) + 'vec3 faustMoonD0 = reflectedLight.directDiffuse, faustMoonS0 = reflectedLight.directSpecular;\n' + src.slice(a, e + 6) +
+    '\nvec3 faustMoonD = reflectedLight.directDiffuse - faustMoonD0, faustMoonS = reflectedLight.directSpecular - faustMoonS0;\n#define FAUST_MOON_SPLIT\n' + src.slice(e + 6)
 }
 THREE.Material.prototype.onBeforeCompile = function (shader) { faustLampHook(shader) }
 function faustHeroHook(shader) {
@@ -31943,14 +31964,14 @@ function* realBoxesWarm(root, preNodes = null) {
     const trees = m === M.stone && !!o.userData.feat && !!g.attributes.color && !!g.attributes.normal
     const treeDone = !trees || g.userData.realTrees === pos && g.userData.realTreesVersion === pos.version
     if (boxDone && treeDone) continue
-    if (!boxDone) yield* realBoxesSteps(g)
+    if (!boxDone) {
+      yield* realBoxesSteps(g)
+      yield* geometryWarm(root, [o], (g.attributes.realBox?.array.byteLength || 0) + (g.attributes.realBoxY?.array.byteLength || 0))
+    }
     if (!treeDone) {
       if (!g.attributes.faustLayer) g.setAttribute('faustLayer', new THREE.BufferAttribute(new Float32Array(pos.count).fill(-2), 1))
       yield* realFeatTreesSteps(g)
     }
-    const addBytes = (g.attributes.realBox?.array.byteLength || 0) + (g.attributes.realBoxY?.array.byteLength || 0) +
-      (trees ? (g.attributes.realTree?.array.byteLength || 0) + (g.attributes.faustLayer?.array.byteLength || 0) : 0)
-    yield* geometryWarm(root, [o], addBytes)
   }
 }
 function ringWarmProbe() {
@@ -32789,9 +32810,9 @@ const REAL_TIERS = {
   low:    { msaa: 0, ao: 0,  ssr: 0,  shafts: 0, bloom: 3, bloomFrom: 2, lamps: 2, tex: 512,  scale: 0.75 },
 }
 const realOverride = {}
-const REAL_GRADE = { exposure: 2.0, bloom: 0.14, threshold: 3.2, saturation: 0.8, shadows: [0.9, 1.0, 1.12],
+const REAL_GRADE = { exposure: 2.4, lift: [0.0026, 0.0032, 0.0050], bloom: 0.14, threshold: 3.2, saturation: 0.8, shadows: [0.9, 1.0, 1.12],
   highlights: [1.07, 1.0, 0.9], vignette: 0.5, grain: 0.018, ao: 0.9, ssr: 1, shafts: 1, beams: 0.33 }
-const REAL_SKY = { moon: [-28, 18, 14], moonColor: 0xb8d3ff, moonLight: 1.4, hemi: 0.06, fog: 0x1a1e27, fogDensity: 0.003,
+const REAL_SKY = { moon: [-28, 18, 14], moonColor: 0xb8d3ff, moonLight: 1.4, hemi: 0.8, moonLamp: 0.9, dust: 0.22, fog: 0x1a1e27, fogDensity: 0.003,
   fogHeight: 90, bounce: 0.3, road: 1.5 }
 const REAL_LAYERS = ['stone', 'brick', 'concrete', 'asphalt', 'setts', 'granite']
 const REAL_FILES = {
@@ -33473,7 +33494,7 @@ RealSurf realSurface() {
     fs = swap(fs, '#include <metalnessmap_fragment>', 'float metalnessFactor = realS.metal;')
     fs = swap(fs, '#include <normal_fragment_maps>', 'normal = normalize((viewMatrix * vec4(realS.normal, 0.0)).xyz);')
     fs = swap(fs, '#include <emissivemap_fragment>', 'totalEmissiveRadiance = realS.emit;')
-    fs = swap(fs, '#include <aomap_fragment>', `#if defined(REAL_ORNAMENT) || defined(REAL_GROUND)\n if (abs(vRealKind - 32.0) > 0.5) {\n   float realBounce = ${REAL_SKY.bounce.toFixed(4)} * (abs(vRealKind - ${REAL_KIND.asphalt.toFixed(1)}) < 0.5 ? ${REAL_SKY.road.toFixed(2)} : 1.0) * smoothstep(0.5, 0.8, normalize(vRealN).y);\n   reflectedLight.indirectDiffuse += BRDF_Lambert(diffuseColor.rgb) * vec3(1.0, 0.88, 0.74) * realBounce;\n }\n#endif\n` + '#include <aomap_fragment>\n bool rIsLeaf = abs(vRealKind - 32.0) < 0.5;\n if (rIsLeaf) {\n   reflectedLight.indirectDiffuse += BRDF_Lambert(diffuseColor.rgb) * vec3(0.74, 0.94, 0.92) * (0.50 * smoothstep(-0.4, 0.85, normalize(vRealN).y) + 0.45);\n   reflectedLight.directDiffuse *= vec3(0.40, 0.66, 0.54) * 0.42;\n   vec3 rLeafL = reflectedLight.directDiffuse / max(diffuseColor.rgb, vec3(1e-4));\n   reflectedLight.directDiffuse = diffuseColor.rgb * rLeafL / (1.0 + rLeafL / 5.0);\n   reflectedLight.directSpecular *= 0.25;\n }\n reflectedLight.indirectDiffuse *= realS.ao; reflectedLight.indirectSpecular *= realS.ao * (rIsLeaf ? 0.02 : 1.0); reflectedLight.directDiffuse *= mix(1.0, realS.ao, 0.55);')
+    fs = swap(fs, '#include <aomap_fragment>', `#if defined(REAL_ORNAMENT) || defined(REAL_GROUND)\n if (abs(vRealKind - 32.0) > 0.5) {\n   float realBounce = ${REAL_SKY.bounce.toFixed(4)} * (abs(vRealKind - ${REAL_KIND.asphalt.toFixed(1)}) < 0.5 ? ${REAL_SKY.road.toFixed(2)} : 1.0) * smoothstep(0.5, 0.8, normalize(vRealN).y);\n   reflectedLight.indirectDiffuse += BRDF_Lambert(diffuseColor.rgb) * vec3(1.0, 0.88, 0.74) * realBounce;\n }\n#endif\n` + '#include <aomap_fragment>\n bool rIsLeaf = abs(vRealKind - 32.0) < 0.5;\n if (rIsLeaf) {\n   reflectedLight.indirectDiffuse += BRDF_Lambert(diffuseColor.rgb) * vec3(0.74, 0.94, 0.92) * (0.50 * smoothstep(-0.4, 0.85, normalize(vRealN).y) + 0.45);\n   reflectedLight.directDiffuse *= vec3(0.32, 0.62, 0.56) * 0.40;\n   vec3 rLeafL = reflectedLight.directDiffuse / max(diffuseColor.rgb, vec3(1e-4));\n   reflectedLight.directDiffuse = diffuseColor.rgb * rLeafL / (1.0 + rLeafL / 3.0);\n   reflectedLight.directSpecular *= 0.25;\n }\n reflectedLight.indirectDiffuse *= realS.ao; reflectedLight.indirectSpecular *= realS.ao * (rIsLeaf ? 0.02 : 1.0); reflectedLight.directDiffuse *= mix(1.0, realS.ao, 0.55);')
     fs = swap(fs, '#include <opaque_fragment>', '#include <opaque_fragment>\n gl_FragColor.a = 1.0 - realS.reflect;')
     shader.vertexShader = vs; shader.fragmentShader = fs
     if (kind === 'far') faustSpireShader(shader)
@@ -33705,14 +33726,12 @@ const REAL_CHAR_PBR_FRAG = `
   #endif
   gRealSkin = rcAnySkin; gRealCloth = rcCloth; gRealEye = 0.0; gRealCape = 0.0;
   vec2 rcWvU = vec2(vRealCharP.x + vRealCharP.z * 0.72, vRealCharP.y - vRealCharP.z * 0.35);
-  float rcFwW = max(length(fwidth(rcWvU)), 1e-5);
-  float rcNearFine = 1.0 - smoothstep(0.0045, 0.0145, rcFwW);
+  float rcFwW = max(length(fwidth(vRealCharP)), 1e-5);
+  float rcNearFine = 1.0 - smoothstep(0.00032, 0.00073, rcFwW);
   float rcNearMed = 1.0 - smoothstep(0.012, 0.040, rcFwW);
   float rcPore = realChNoise(vRealCharP * 185.0);
   float rcSkinBlotch = realChNoise(vRealCharP * 42.0 + vec3(2.1, 5.7, 1.3)) * 0.6 + rcPore * 0.4;
-  float rcWarp = sin(rcWvU.x * 330.0), rcWeft = sin(rcWvU.y * 330.0);
-  float rcTwill = sin((rcWvU.x + rcWvU.y * 0.85) * 220.0);
-  float rcWeave = clamp(0.5 + 0.24 * rcWarp * rcWeft + 0.26 * rcTwill, 0.0, 1.0);
+  float rcWeave = clamp(0.5 + 0.9 * (realChNoise(vRealCharP * 620.0) - 0.5) + 0.5 * (realChNoise(vRealCharP * 1350.0 + vec3(3.7, 1.9, 6.1)) - 0.5) * (1.0 - smoothstep(0.00015, 0.00033, rcFwW)), 0.0, 1.0);
   float rcSlub = realChNoise(vRealCharP * 28.0 + vec3(4.7, 2.1, 8.3)) * 0.58 + realChNoise(vRealCharP * 8.5 + vec3(1.3, 6.4, 2.9)) * 0.42;
   if (rcSkin > 0.01) {
     vec3 warmSk = mix(rcC, pow(max(rcC, vec3(1e-4)), vec3(0.96, 1.05, 1.14)) * vec3(1.10, 0.92, 0.82), 0.62);
@@ -33751,8 +33770,8 @@ const REAL_CHAR_PBR_FRAG = `
   #ifdef REAL_HAS_CAPE
     if (vCapeMark.x > 0.20) {
       float cpW = smoothstep(0.20, 0.65, vCapeMark.x);
-      float cpPleat = 0.5 + 0.5 * sin(vRealCharP.x * 26.0 + sin(vRealCharP.y * 5.2) * 1.35);
-      vec3 cpWool = max(diffuseColor.rgb, vec3(0.022, 0.023, 0.028)) * (0.74 + 0.52 * cpPleat) * mix(1.0, 0.88 + 0.24 * rcWeave, rcNearFine);
+      float cpPleat = realChNoise(vRealCharP * vec3(3.2, 1.1, 3.2) + vec3(1.7, 4.2, 8.3));
+      vec3 cpWool = max(diffuseColor.rgb, vec3(0.022, 0.023, 0.028)) * (0.90 + 0.20 * cpPleat) * mix(1.0, 0.88 + 0.24 * rcWeave, rcNearFine);
       diffuseColor.rgb = mix(diffuseColor.rgb, cpWool, cpW);
       roughnessFactor = mix(roughnessFactor, 0.88 + 0.08 * rcWeave, cpW);
       metalnessFactor = mix(metalnessFactor, 0.0, cpW);
@@ -33773,16 +33792,16 @@ const REAL_CHAR_BUMP_FRAG = `
     }
   }
   float rcNearP = 1.0 - smoothstep(0.0055, 0.018, rcFw);
-  float rcNearW = 1.0 - smoothstep(0.0045, 0.015, rcFw);
+  float rcNearW = 1.0 - smoothstep(0.00032, 0.00073, rcFw);
   float rcNearF = 1.0 - smoothstep(0.012, 0.042, rcFw);
   if (rcNearP + rcNearW + rcNearF > 0.01) {
     vec2 bUv = vec2(vRealCharP.x + vRealCharP.z * 0.72, vRealCharP.y - vRealCharP.z * 0.35);
     float rcHp = (realChNoise(vRealCharP * 190.0) - 0.5) * 0.0022 * rcNearP * gRealSkin;
-    float wGrid = sin(bUv.x * 330.0) * sin(bUv.y * 330.0) * 0.55 + sin((bUv.x + bUv.y * 0.85) * 220.0) * 0.45;
+    float wGrid = (realChNoise(vRealCharP * 620.0 + vec3(1.3, 8.1, 4.4)) - 0.5) * 1.4 + (realChNoise(vRealCharP * 1350.0 + vec3(5.2, 2.6, 9.0)) - 0.5) * 0.6 * (1.0 - smoothstep(0.00015, 0.00033, rcFw));
     float wFold = (realChNoise(vRealCharP * 26.0 + vec3(3.1, 7.4, 1.9)) - 0.5) * 0.0042 * rcNearF;
-    float rcHw = (wGrid * 0.0032 * rcNearW + wFold) * gRealCloth;
+    float rcHw = (wGrid * 0.0006 * rcNearW + wFold) * gRealCloth;
     #ifdef REAL_HAS_CAPE
-      if (gRealCape > 0.1) rcHw += sin(vRealCharP.x * 26.0 + sin(vRealCharP.y * 5.2) * 1.35) * 0.0065 * rcNearF * gRealCape;
+      if (gRealCape > 0.1) rcHw += (realChNoise(vRealCharP * vec3(8.5, 1.6, 8.5) + vec3(5.1, 2.3, 7.7)) - 0.5) * 0.0060 * rcNearF * gRealCape;
     #endif
     float rcHl = (realChNoise(vRealCharP * 95.0 + vec3(3.1, 7.4, 1.9)) - 0.5) * 0.0020 * rcNearP * clamp(1.0 - gRealSkin - gRealCloth - gRealEye, 0.0, 1.0);
     float rcH = rcHp + rcHw + rcHl;
@@ -34202,11 +34221,18 @@ function realCarMaterial(orig, R) {
         if (cChrome) { metalnessFactor = 0.94; roughnessFactor = mix(0.16, 0.08, cWetUp); }
         else if (cCoat) { metalnessFactor = max(metalnessFactor, 0.20); roughnessFactor = mix(roughnessFactor * 0.62, 0.05, cWetUp * 0.65); }
         else if (cTire) { metalnessFactor = 0.02; roughnessFactor = mix(0.84, 0.52, realWet * 0.5); }`)
+      .replace('#include <aomap_fragment>', `#include <aomap_fragment>
+        {
+          float cFr = pow(1.0 - saturate(dot(geometryNormal, geometryViewDir)), 3.0);
+          vec3 cGlow = vec3(0.055, 0.060, 0.080) * mix(0.55, 1.0, clamp(normalize(vRealCarWN).y * 0.5 + 0.5, 0.0, 1.0));
+          reflectedLight.indirectSpecular += cGlow * (0.18 + 0.82 * cFr) * (1.0 - roughnessFactor * 0.7);
+          reflectedLight.indirectDiffuse += BRDF_Lambert(material.diffuseColor) * vec3(0.10, 0.105, 0.125);
+        }`)
       .replace('#include <opaque_fragment>', `#include <opaque_fragment>
         float rCarRefl = clamp((1.0 - roughnessFactor) * (0.44 + 0.34 * metalnessFactor), 0.0, 0.76);
         gl_FragColor.a = 1.0 - rCarRefl;`)
   }
-  m.customProgramCacheKey = () => 'real-car-1|' + attr + '-' + atlas
+  m.customProgramCacheKey = () => 'real-car-2|' + attr + '-' + atlas
   return m
 }
 function realRailMaterial(orig, R) {
@@ -34532,17 +34558,39 @@ function* realExtraWarm(R, hdrTarget) {
   mats.push(pCrown)
   R.swaps.set(pCrown, realOwn(R, realCrownMaterial(pCrown, R), { geometry: tri }, false))
   addMesh(tri, pCrown, true, true)
-  if (worldGroup && faustState?.materials) {
-    let feat = null
-    worldGroup.traverse(o => { if (!feat && o.isMesh && !o.isInstancedMesh && o.userData?.feat && o.material === faustState.materials.stone && o.geometry?.attributes?.color) feat = o })
-    if (feat) yield* realBoxesWarm(worldGroup, [feat])
-  }
   try {
     yield* warmSceneSteps('realistic', [grp])
   } finally {
     for (const c of grp.children) if (c.isInstancedMesh) c.dispose()
     for (const g of geos) g.dispose()
     for (const m of mats) m.dispose()
+  }
+  yield* realOriginalsWarm(R)
+}
+function* realOriginalsWarm(R) {
+  if (activeLook === 'realistic') return
+  const grp = new THREE.Group(), saved = []
+  grp.name = 'real originals'
+  const keep = src => {
+    const m = src?.material
+    if (!m || Array.isArray(m) || !src.geometry || m.userData?.isRealSwap) return
+    const o = src.isInstancedMesh ? new THREE.InstancedMesh(src.geometry, m, 1) : new THREE.Mesh(src.geometry, m)
+    if (src.isInstancedMesh && src.instanceColor) o.instanceColor = new THREE.InstancedBufferAttribute(new Float32Array(3), 3)
+    o.receiveShadow = !!src.receiveShadow; o.frustumCulled = false; o.visible = true
+    grp.add(o)
+    if (!saved.some(e => e[0] === m)) { saved.push([m, R.swaps.get(m)]); R.swaps.set(m, null) }
+  }
+  for (const t of (faustState?.farDraws || []).slice(0, 1)) keep(t)
+  if (typeof periodFleet !== 'undefined' && periodFleet?.ready) {
+    for (const im of periodFleet.inst?.meshes?.values() || []) keep(im)
+    for (const w of Object.values(periodFleet.wheels || {})) keep(w)
+  }
+  if (typeof airKits !== 'undefined') for (const K of Object.values(airKits)) K.scene?.traverse(n => { if (n.isMesh && !n.isSkinnedMesh) keep(n) })
+  try {
+    if (grp.children.length) yield* warmSceneSteps('realistic', [grp])
+  } finally {
+    for (const c of grp.children) if (c.isInstancedMesh) c.dispose()
+    for (const [m, prev] of saved) { if (prev === undefined) R.swaps.delete(m); else R.swaps.set(m, prev) }
   }
 }
 
@@ -34721,7 +34769,7 @@ function realCrownMaterial(orig, R) {
           float rCrTuft = rCrNoise(vRealCrW * 6.0 + vec3(3.1, 7.4, 5.2));
           float rCrNeedle = mix(0.5, rCrNoise(vRealCrW * 22.0 - vec3(6.4, 2.9, 8.1)), rCrNear);
           float rCrShelf = 0.5 + 0.5 * sin(vRealCrL.y * 38.0 + rCrTuft * 2.4);
-          diffuseColor.rgb = vec3(0.0055, 0.0240, 0.0135) * mix(0.55, 1.30, rCrTuft * 0.45 + rCrNeedle * 0.55) * mix(0.74, 1.0, rCrShelf) * (0.62 + 0.48 * rCrVar);
+          diffuseColor.rgb = vec3(0.0130, 0.0560, 0.0320) * mix(0.55, 1.30, rCrTuft * 0.45 + rCrNeedle * 0.55) * mix(0.74, 1.0, rCrShelf) * (0.62 + 0.48 * rCrVar);
           diffuseColor.rgb *= mix(1.0, 0.82, realWet * 0.5);
           gRealCrH = (rCrTuft - 0.5) * 0.024 + (rCrNeedle - 0.5) * 0.010 + (rCrShelf - 0.5) * 0.010;
         }`)
@@ -34735,21 +34783,26 @@ function realCrownMaterial(orig, R) {
           if (abs(det) > 1e-10) normal = normalize(abs(det) * normal - sign(det) * (dFdx(gRealCrH) * r1 + dFdy(gRealCrH) * r2));
         }`)
       .replace('#include <aomap_fragment>', `#include <aomap_fragment>
-        reflectedLight.directDiffuse *= vec3(0.40, 0.66, 0.54) * 0.42;
+        reflectedLight.directDiffuse *= vec3(0.32, 0.62, 0.56) * 0.40;
         {
           vec3 rCrL = reflectedLight.directDiffuse / max(diffuseColor.rgb, vec3(1e-4));
-          reflectedLight.directDiffuse = diffuseColor.rgb * rCrL / (1.0 + rCrL / 5.0);
+          reflectedLight.directDiffuse = diffuseColor.rgb * rCrL / (1.0 + rCrL / 3.0);
         }
         reflectedLight.directSpecular *= 0.12;
-        reflectedLight.indirectSpecular *= 0.05;`)
+        reflectedLight.indirectSpecular *= 0.05;
+        reflectedLight.indirectDiffuse += BRDF_Lambert(diffuseColor.rgb) * vec3(0.74, 0.94, 0.92) * (0.50 * smoothstep(-0.4, 0.85, inverseTransformDirection(normal, viewMatrix).y) + 0.45);`)
   }
-  m.customProgramCacheKey = () => 'real-crown-2'
+  m.customProgramCacheKey = () => 'real-crown-3'
   return m
 }
 function realOwn(R, r, o, inSky) {
   R.owned.push(r)
   if (!inSky && !inkPatched.has(r)) inkPrepare({ traverse: fn => fn({ material: r, geometry: o?.geometry }) }, false)
   return r
+}
+const REAL_GENERIC_HOOK = /^(ghost-dither|gun-finish|boxpaint|cape-shade|cap-cloth|ink|ink-output|faust-stone-glow)(-\d+)?$|^rigsuit\d+$|^surf-[\w-]+$|^\d+$/
+function realGenericKey(key) {
+  return String(key).split('|').every(p => !p || /[\s(){}]/.test(p) || REAL_GENERIC_HOOK.test(p))
 }
 function realSwapFor(R, m, o, inSky = false) {
   if (!m || m.userData?.isRealSwap) return null
@@ -34783,6 +34836,7 @@ function realSwapFor(R, m, o, inSky = false) {
     for (const pm of FAUST_POSTER_MATS.values()) if (m === pm) return realOwn(R, realPosterWallMaterial(m, R), o, inSky)
   }
   if (m.isSpriteMaterial && m.map?.userData.faustOwned && m.color.getHex() === 0xb3c2d6) return R.mats.cloud
+  if (!realGenericKey(key)) return null
   if (m.isMeshStandardMaterial && m.transparent && m.opacity < 0.9 && !m.map && m.blending === THREE.NormalBlending) return realOwn(R, realRailGlassMaterial(m), o, inSky)
   if (m.isMeshStandardMaterial && o?.isInstancedMesh && typeof weatherCrowns !== 'undefined' && weatherCrowns.has(o)) return realOwn(R, realCrownMaterial(m, R), o, inSky)
   const isCharRig = m.isMeshStandardMaterial && !m.userData?.gunFinish && (o?.isSkinnedMesh || capeShaded.has(m) || !!m.userData?.boxPaint || !!m.userData?.capCloth || m.name === 'maniak' || m.name === 'maniak_alistair' || m.name === 'puppet_felt' || m.name === 'faust_regalia')
@@ -34842,6 +34896,7 @@ function realSwap(R, s, tier, undo) {
   const hemi = s.children.find(o => o.isHemisphereLight)
   if (hemi) put(hemi, 'intensity', REAL_SKY.hemi + RAIN.flash.real[0] * weather.flash * (WEATHER_LOOKS.realistic ? 1 : 0))
   if (sunLight) put(sunLight, 'intensity', REAL_SKY.moonLight + RAIN.flash.real[1] * weather.flash * (WEATHER_LOOKS.realistic ? 1 : 0))
+  put(faustLampUniforms.faustMoonLamp, 'value', REAL_SKY.moonLamp)
   for (const l of F?.localLights || []) put(l, 'intensity', 0)
   s.add(R.lampGroup); undo.push([null, () => s.remove(R.lampGroup)])
   if (F?.skyScene) { put(F.skyScene, 'environment', R.env.texture); R.dome.position.copy(camera.position); F.skyScene.add(R.dome); undo.push([null, () => F.skyScene.remove(R.dome)]) }
@@ -35032,7 +35087,7 @@ void main() {
     + texture2D(tLow, vUv).rgb * 0.25;
   gl_FragColor = vec4(texture2D(tSrc, vUv).rgb + u * 0.54, 1.0);
 }`,
-  final: `uniform sampler2D tColor, tBloom; uniform float uExposure, uBloom, uBloomN, uSat, uVignette, uGrain, uTime; uniform vec3 uShadows, uHighlights;
+  final: `uniform sampler2D tColor, tBloom; uniform float uExposure, uBloom, uBloomN, uSat, uVignette, uGrain, uTime; uniform vec3 uShadows, uHighlights, uLift;
 vec3 agxCurve(vec3 x) { vec3 x2 = x * x, x4 = x2 * x2; return 15.5 * x4 * x2 - 40.14 * x4 * x + 31.96 * x4 - 6.868 * x2 * x + 0.4298 * x2 + 0.1191 * x - 0.00232; }
 vec3 agx(vec3 c) {
   c = mat3(0.842479062253094, 0.0423282422610123, 0.0423756549057051, 0.0784335999999992, 0.878468636469772, 0.0784336, 0.0792237451477643, 0.0791661274605434, 0.879142973793104) * c;
@@ -35046,6 +35101,7 @@ float h12(vec2 p) { vec3 q = fract(vec3(p.xyx) * 0.1031); q += dot(q, q.yzx + 33
 void main() {
   vec3 c = (realSafe(texture2D(tColor, vUv).rgb) + realSafe(texture2D(tBloom, vUv).rgb) * uBloom / uBloomN) * uExposure;
   c = agx(c);
+  c += uLift * (1.0 - smoothstep(0.0, 0.06, dot(c, vec3(0.2126, 0.7152, 0.0722))));
   float l = dot(c, vec3(0.2126, 0.7152, 0.0722));
   c = mix(vec3(l), c, uSat) * mix(uShadows, uHighlights, smoothstep(0.0, 0.45, l));
   vec2 q = vUv - 0.5; c *= 1.0 - uVignette * dot(q, q) * 1.5;
@@ -35135,7 +35191,7 @@ function* realInitSteps() {
   Object.assign(R.pass.down.uniforms, { tSrc: { value: null }, uSrcTexel: { value: new THREE.Vector2() }, uFirst: { value: 0 }, uThreshold: { value: REAL_GRADE.threshold } })
   Object.assign(R.pass.up.uniforms, { tSrc: { value: null }, tLow: { value: null }, uLowTexel: { value: new THREE.Vector2() } })
   Object.assign(R.pass.final.uniforms, { tColor: { value: null }, tBloom: { value: null }, uExposure: { value: 1 }, uBloom: { value: 0 }, uBloomN: { value: 1 }, uSat: { value: 1 },
-    uVignette: { value: 0 }, uGrain: { value: 0 }, uTime: { value: 0 }, uShadows: { value: new THREE.Vector3() }, uHighlights: { value: new THREE.Vector3() } })
+    uVignette: { value: 0 }, uGrain: { value: 0 }, uTime: { value: 0 }, uShadows: { value: new THREE.Vector3() }, uHighlights: { value: new THREE.Vector3() }, uLift: { value: new THREE.Vector3() } })
   Object.assign(R.pass.fxaa.uniforms, { tColor: { value: null } })
   return realState = R
 }
@@ -35223,7 +35279,7 @@ function realRender(raw, s, cam) {
     for (let i = T.up.length - 1; i >= 0; i--) { const u = U.up.uniforms, low = i === T.up.length - 1 ? T.down[i + 1] : T.up[i + 1]
       u.tSrc.value = T.down[i].texture; u.tLow.value = low.texture; u.uLowTexel.value.set(1 / low.width, 1 / low.height); realPassTo(raw, R, 'up', T.up[i]) }
     const F = U.final.uniforms, G = REAL_GRADE
-    F.tColor.value = frame.texture; F.tBloom.value = (T.up[0] || T.down[0]).texture; F.uExposure.value = G.exposure * (1 - 0.1 * weatherLit()); F.uBloom.value = G.bloom * (1 - 0.5 * weatherLit()); F.uBloomN.value = Math.max(1, tier.bloom);
+    F.tColor.value = frame.texture; F.tBloom.value = (T.up[0] || T.down[0]).texture; F.uExposure.value = G.exposure * (1 - 0.1 * weatherLit()); F.uLift.value.fromArray(G.lift); F.uBloom.value = G.bloom * (1 - 0.5 * weatherLit()); F.uBloomN.value = Math.max(1, tier.bloom);
     F.uSat.value = G.saturation; F.uVignette.value = G.vignette; F.uGrain.value = G.grain; F.uTime.value = R.uniforms.time.value
     F.uShadows.value.set(...G.shadows); F.uHighlights.value.set(...G.highlights)
     if (tier.msaa) realPassTo(raw, R, 'final', out)
@@ -42166,6 +42222,7 @@ const PARTICLE_MAX = 2048
 function burst(kind, x, y, z, dx, dy, dz, hex, scale = 1) {
   if (!fxQ || fxQ.kinds[kind].sys.particleNum >= PARTICLE_MAX) return
   const P = fxQ.kinds[kind], row = PARTICLES[kind], c = fxQ.c.setHex(row.color ?? hex).lerp(fxQ.w, row.hot || 0)
+  if (!row.add && activeLook === 'realistic') { const hi = Math.max(c.r, c.g, c.b), lo = Math.min(c.r, c.g, c.b); c.multiplyScalar(REAL_SKY.dust + (1 - REAL_SKY.dust) * THREE.MathUtils.smoothstep((hi - lo) / Math.max(hi, 1e-3), 0.35, 0.6)) }
   P.color.color.set(c.r, c.g, c.b, 1)
   glowAxis.set(dx, dy, dz).normalize()
   fxQ.q.setFromUnitVectors(fxQ.z, glowAxis)
