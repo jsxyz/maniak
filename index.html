@@ -19743,11 +19743,14 @@ const chainSpec = c => GAME.participantOf(c)?.chain
 const WHIRL_HIT = { gap: 0.4 }
 const BLOCK_THROW_LEAD = 0.3
 const whirlSpin = q => 9 + 29 * q
+const BLOCK_SLAM = { near: 4, far: 16, min: 1.8, wind: 0.12, T: 0.34, hold: 0.14, apex: 1.9, back: 0.35, arc: 0.28, yank: 24, keep: 0.5, radius: 3.2, grow: 1, dmg: [1.1, 0.7], knock: [0.8, 0.5], fall: 0.55, lift: 0.5, crowd: 16, plow: [0.3, 0.5], car: 3, rock: 2.4 }
+const blockSlamHand = c => { const B = BLOCK_SLAM, u = c.chain.age, k = clamp(u / B.wind, 0, 1), d = clamp((u - B.wind) / (B.T - B.wind), 0, 1), f = 0.15 - 0.3 * k + 0.75 * d, h = 1.2 + 0.4 * k - 0.95 * d
+  return [c.x - Math.sin(c.yaw) * f, c.y + h, c.z - Math.cos(c.yaw) * f] }
 const WHIRL = { right: 0.3, back: 0.2, up: 0.35, reach: 1.45, lift: 0, tilt: 0.2, fist: 0.22, fistGrow: 0.08, fistUp: 0.85, lead: 0.55, leadGrow: 0.35 }
 const whirlCentre = (x, y, z, yaw) => [x + Math.cos(yaw) * WHIRL.right + Math.sin(yaw) * WHIRL.back, y + WHIRL.up, z - Math.sin(yaw) * WHIRL.right + Math.cos(yaw) * WHIRL.back]
 const whirlFist = (C, block, charge) => { const a = Math.atan2(block[2] - C[2], block[0] - C[0]) + WHIRL.lead + WHIRL.leadGrow * charge, r = WHIRL.fist + WHIRL.fistGrow * charge
   return [C[0] + Math.cos(a) * r, C[1] + WHIRL.fistUp, C[2] + Math.sin(a) * r] }
-const chainHand = c => c.chain?.phase === 1 && c.chain.p ? whirlFist(whirlCentre(c.x, c.y, c.z, c.yaw), c.chain.p, c.chain.charge) : [c.x + Math.cos(c.yaw) * 0.46, c.y + 0.5, c.z - Math.sin(c.yaw) * 0.46]
+const chainHand = c => c.chain?.phase === 1 && c.chain.p ? whirlFist(whirlCentre(c.x, c.y, c.z, c.yaw), c.chain.p, c.chain.charge) : c.chain?.phase === 6 ? blockSlamHand(c) : [c.x + Math.cos(c.yaw) * 0.46, c.y + 0.5, c.z - Math.sin(c.yaw) * 0.46]
 const whirling = (c, inp) => !!inp.descend && !c.tie && !c.water && !!chainSpec(c)
 const chainGap = (a, b) => Math.hypot(...a.map((v, i) => v - b[i]))
 function chainClear(c) {
@@ -19866,7 +19869,7 @@ function chainSweep(g, from, to) {
 function chainSolve(c, g, dt) {
   const a = chainHand(c), b = g.p, dist = chainGap(a, b), len = dist + (g.phase === 3 ? 0.035 : Math.min(0.45, dist * 0.04))
   const E = !g.carrier && c.rappel?.edge
-  if (!g.carrier && !E && chainLine(a, b)) return false
+  if (!g.carrier && !E && g.phase !== 6 && chainLine(a, b)) return false
   if (E) {
     const L1 = chainGap(a, E), L2 = chainGap(E, b), T = L1 + L2 || 1
     g.nodes = Array.from({ length: CHAIN_N }, (_, j) => { const d = j / (CHAIN_N - 1) * T; return d <= L1 ? a.map((v, i) => v + (E[i] - v) * d / (L1 || 1)) : E.map((v, i) => v + (b[i] - v) * (d - L1) / (L2 || 1)) })
@@ -19915,9 +19918,12 @@ function chainIntent(c, inp, dt) {
   let g = c.chain
   if (!g && inp.descend && !c.water && !c.chainLock && !(c.springT > 0) && !smashDiving(c) && !c.mantle && !c.mantleFall && !c.hayT && !objs.some(o => o.heldBy === c.id)) { chainBegin(c); g = c.chain }
   if (!inp.descend) c.chainLock = false
+  const slamPress = !!inp.fire && !c.blockFire || !!inp.alt && !c.blockAlt && c.grounded
+  c.blockFire = !!inp.fire; c.blockAlt = !!inp.alt
   if (!g) return
   g.age += dt; g.reeling = false
-  if (g.phase === 1) {
+  if (g.phase === 1 && inp.descend && slamPress) blockSlamBegin(c, g)
+  else if (g.phase === 1) {
     if (inp.descend) {
       g.charge = Math.min(1, g.charge + dt / S.full); g.angle += whirlSpin(g.charge) * dt
       const hand = chainHand(c), C = whirlCentre(c.x, c.y, c.z, c.yaw)
@@ -19974,7 +19980,8 @@ function chainIntent(c, inp, dt) {
     const [fx, , fz] = aimDir(inp.yaw, 0)
     forceVec.setValue((fx * inp.f - fz * inp.r) * 18, 0, (fz * inp.f + fx * inp.r) * 18)
     if (!wall) c.body.applyCentralForce(forceVec)
-  } else if(g.phase===4||g.phase===5){g.reeling=!!inp.descend;chainLoose(c,g,inp,dt)}
+  } else if (g.phase === 6) blockSlamStep(c, g, inp, dt)
+  else if(g.phase===4||g.phase===5){g.reeling=!!inp.descend;chainLoose(c,g,inp,dt)}
   if (c.chain && !chainSolve(c, g, dt)) { chainClear(c); c.chainLock = !!inp.descend }
 }
 function chainAfter(c) {
@@ -19985,10 +19992,10 @@ function chainAfter(c) {
 }
 function chainPack(c) {
   const g = c.chain
-  return g ? [g.phase, r2(g.charge), r2(g.age), r2(g.len), ...g.p.map(r2), ...g.v.map(r2), +g.reeling, ...g.nodes.flat().map(r2), +(g.phase===3), ...(g.surface||[0,0,0]).map(r2), ...(g.normal||[0,1,0]).map(r4), ...(g.incoming||[0,0,-1]).map(r4), g.lodgeId||0, r2(g.impactSpeed||0), g.object??-1, ...rappelPack(c)] : 0
+  return g ? [g.phase, r2(g.charge), r2(g.age), r2(g.len), ...g.p.map(r2), ...g.v.map(r2), +g.reeling, ...g.nodes.flat().map(r2), +(g.phase===3||g.phase===6&&!!g.surface), ...(g.surface||[0,0,0]).map(r2), ...(g.normal||[0,1,0]).map(r4), ...(g.incoming||[0,0,-1]).map(r4), g.lodgeId||0, r2(g.impactSpeed||0), g.object??-1, ...rappelPack(c)] : 0
 }
 function chainRead(v) {
-  return Array.isArray(v) && (v.length === 24 + CHAIN_N * 3 || v.length === 31 + CHAIN_N * 3) && v.every(Number.isFinite) && [1, 2, 3, 4, 5].includes(v[0]) &&
+  return Array.isArray(v) && (v.length === 24 + CHAIN_N * 3 || v.length === 31 + CHAIN_N * 3) && v.every(Number.isFinite) && [1, 2, 3, 4, 5, 6].includes(v[0]) &&
     [0,1].includes(v[62]) && (!v[62] || Math.hypot(...v.slice(66,69)) > 0.8 && Math.hypot(...v.slice(66,69)) < 1.2) && v[1] >= 0 && v[1] <= 1 && v[2] >= 0 && v[3] >= 0 && v[3] < 100 && v.slice(4, 10).every(n => Math.abs(n) < 40000) && v.slice(11, 62).every(n => Math.abs(n) < 40000) ? v : null
 }
 function chainBetween(q, p, k) {
@@ -19999,7 +20006,7 @@ function chainBetween(q, p, k) {
 function haymakerCharge(c, dt, inp) {
   const G = primaryOf(c)
   if (!G?.hayWind) return chargeUp(c, 'altCharge', G, primaryId(c), c.dead <= 0 && !!inp.alt, dt)
-  if (c.dead > 0 || seatOf(c) || c.leap || smashDiving(c) || c.mantle || c.springT > SPRING_TAP || c.chain?.phase === 1) { c.hayT = c.hayAge = 0; c.hayReady = false; return null }
+  if (c.dead > 0 || seatOf(c) || c.leap || smashDiving(c) || c.mantle || c.springT > SPRING_TAP || c.chain?.phase === 1 || c.chain?.phase === 6) { c.hayT = c.hayAge = 0; c.hayReady = false; return null }
   c.hayAge = c.hayAge > 0 && c.hayAge < G.rate ? c.hayAge + dt : 0
   if (c.hayT > 0) { c.hayT = Math.max(0, c.hayT - dt); if (!c.hayT) c.hayReady = true }
   if (!inp.alt || c.hayT || c.hayReady || c.spCool > 0) return null
@@ -20125,6 +20132,98 @@ function chainLoose(c,g,inp,dt) {
     const hit=g.age>0.14&&chainSweep(g,g.p,p)
     if(hit||n<0.7||g.age>3){chainClear(c);return}chainPlace(g,p)
   }
+}
+function blockSlamTarget(c, range) {
+  const [yaw, pitch] = aimAngles(c), dir = aimDir(yaw, pitch), h = []
+  let q = chainAimPoint(c, range).map((v, i) => v - dir[i] * 0.35)
+  if (Math.hypot(q[0] - c.x, q[2] - c.z) < BLOCK_SLAM.min) q = [c.x - Math.sin(yaw) * BLOCK_SLAM.min, Math.max(q[1], c.y + 0.5), c.z - Math.cos(yaw) * BLOCK_SLAM.min]
+  staticRay(...q, 0, -1, 0, 80, h, chainMask())
+  return h.length >= 6 ? { p: h.slice(0, 3), n: h.slice(3, 6) } : { p: [q[0], c.y - c.h - c.r, q[2]], n: [0, 1, 0] }
+}
+const blockSlamPower = g => { const G = blockAttack(), B = BLOCK_SLAM; return { ...G, dmg: G.dmg * (B.dmg[0] + B.dmg[1] * g.charge), knock: G.knock * (B.knock[0] + B.knock[1] * g.charge) } }
+function blockSlamHurt(c, v, P, dir) {
+  strike(c, v, P, ...dir)
+  achEvent(c.id, 'chain')
+  if (downed(v)) c.blockKills = [...c.blockKills || [], v]
+  for (const f of impactFx(v, gunNamed('Cinderblock'), v.dead > 0)) { f.push(c.id); tracers.push(f) }
+}
+function blockSlamBegin(c, g) {
+  const fx = -Math.sin(c.yaw), fz = -Math.cos(c.yaw), B = BLOCK_SLAM
+  Object.assign(g, { phase: 6, age: 0, start: [g.p[0] - c.x, g.p[1] - c.y, g.p[2] - c.z], apex: [-fx * B.back, B.apex, -fz * B.back], drop: null, hitAt: undefined, slamHit: new Set(), hits: new Map(), surface: null, v: [0, 0, 0] })
+}
+function blockSlamStep(c, g, inp, dt) {
+  const B = BLOCK_SLAM, from = g.p, at = [c.x, c.y, c.z]
+  if (g.hitAt === undefined && g.age < B.wind) {
+    const k = g.age / B.wind, e = k * k * (3 - 2 * k), to = at.map((v, i) => v + g.start[i] + (g.apex[i] - g.start[i]) * e + (i === 1 ? Math.sin(Math.PI * e) * 0.3 : 0))
+    g.v = to.map((v, i) => (v - from[i]) / dt); chainPlace(g, to); return
+  }
+  if (g.hitAt === undefined) {
+    if (!g.drop) {
+      const T = blockSlamTarget(c, B.near + (B.far - B.near) * g.charge), a = g.p.slice(), flat = Math.hypot(T.p[0] - a[0], T.p[2] - a[2])
+      g.drop = { ...T, a, m: [(a[0] + T.p[0]) / 2, Math.max(a[1], T.p[1]) + 0.4 + B.arc * flat, (a[2] + T.p[2]) / 2] }
+    }
+    const D = g.drop, k = clamp((g.age - B.wind) / (B.T - B.wind), 0, 1), w = k * k
+    const to = D.a.map((v, i) => (1 - w) ** 2 * v + 2 * w * (1 - w) * D.m[i] + w * w * D.p[i])
+    g.v = to.map((v, i) => (v - from[i]) / dt)
+    const wall = chainSweep(g, from, to), person = chainCharacterHit(c, g, from, to, wall)
+    if (person && !g.slamHit.has(person.victim.id)) {
+      const v = person.victim, dx = v.x - c.x, dz = v.z - c.z, n = Math.hypot(dx, dz) || 1
+      g.slamHit.add(v.id); blockSlamHurt(c, v, blockSlamPower(g), [dx / n * 0.86, B.lift, dz / n * 0.86])
+      chainImpact(c, person.p, person.dir.map(u => -u), Math.hypot(...g.v), 2)
+    }
+    if (wall) blockSlamImpact(c, g, chainSurface(wall.p, g.v), wall.ptr)
+    else if (k >= 1) blockSlamImpact(c, g, { point: to, normal: D.n })
+    else chainPlace(g, to)
+    return
+  }
+  const hold = Math.max(B.T, g.hitAt) + B.hold
+  if (g.age < hold) return
+  g.surface = null
+  const hand = chainHand(c), d = hand.map((v, i) => v - g.p[i]), n = Math.hypot(...d) || 1
+  if ((inp.descend ? Math.hypot(g.p[0] - c.x, g.p[2] - c.z) < WHIRL.reach + 0.25 && Math.abs(g.p[1] - hand[1]) < 1.6 || n < 0.9 : n < 0.7) || g.age > hold + 1.5) { blockSlamDone(c, g, inp); return }
+  if (g.age < hold + 0.08) { g.v = g.normal.map(u => u * 6); chainPlace(g, g.p.map((v, i) => v + g.v[i] * dt)); return }
+  const to = g.p.map((v, i) => v + d[i] / n * Math.min(n, B.yank * dt))
+  g.v = d.map(u => u / n * B.yank)
+  const wall = chainSweep(g, from, to), person = chainCharacterHit(c, g, from, to, wall), key = person && 'y' + person.victim.id
+  if (person && !(g.age - (g.hits.get(key) ?? -9) < WHIRL_HIT.gap)) {
+    const P = blockSlamPower(g)
+    g.hits.set(key, g.age); blockSlamHurt(c, person.victim, { ...P, dmg: P.dmg * B.plow[0], knock: P.knock * B.plow[1] }, [person.dir[0], 0.25, person.dir[2]])
+    chainImpact(c, person.p, person.dir.map(u => -u), B.yank, 2)
+  }
+  if (wall) blockSlamDone(c, g, inp)
+  else chainPlace(g, to)
+}
+function blockSlamImpact(c, g, S, ptr) {
+  const B = BLOCK_SLAM, speed = Math.hypot(...g.v), dir = speed > 0.01 ? g.v.map(v => v / speed) : [0, -1, 0], R = B.radius + B.grow * g.charge, P = blockSlamPower(g), at = S.point
+  const o0 = ptr !== undefined && objs.find(o => o.body && A.getPointer(o.body) === ptr), moving = !!o0 || ptr !== undefined && carrierBodies.has(ptr)
+  Object.assign(g, { hitAt: g.age, v: [0, 0, 0], surface: at, normal: S.normal, incoming: dir, impactSpeed: blockAttack().refSpeed * (2 + 1.2 * g.charge) })
+  chainPlace(g, at.map((v, i) => v + S.normal[i] * 0.1))
+  for (const v of players.values()) {
+    if (!chainEligible(c, v) || g.slamHit.has(v.id)) continue
+    const dx = v.x - at[0], dz = v.z - at[2], flat = Math.hypot(dx, dz), d = Math.hypot(flat, Math.max(0, Math.abs(v.y - at[1]) - v.h - v.r))
+    if (d > R) continue
+    const ux = flat > 0.05 ? dx / flat : dir[0], uz = flat > 0.05 ? dz / flat : dir[2], m = Math.hypot(ux, uz) || 1, k = 1 - B.fall * d / R
+    g.slamHit.add(v.id); blockSlamHurt(c, v, { ...P, dmg: P.dmg * k, knock: P.knock * k }, [ux / m * 0.86, B.lift, uz / m * 0.86])
+  }
+  const ax = at[0] - c.x, az = at[2] - c.z, an = Math.hypot(ax, az) || 1, away = [ax / an, az / an]
+  for (const o of objs) {
+    if (!o.body || o.heldBy === c.id) continue
+    const dx = o.x - at[0], dy = o.y - at[1], dz = o.z - at[2], d = Math.hypot(dx, dy, dz), reach = R + (o.V ? 1.5 : 0)
+    if (o !== o0 && d > reach) continue
+    const flat = Math.hypot(dx, dz) || 1, k = o === o0 ? 1 : 1 - B.fall * Math.min(1, d / reach), H = { ...P, dmg: P.dmg * k, knock: P.knock * k * (o.V ? B.car : 1) }
+    if (o === o0) strikeObject(c, o, H, away[0] * 0.8, -0.6, away[1] * 0.8, ...at); else strikeObject(c, o, H, dx / flat * 0.8, 0.6, dz / flat * 0.8)
+    if (o.V) { const w = o.body.getAngularVelocity(), ux = o === o0 ? away[0] : dx / flat, uz = o === o0 ? away[1] : dz / flat, r = B.rock * k; velVec.setValue(w.x() + uz * r, w.y(), w.z() - ux * r); o.body.setAngularVelocity(velVec); o.body.activate() }
+  }
+  if (LV.faust) {
+    if (at[1] < 2.5) try { GAME.streetLife?.blast?.(at[0], at[2], { radius: R, dmg: P.dmg, knock: B.crowd }, c) } catch (e) { failN[125]++ }
+    dsBlockHit(at, S.normal); dsBlast(at[0], at[1], at[2], R * 0.6, 2)
+  }
+  if (moving) { g.lodgeId = ++chainSerial; g.surface = null } else chainMark(g)
+  tracers.push([...at.map(r2), ...S.normal.map(r2), gunNamed('Cinderblock'), 10, c.id, r2(R), r2(speed), g.lodgeId, moving ? 4 : 3])
+}
+function blockSlamDone(c, g, inp) {
+  if (inp.descend && !c.water) Object.assign(g, { phase: 1, age: 0, charge: g.charge * BLOCK_SLAM.keep, angle: Math.atan2(g.p[2] - c.z, g.p[0] - c.x), v: [0, 0, 0], hits: new Map(), drop: null, hitAt: undefined, surface: null })
+  else { chainClear(c); c.chainLock = !!inp.descend }
 }
 function chainMarksTake(rows,t) {
   if(!Number.isFinite(t)||t<=chainMarksAt||!Array.isArray(rows)||rows.length>32||!rows.every(m=>Array.isArray(m)&&m.length===13&&m.every(Number.isFinite)&&Number.isSafeInteger(m[0])&&m[0]>0&&m.slice(2,5).every(v=>Math.abs(v)<40000)&&Number.isInteger(m[12])&&m[12]>=-1&&m[12]<OBJ_MAX&&m[11]>=0&&m[11]<200&&Math.hypot(...m.slice(5,8))>0.8&&Math.hypot(...m.slice(5,8))<1.2))return
@@ -25380,7 +25479,7 @@ function flinch(h, c, G, ux, uy, uz, mag) {
   h.knUp = 0; if (!(h.kdT > 0)) { h.stagT = Math.max(h.stagT || 0, dur); if (isFaustBoss(h)) { h.charge = 0; h.lead = null; h.faustEngaged = true; h.faustGreetUntil = 0; h.faceChgAt = h.faceShotAt = -1e9; h.cool = Math.max(h.cool || 0, dur + 1.0); h.faustRecUntil = (tickAt || now()) + Math.round((dur + 1.15) * 1000) } }
 }
 GAME.poise = { stagger: (h, by, weight) => staggerOf(h, by, weight), steady: h => h.steadyT > 0 }
-const braced = c => c.hayT > 0 || c.hayAge > 0 && c.hayAge < 0.7 || c.springT > SPRING_TAP || !!c.leap || c.chain?.phase === 1
+const braced = c => c.hayT > 0 || c.hayAge > 0 && c.hayAge < 0.7 || c.springT > SPRING_TAP || !!c.leap || c.chain?.phase === 1 || c.chain?.phase === 6
 function poiseTick(c, dt) {
   if (c.volleys?.size) for (const [k, e] of c.volleys) if ((e.t -= dt) <= 0) c.volleys.delete(k)
   if (c.stagW > 0) c.stagW -= dt
@@ -25656,7 +25755,7 @@ function resolveShot(shooter, targets, onKill, viewT, G, gunId) {
 }
 
 function fireHitscan(shooter, targets, onKill, viewT, late) {
-  if (shooter.dead > 0 || !late && shooter.cool > 0 || shooter.hayT > 0 || shooter.springT > SPRING_TAP || shooter.leap || smashDiving(shooter) || shooter.mantle || shooter.chain?.phase === 1 || holdsFire(shooter)) return []
+  if (shooter.dead > 0 || !late && shooter.cool > 0 || shooter.hayT > 0 || shooter.springT > SPRING_TAP || shooter.leap || smashDiving(shooter) || shooter.mantle || shooter.chain?.phase === 1 || shooter.chain?.phase === 6 || holdsFire(shooter)) return []
   const G = punchOf(shooter, GUNS[shooter.gun], late)
   const gunId = shooter.gun
   if (!late && shooter.ammo <= 0) { shooter.gun = 0; shooter.ammo = Infinity; return [] }
@@ -32824,8 +32923,8 @@ function rigAnimate(a, want, dt, t) {
   else if (a.chainState?.[0] === 2 && a.chainState[2] < 0.5 && !airborne) { name = 'block_throw'; once = true; fade = 0.05 }
   else if (K.rappelHold && rappelMove(a.chainState) !== undefined) { const m = rappelMove(a.chainState); name = [K.rappelHold, K.rappelHang, K.rappelClimb, K.rappelR, K.rappelL, K.rappelHop, K.rappelCoil, K.rappelSwing][m] || K.rappelHold; once = m >= 5; fade = 0.12 }
   else if (K.reel && (a.moveState === 5 || a.chainState?.[0] === 3 && a.chainState[10])) { name = K.reel; fade = 0.12 }
-  else if (a.chainState?.[0] >= 3 && (airborne || want === 4 || hold === 'swing')) { name = K.climb; fade = 0.15 }
-  else if (a.chainState?.[0] >= 3 && !(want === 1 || !standCarry && v > 0.6)) { name = K.idle; fade = 0.15 }
+  else if (a.chainState?.[0] >= 3 && a.chainState[0] < 6 && (airborne || want === 4 || hold === 'swing')) { name = K.climb; fade = 0.15 }
+  else if (a.chainState?.[0] >= 3 && a.chainState[0] < 6 && !(want === 1 || !standCarry && v > 0.6)) { name = K.idle; fade = 0.15 }
   else if (a.moveState === 3) name = K.leap
   else if (a.moveState === 4) { name = K.run; rate = clamp(v / (M.pace.run * H), 0.8, 1.6); fade = 0.12 }
   else if (swimReq) {
@@ -32958,7 +33057,7 @@ function rigAnimate(a, want, dt, t) {
   const hayOn = !!hayClip && a.hayAge > 0 && hayT < (HAY.end ?? hayClip.duration) && !(R.hayCut && a.hayAge >= R.hayCut)
   if (R.over?.clock !== undefined && !hayOn) R.over = null
   if (hayOn) R.over = { clip: hayClip, t0: 0, at: t - a.hayAge * 1000, clock: hayT, from: R.over?.clock !== undefined ? R.over.from : rigFrom(M, R.over, t) }
-  if (a.chainState?.[0] === 1 || down || (K.recover && (stag || R.name === K.recover))) R.over = null
+  if (a.chainState?.[0] === 1 || a.chainState?.[0] === 6 || down || (K.recover && (stag || R.name === K.recover))) R.over = null
   partsRig(a, R, M, t)
   const stepAge = a.strikeStep !== undefined && a.strikeStage < 3 ? (t - a.strikeStep) / 1000 : -1, lead = PUNCHES[a.strikeStage || 0].lead
   R.lungeT = stepAge >= 0 && stepAge < lead + 0.18 ? stepAge / lead : R.hayStood && a.hayAge > 0.22 && a.hayAge < 0.62 ? (a.hayAge - 0.22) / 0.2 : -1
@@ -33015,7 +33114,7 @@ function rigAnimate(a, want, dt, t) {
   const rigFloor = a.mesh.position.y - a.spec.h - a.spec.r - R.boatDrop, faustDead = R.M === MODELS.faust && a.dying >= 0.25, downFloor = R.lod < 2 && (a.dying < 0 && down || faustDead) && !airborne && !a.swimming && !SOLE.holds.has(hold)
   if (R.lod < 2 && (a.dying < 0 || faustDead) && !SOLE.holds.has(hold) && (downFloor || R.downLift > 1e-4)) rigDownFloor(a, R, rigFloor, dt, downFloor)
   else R.downLift = 0
-  if (R.lod < 2 && a.dying < 0 && !down && !airborne && !a.swimming && !SOLE.holds.has(hold) && !(a.chainState?.[0] >= 3) && (M.boxGuard || bodyOf(a.spec.model) === 'maniak')) rigSoleFloor(a, R, rigFloor, dt)
+  if (R.lod < 2 && a.dying < 0 && !down && !airborne && !a.swimming && !SOLE.holds.has(hold) && !(a.chainState?.[0] >= 3 && a.chainState[0] < 6) && (M.boxGuard || bodyOf(a.spec.model) === 'maniak')) rigSoleFloor(a, R, rigFloor, dt)
   else R.soleLift = 0
   if (R.carryHold) rigCarry(a, R, overW)
   if (a.dealId !== undefined) dealRig(a, R, dt, t)
@@ -33436,8 +33535,9 @@ function rigMovePose(a, R, want, t) {
   const smk = a.smk || 0, chg = a.chgAt !== undefined ? (t - a.chgAt) / (DIS_S * 1000) : 2
   const charge = a.moveState === 1 ? clamp(a.moveCharge || 0, 0, 1) : -1, air = a.moveState === 3, age = a.hayAge || 0
   const whirl = Array.isArray(a.chainState) && a.chainState[0] === 1 ? clamp(a.chainState[1] || 0, 0, 1) : -1
-  const reel = Array.isArray(a.chainState) && a.chainState.length >= 24 + CHAIN_N * 3 && a.chainState[0] >= 3 ? (a.chainState[10] ? 1 : 0) : -1
-  if (!(smk > 0) && !(chg >= 0 && chg < 1) && whirl < 0 && reel < 0 && charge < 0 && !air && !(age > 0 && age < 0.9) && a.moveState !== 4 && !R.ml) {
+  const slam = Array.isArray(a.chainState) && a.chainState[0] === 6 ? Math.max(0, a.chainState[2] || 0) : -1
+  const reel = Array.isArray(a.chainState) && a.chainState.length >= 24 + CHAIN_N * 3 && a.chainState[0] >= 3 && a.chainState[0] < 6 ? (a.chainState[10] ? 1 : 0) : -1
+  if (!(smk > 0) && !(chg >= 0 && chg < 1) && whirl < 0 && slam < 0 && reel < 0 && charge < 0 && !air && !(age > 0 && age < 0.9) && a.moveState !== 4 && !R.ml) {
     if(R.name==='idle'){const l=R.bones.get('foot_l'),r=R.bones.get('foot_r');l?.getWorldPosition(rigV);r?.getWorldPosition(rigU);R.moveFoot=Math.min(rigV.y,rigU.y)-a.mesh.position.y}
     return
   }
@@ -33479,7 +33579,7 @@ function rigMovePose(a, R, want, t) {
     rotate(lower,from.subVectors(hand,el),to.subVectors(target,el))
   }
   const feet = () => {R.bones.get('foot_l')?.getWorldPosition(leftFoot);R.bones.get('foot_r')?.getWorldPosition(rightFoot);return Math.min(leftFoot.y,rightFoot.y)}
-  const moving = want === 1 || (a.v || 0) > 0.6, planted = !air && !ml && want !== 2 && want !== 3 && want !== 6 && !(whirl >= 0 && moving) && !(reel >= 0 && (moving || want === 4 || R.name === R.M.clips.climb)), floor = a.mesh.position.y + (R.moveFoot ?? -a.spec.h-a.spec.r+0.10)
+  const moving = want === 1 || (a.v || 0) > 0.6, planted = !air && !ml && want !== 2 && want !== 3 && want !== 6 && !((whirl >= 0 || slam >= 0) && moving) && !(reel >= 0 && (moving || want === 4 || R.name === R.M.clips.climb)), floor = a.mesh.position.y + (R.moveFoot ?? -a.spec.h-a.spec.r+0.10)
   if (ml) {
     const sm = THREE.MathUtils.smoothstep, P = MANTLE_POSE, mt = (t - ml.at) / 1000, [fx, fz] = ml.f, up = ml.end === undefined ? 1 : 1 - sm(t - ml.end, 0, ml.mount ? P.mount.let : 250)
     const e = sm(mt * 1000, 0, P.armsIn) * up, kt = sm(mt * 1000, P.tuckIn[0], P.tuckIn[1]) * up, Q = ml.mount ? P.mount : null
@@ -33573,6 +33673,26 @@ function rigMovePose(a, R, want, t) {
     }
     arm('l', [0.62, 1.24 + 0.05 * Math.sin(round), 0.02], [0.95, 0.95, -0.55])
     if (ease < 1) keep.forEach((b, i) => b.quaternion.copy(was[i].slerp(b.quaternion, ease)))
+  } else if (slam >= 0) {
+    const g = a.chainState, sm = THREE.MathUtils.smoothstep, B = BLOCK_SLAM, aloft = want === 2 || want === 3 || want === 6 || a.moveState >= 2
+    const up = sm(slam, 0, B.wind), down = sm(slam, B.wind, B.T), back = sm(slam, B.T + B.hold, B.T + B.hold + 0.25)
+    const over = up * (1 - down), crunch = down * (1 - 0.6 * back), k = aloft ? 0.5 : 1
+    turn('spine_01', [1, 0, 0], (0.22 * crunch - 0.10 * over) * k); turn('spine_02', [1, 0, 0], (0.26 * crunch - 0.16 * over) * k); turn('spine_03', [1, 0, 0], (0.12 * crunch - 0.10 * over) * k); turn('Head', [1, 0, 0], 0.12 * over - 0.24 * crunch)
+    if (!moving && !aloft) for (const side of ['l', 'r']) { turn('thigh_' + side, [1, 0, 0], -0.34 * crunch); turn('calf_' + side, [1, 0, 0], 0.56 * crunch); turn('foot_' + side, [1, 0, 0], -0.22 * crunch) }
+    R.inst.updateMatrixWorld(true); R.inst.getWorldQuaternion(rootQ)
+    const [mid, aim, fist] = S.slam ||= Array.from({ length: 3 }, () => new THREE.Vector3()), ul = R.bones.get('upperarm_l'), ur = R.bones.get('upperarm_r')
+    if (ul && ur) {
+      ul.getWorldPosition(mid); ur.getWorldPosition(aim); mid.lerp(aim, 0.5)
+      aim.set(g[4], g[5], g[6]).sub(mid); if (aim.lengthSq() < 1e-4) aim.set(0, 1, 0); aim.normalize()
+      const keep = ['upperarm_r', 'lowerarm_r', 'hand_r', 'upperarm_l', 'lowerarm_l', 'hand_l'].map(n => R.bones.get(n)).filter(Boolean), was = keep.map(b => b.quaternion.clone())
+      for (const [side, s, pole] of [['r', -1, [-1.0, 0.9, -0.5]], ['l', 1, [1.0, 0.9, -0.5]]]) {
+        fist.copy(mid).addScaledVector(aim, 0.62 - 0.22 * back); R.inst.worldToLocal(fist); fist.x += s * 0.07
+        arm(side, fist.toArray(), pole)
+      }
+      const w = sm(slam, 0, 0.05)
+      if (w < 1) keep.forEach((b, i) => b.quaternion.copy(was[i].slerp(b.quaternion, w)))
+    }
+    a.reelGrip = R.frame
   } else if (reel >= 0) {
     const g = a.chainState, p = a.mesh.position, yaw = a.mesh.rotation.y
     const V = S.reel ||= Array.from({ length: 6 }, () => new THREE.Vector3()), [from, dir, fist, at, lean, grip] = V
@@ -37091,7 +37211,15 @@ function drawChains(me, others, t) {
     }
     if (v.root.parent !== tracerGroup) tracerGroup.add(v.root)
     v.block.position.set(...g.slice(4, 7))
-    v.block.rotation.set(g[0] === 1 ? g[2] * (9 + 14.5 * g[1]) : g[0] === 2 ? g[2] * 18 : 0, p.yaw || 0, g[0] === 1 ? 0.4 : 0)
+    v.block.rotation.set(g[0] === 1 ? g[2] * (9 + 14.5 * g[1]) : g[0] === 2 || g[0] === 6 ? g[2] * 18 : 0, p.yaw || 0, g[0] === 1 ? 0.4 : 0)
+    if (g[0] === 6 && !g[62] && g[2] > BLOCK_SLAM.wind && g[2] < BLOCK_SLAM.T + 0.05) {
+      const tr = v.trail ||= [], at = g.slice(4, 7)
+      if (!tr.length || chainGap(tr.at(-1), at) > 0.05) { tr.push(at); if (tr.length > 8) tr.shift() }
+      fxKey = 'chain-slam-' + id
+      for (let j = 1; j < tr.length; j++) fxBox(...tr[j - 1], ...tr[j], 0.03 * j / tr.length, activeLook === 'ink' ? 0x161618 : 0xe1ddd4, 0.35 * j / tr.length)
+    } else if (v.trail) v.trail.length = 0
+    if (v.slamLodged && g[0] === 6 && !g[62]) { burst('dust', ...g.slice(4, 7), 0, 1, 0, 0xbdb6a7, 0.7); burst('chip', ...g.slice(4, 7), 0, 1, 0, 0x969084, 0.5) }
+    v.slamLodged = g[0] === 6 && !!g[62]
     if(g[62]) {
       const normal=new THREE.Vector3(...g.slice(66,69)).normalize(), x=new THREE.Vector3(...g.slice(69,72));x.addScaledVector(normal,-x.dot(normal))
       if(x.lengthSq()<.001)x.set(Math.abs(normal.x)<.8?1:0,Math.abs(normal.x)<.8?0:1,0).addScaledVector(normal,-(Math.abs(normal.x)<.8?normal.x:normal.y))
@@ -37134,10 +37262,12 @@ function drawChains(me, others, t) {
     }
     v.near.count = near; v.far.count = far; v.near.instanceMatrix.needsUpdate = v.far.instanceMatrix.needsUpdate = true
     if (sfxLive() && g[0] !== v.heardPhase && (g[0] === 2 || g[0] === 3)) moveSound(g[0] === 2 ? 'throw' : 'catch', p, 1, g[1])
+    if (sfxLive() && g[0] !== v.heardPhase && (g[0] === 6 || v.heardPhase === 6)) moveSound(g[0] === 6 ? 'throw' : 'catch', p, 1, g[1])
     chainWhirlSound(id, p === me ? null : p, g[0] === 1 || !!g[10], g[1])
     v.heardPhase = g[0]
   }
   for (const [id, v] of chainViews) if (!live.has(id)) {
+    if (v.heardPhase === 6) { const q = id === myId ? me : others.find(o => o.id === id); if (q) moveSound('catch', q, 1, 0) }
     v.heardPhase = 0; chainWhirlSound(id, null, false, 0)
     if (!avatars.has(id)) { v.root.removeFromParent(); v.near.dispose(); v.far.dispose(); chainViews.delete(id) }
   }
@@ -37175,17 +37305,18 @@ const chainCrackQ = new THREE.Quaternion(), chainCrackUp = new THREE.Vector3(0,0
 function chainDecalEnsure() {
   return chainDecalLib ||= (self.THREE=THREE,geoLoad(GEO_LIBS.filter(l=>l.name==='decal'))).then(e=>chainDecalClass=e.Decal.DecalGeometry).catch(e=>console.warn('Block decals unavailable:',e.message))
 }
-function crackTexture(seed) {
+function crackTexture(seed, slam = false) {
   const canvas=document.createElement('canvas');canvas.width=canvas.height=256
-  const c=canvas.getContext('2d'),rand=genRng(seed),paths=[]
-  for(let i=0;i<9;i++){
-    const angle=i*Math.PI*2/9+(rand()-.5)*.35,points=[[128,128]];let radius=12
+  const c=canvas.getContext('2d'),rand=genRng(seed),paths=[],rays=slam?13:9
+  for(let i=0;i<rays;i++){
+    const angle=i*Math.PI*2/rays+(rand()-.5)*.35,points=[[128,128]];let radius=12
     for(let j=0;j<5;j++){radius+=12+rand()*13;const a=angle+(rand()-.5)*.25;points.push([128+Math.cos(a)*radius,128+Math.sin(a)*radius])}paths.push(points)
     if(i%2===0){const p=points[3],a=angle+.5;paths.push([p,[p[0]+Math.cos(a)*20,p[1]+Math.sin(a)*20],[p[0]+Math.cos(a+.2)*39,p[1]+Math.sin(a+.2)*39]])}
   }
   c.lineJoin='miter'
-  for(const [color,width]of[['#bcb5a7',5],['#11100e',2.5]]){c.strokeStyle=color;c.lineWidth=width;for(const points of paths){c.beginPath();c.moveTo(...points[0]);for(const p of points.slice(1))c.lineTo(...p);c.stroke()}}
-  c.fillStyle='#171612';c.beginPath();for(let i=0;i<14;i++){const a=i*Math.PI/7,r=18+rand()*9;c[i?'lineTo':'moveTo'](128+Math.cos(a)*r,128+Math.sin(a)*r)}c.closePath();c.fill()
+  if(slam)for(let i=0;i<9;i++){const a=rand()*Math.PI*2,r=26+rand()*26,b=a+.35+rand()*.5;paths.push([[128+Math.cos(a)*r,128+Math.sin(a)*r],[128+Math.cos((a+b)/2)*(r+5),128+Math.sin((a+b)/2)*(r+5)],[128+Math.cos(b)*r,128+Math.sin(b)*r]])}
+  for(const [color,width]of slam?[['#11100e',2]]:[['#bcb5a7',5],['#11100e',2.5]]){c.strokeStyle=color;c.lineWidth=width;for(const points of paths){c.beginPath();c.moveTo(...points[0]);for(const p of points.slice(1))c.lineTo(...p);c.stroke()}}
+  if(!slam){c.fillStyle='#171612';c.beginPath();for(let i=0;i<14;i++){const a=i*Math.PI/7,r=18+rand()*9;c[i?'lineTo':'moveTo'](128+Math.cos(a)*r,128+Math.sin(a)*r)}c.closePath();c.fill()}
   const map=new THREE.CanvasTexture(canvas);map.colorSpace=THREE.SRGBColorSpace;return map
 }
 function chainMarkWorld(m,objects) {
@@ -37212,13 +37343,13 @@ function drawChainCracks(t,objects) {
       chainCrackRay.set(chainCrackP.clone().addScaledVector(chainCrackN,.5),chainCrackN.clone().negate());chainCrackRay.near=0;chainCrackRay.far=1.1
       const targets=owner?[owner]:[...scarSurfaces.filter(o=>o.parent),...[...faustState?.chunks.values()||[]].map(c=>c.visual).filter(Boolean),...[...faustIn.drawn.values()].flatMap(D=>[...D.storeys.values()])],hit=chainCrackRay.intersectObjects(targets,true).find(h=>h.object.isMesh&&!h.object.userData.blockCrack)
       if(!hit)continue
-      const radius=0.42+0.45*clamp(m[11]/blockAttack().refSpeed,0,1)
+      const radius=0.42+0.45*clamp(m[11]/blockAttack().refSpeed,0,3.2)
       chainCrackQ.setFromUnitVectors(chainCrackUp,chainCrackN)
       const geo=new chainDecalClass(hit.object,hit.point,new THREE.Euler().setFromQuaternion(chainCrackQ),new THREE.Vector3(radius*2,radius*2,.45))
       const n=geo.attributes.normal,index=[]
       for(let i=0;i<(n?.count||0);i+=3)if(n.getX(i)*chainCrackN.x+n.getY(i)*chainCrackN.y+n.getZ(i)*chainCrackN.z>.05)index.push(i,i+1,i+2)
       if(!index.length){geo.dispose();continue}geo.setIndex(index)
-      const material=new THREE.MeshStandardMaterial({map:crackTexture(m[0]),transparent:true,depthWrite:false,polygonOffset:true,polygonOffsetFactor:-4,roughness:1,alphaTest:.02})
+      const material=new THREE.MeshStandardMaterial({map:crackTexture(m[0],m[11]>blockAttack().refSpeed*1.5),transparent:true,depthWrite:false,polygonOffset:true,polygonOffsetFactor:-4,roughness:1,alphaTest:.02})
       const mesh=new THREE.Mesh(geo,material);mesh.userData.blockCrack=true;mesh.renderOrder=2
       if(owner){owner.updateWorldMatrix(true,false);geo.applyMatrix4(owner.matrixWorld.clone().invert());owner.add(mesh)}else worldGroup.add(mesh)
       v={mesh,owner};chainCrackViews.set(m[0],v)
@@ -37228,16 +37359,20 @@ function drawChainCracks(t,objects) {
   for(const[id,v]of chainCrackViews)if(!live.has(id)){v.mesh.removeFromParent();v.mesh.geometry.dispose();v.mesh.material.map.dispose();v.mesh.material.dispose();chainCrackViews.delete(id)}
 }
 function chainImpactBurst(f,t) {
-  const scale=f[12]===1?.45:.7+clamp(f[10]/58,0,1)*.6,n=f.slice(3,6)
+  const slam=f[12]>=3,scale=f[12]===1?.45:slam?1.6:.7+clamp(f[10]/58,0,1)*.6,n=f.slice(3,6)
   burst('dust',...f.slice(0,3),...n,0xbdb6a7,scale);burst('chip',...f.slice(0,3),...n,0x969084,scale)
-  kick((f[12]===1?.025:.08+.08*scale),...f.slice(0,3),9,280,t)
+  if(slam){for(let i=0;i<8;i++){const a=i*Math.PI/4;burst('dust',f[0]+Math.cos(a)*.5,f[1]+.1,f[2]+Math.sin(a)*.5,Math.cos(a),.25,Math.sin(a),0xbdb6a7,1.4)}burst('spark',...f.slice(0,3),...n,0xffc36a,1)}
+  kick(slam?.24:(f[12]===1?.025:.08+.08*scale),...f.slice(0,3),slam?14:9,slam?380:280,t)
 }
 function drawChainChips(f,age) {
   if(age<0||age>.75)return
-  const seed=(f[11]||fxSeed(f))|0,rand=genRng(seed),n=f.slice(3,6),p=f.slice(0,3),small=f[12]===1
+  const seed=(f[11]||fxSeed(f))|0,rand=genRng(seed),n=f.slice(3,6),p=f.slice(0,3),small=f[12]===1,slam=f[12]>=3
+  if(slam&&n[1]>.6){const R=f[9],e=Math.min(1,age/.65),r=R*(.15+.85*(1-(1-e)**2))
+    for(let i=0;i<40;i++){const a=i*Math.PI/20,b=(i+1)*Math.PI/20;fxBox(p[0]+Math.cos(a)*r,p[1]+.045,p[2]+Math.sin(a)*r,p[0]+Math.cos(b)*r,p[1]+.045,p[2]+Math.sin(b)*r,.07,0xe8dfc6,.8*(1-e))}
+    drawSmashDust([p[0],p[1],p[2],R,seed],age)}
   let u=[n[2],0,-n[0]],len=Math.hypot(...u);if(len<.01)u=[1,0,0];else u=u.map(v=>v/len)
   const v=[n[1]*u[2]-n[2]*u[1],n[2]*u[0]-n[0]*u[2],n[0]*u[1]-n[1]*u[0]]
-  for(let i=0;i<(small?6:14);i++){const a=rand()*Math.PI*2,side=(1+rand()*3)*(small?.45:1),out=1+rand()*3,vel=n.map((x,j)=>x*out+(u[j]*Math.cos(a)+v[j]*Math.sin(a))*side),size=.025+rand()*.045
+  for(let i=0;i<(small?6:slam?22:14);i++){const a=rand()*Math.PI*2,side=(1+rand()*3)*(small?.45:slam?1.4:1),out=1+rand()*3,vel=n.map((x,j)=>x*out+(u[j]*Math.cos(a)+v[j]*Math.sin(a))*side),size=.025+rand()*.045
     const q=p.map((x,j)=>x+n[j]*.035+vel[j]*age-(j===1?7*age*age:0));fxBox(...q,...q.map((x,j)=>x+vel[j]*.015),size,i%2?0x8b857b:0xc4bbae,Math.min(1,(.75-age)*3))}
   if(!fxQ&&age<.5)fxOrb(...p,.16+age*.6,0xbcb5a7,(.5-age)*.7,.85)
 }
@@ -42554,7 +42689,7 @@ function strikePredict(c, inp, from, masked) {
   const G = GUNS[c.gun], H = primaryOf(c), was = c.mstep, at = [c.x, c.y, c.z]
   c.cool = Math.max(0, (c.cool || 0) - TICK); c.pSp = Math.max(0, (c.pSp || 0) - TICK)
   if (!inp.sprint) c.lungeUsed = false
-  if (c.dead > 0 || seatOf(c) || c.leap || smashDiving(c) || c.mantle || c.springT > SPRING_TAP || c.chainNet?.[0] === 1) { c.pHay = c.pAge = 0; c.punchHold = null; return null }
+  if (c.dead > 0 || seatOf(c) || c.leap || smashDiving(c) || c.mantle || c.springT > SPRING_TAP || c.chainNet?.[0] === 1 || c.chainNet?.[0] === 6) { c.pHay = c.pAge = 0; c.punchHold = null; return null }
   if (masked) inp = { ...inp, fire: false, alt: false }
   const bodies = () => guestSeen.map(guestRow).filter(Boolean)
   ;[c.x, c.y, c.z] = from
@@ -43305,7 +43440,7 @@ const HOST_PHASES = {
   for (const [id, c] of players) {
     if (c.dead > 0) { c.punchHold = null; continue }
     const inp = cur.get(id) || IDLE_INPUT
-    if (!inp.fire && !c.punchHold || c.threw || !seatShot(c, GUNS[c.gun]) || GUNS[c.gun].dive && (c.air || c.slam)) { c.punchHold = null; continue }
+    if (!inp.fire && !c.punchHold || c.chain?.phase === 1 || c.chain?.phase === 6 || c.threw || !seatShot(c, GUNS[c.gun]) || GUNS[c.gun].dive && (c.air || c.slam)) { c.punchHold = null; continue }
     const rt = inp.fire ? inp.rt : c.punchHold?.rt, H = punchTurning(c, all)
     if (H) { H.rt = rt; continue }
     const viewT = id === 0 || c.bot ? undefined : rt
@@ -48859,11 +48994,11 @@ function slHostTick() {
   const t0 = performance.now(), T = tickAt || now()
   for (const c of players.values()) {
     const g = c.chain
-    if (!g || g.phase !== 2 && g.phase !== 1 || !g.p) { c.slChainAt = null; c.slWhirl = null; continue }
+    if (!g || g.phase !== 2 && g.phase !== 1 && g.phase !== 6 || !g.p) { c.slChainAt = null; c.slWhirl = null; continue }
     const a = c.slChainAt || g.p, b = g.p, dx = b[0] - a[0], dz = b[2] - a[2], L = Math.hypot(dx, dz), sp = Math.hypot(...g.v)
     c.slChainAt = g.p.slice()
     if (sp < 3) continue
-    const whirl = g.phase === 1, W = c.slWhirl ||= new Map(), Gb = GUNS[gunNamed('Cinderblock')], sw = whirl ? whirlSpin(g.charge) * WHIRL.reach : sp, dmg = whirl ? (Gb?.dmg ?? 45) * clamp(sw / (Gb?.refSpeed ?? 58), Gb?.minScale ?? 0.15, 1) : Gb?.dmg ?? 45
+    const whirl = g.phase === 1, W = c.slWhirl ||= new Map(), Gb = GUNS[gunNamed('Cinderblock')], sw = whirl ? whirlSpin(g.charge) * WHIRL.reach : g.phase === 6 ? Math.min(sp, Gb?.refSpeed ?? 58) : sp, dmg = whirl ? (Gb?.dmg ?? 45) * clamp(sw / (Gb?.refSpeed ?? 58), Gb?.minScale ?? 0.15, 1) : Gb?.dmg ?? 45
     slAround((a[0] + b[0]) / 2, (a[2] + b[2]) / 2, L / 2 + 1.5, T, (ag, p) => {
       const y0 = p.y || 0
       if (whirl ? Math.abs(b[1] - (y0 + 1)) > 2.2 : Math.min(a[1], b[1]) > y0 + 2.2 || Math.max(a[1], b[1]) < y0 - 0.3) return
@@ -48877,7 +49012,7 @@ function slHostTick() {
         const u = L > 1e-6 ? clamp(((px - a[0]) * dx + (pz - a[2]) * dz) / (L * L), 0, 1) : 0
         hit ||= Math.hypot(a[0] + dx * u - px, a[2] + dz * u - pz) < 0.9
       }
-      if (hit && whirl) { if (ag.kind === SL_K.stray) return; const t = W.get(ag.id); if (t !== undefined && T - t < WHIRL_HIT.gap * 1000) return; W.set(ag.id, T) }
+      if (hit && (whirl || g.phase === 6)) { if (ag.kind === SL_K.stray) return; const t = W.get(ag.id); if (t !== undefined && T - t < WHIRL_HIT.gap * 1000) return; W.set(ag.id, T) }
       if (hit) slKnock(ag, p, g.v[0], g.v[2], sw * 0.22, c, T, undefined, undefined, undefined, dmg, gunNamed('Cinderblock'), 4)
     })
   }
@@ -51831,7 +51966,7 @@ function dsBodiesAfter(all, dt) {
   if (!LV.faust || !dsCheck()) return
   for (const c of all) {
     const g = c.chain
-    if (g && (g.phase === 2 || g.phase === 4) && g.p) {
+    if (g && (g.phase === 2 || g.phase === 4 || g.phase === 6) && g.p) {
       if (c.dsBlock && Math.hypot(g.p[0] - c.dsBlock[0], g.p[1] - c.dsBlock[1], g.p[2] - c.dsBlock[2]) > 0.05) {
         for (const h of dsLampsAlong(c.dsBlock, g.p, 0.25)) dsBreak(DS_KIND.lamp, h.key, 2 | 4 << 3 | 4 << 6)
         for (const h of dsSignalsAlong(c.dsBlock, g.p, 0.25)) dsBreak(DS_KIND.signal, h.key, 2 | 4 << 3 | 4 << 6)
@@ -62945,7 +63080,7 @@ function faceTick(id, c, inp, dt, at) {
   const G = GUNS[c.faceShotGun], C = GUNS[c.faceChgGun], mine = an > 3 || faceHeld(id, c)
   const tied = g?.[0] === 3 && Math.hypot(g[1] - c.x, g[2] - c.z) > 0.5
   const hA = !isHost && c.pAge > 0 ? c.pAge : c.hayAge, hay = hA > 0 && hA < HAY_HOLD && !c.bot
-  const attack = g?.[0] === 1 || fire || hay || at - c.faceShotAt < Math.max(FACE_MS, G?.punchMs ?? G?.rate * 1000) || at - c.faceChgAt < (C?.windup ?? 0) * 1000
+  const attack = g?.[0] === 1 || g?.[0] === 6 || fire || hay || at - c.faceShotAt < Math.max(FACE_MS, G?.punchMs ?? G?.rate * 1000) || at - c.faceChgAt < (C?.windup ?? 0) * 1000
   const flyWant = an === 5 && Math.hypot(c.vx, c.vz) > FLY_V * 0.6 ? Math.atan2(-c.vx, -c.vz) : null
   const rv = carrierRelV(c), moving = !(c.knT > 0) && (an === 0 || an === 1) && Math.hypot(rv[0], rv[1]) > FACE_MOVE
   const want = tied ? Math.atan2(c.x - g[1], c.z - g[2]) : attack ? (!hay && c.faceAssist !== undefined && at - c.faceAssistAt < 260 ? c.faceAssist : c.yaw)
