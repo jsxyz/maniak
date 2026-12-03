@@ -3443,6 +3443,7 @@ const TIER_NEAR = Math.max(...GUNS.filter(G => G.melee || G.pellets > 1).map(G =
 const TIER_HOT_S = Math.max(...GUNS.map(G => G.rate))
 const TIER_VIEW = Math.atan(Math.tan(FOV_MAX / 2 * Math.PI / 180) * 21 / 9)
 const tierK = hz => Math.max(1, Math.floor(1 + TIER_MS * hz / 1000))
+const SNAP_NEAR_HZ = 30, NEAR_M = 150, FAR_M = 400, SEEN_M = 900, SEEN_OUT_M = 950
 
 const css = c => '#' + c.toString(16).padStart(6, '0')
 
@@ -29503,8 +29504,10 @@ function trafficTick(dt, all) {
   background.simAdd('traffic rays', trafficPart.rays); background.simAdd('traffic round', trafficPart.round); background.simAdd('traffic scan', trafficPart.scan); background.simAdd('traffic sl', trafficPart.sl)
   trafficPart.rays = 0; trafficPart.round = 0; trafficPart.scan = 0; trafficPart.sl = 0; T.kinN = kinN
 }
+const trafficCars = () => trafficState ? [...trafficState.cars.values(), ...trafficState.hw?.cars?.values() || []] : []
+const trafficRow = o => [o.id, o.traffic?.driver ? 1 : 0, ...o.trafficExit || []]
 function trafficRows() {
-  return trafficState ? [...trafficState.cars.values(), ...trafficState.hw?.cars?.values() || []].map(o => [o.id, o.traffic?.driver ? 1 : 0, ...o.trafficExit || []]) : []
+  return trafficCars().map(trafficRow)
 }
 function trafficTake(rows) {
   if (rows === undefined || !Array.isArray(rows) || rows.length > OBJ_MAX || !rows.every(r => Array.isArray(r) && (r.length === 2 || r.length === 7) && r.every(Number.isFinite) && Number.isInteger(r[0]) && r[0] >= 0 && r[0] < OBJ_MAX && (r[1] === 0 || r[1] === 1) && (r.length === 2 || r[2] >= 0 && Math.abs(r[3]) <= ARENA + 16 && Math.abs(r[4]) <= ARENA + 16 && Math.hypot(r[5],r[6]) <= 1.1)) || new Set(rows.map(r=>r[0])).size !== rows.length) return
@@ -45872,7 +45875,7 @@ function openHost() {
   bots.oninput = () => { out.textContent = bots.value; if (phase !== 'playing') BOT_COUNT = clamp(+bots.value | 0, 0, regulars()) }
   bots.onchange = () => GAME.match.bots(+bots.value)
   const re = el('#set-rate'), ro = el('#set-rate-v')
-  const rateText = () => settings.rate ? settings.rate + ' / s' : 'Auto, ' + snapHz(players.size) + ' / s'
+  const rateText = () => settings.rate ? settings.rate + ' / s' : 'Auto, ' + SNAP_NEAR_HZ + ' / s'
   re.value = SNAP_STEPS.indexOf(settings.rate)
   ro.textContent = rateText()
   re.oninput = () => { settings.rate = SNAP_STEPS[+re.value] || 0; ro.textContent = rateText(); saveSettings() }
@@ -48786,8 +48789,8 @@ Object.defineProperty(globalThis, 'gameHooks', { value: Object.freeze({
       return GAME.streetLife.drawn(x, z, r)
     },
     vehicles(x, z, r = 60) {
-      hookCheck([x, z, r].every(Number.isFinite) && r > 0 && r <= 500, 'vehicles(x, z, r <= 500) needs numbers')
-      return objs.filter(o => o.V && Math.abs(o.x - x) < r && Math.abs(o.z - z) < r).map(o => ({ id: o.id, name: vehicleOf(o.K)?.name ?? '', x: +o.x.toFixed(2), z: +o.z.toFixed(2), d: +Math.hypot(o.x - x, o.z - z).toFixed(2) }))
+      hookCheck([x, z, r].every(Number.isFinite) && r > 0 && r <= 1000, 'vehicles(x, z, r <= 1000) needs numbers')
+      return (isHost ? objs : objectsAt(renderT).concat(objs)).filter(o => (isHost ? o.V : vehicleOf(o.K)) && Math.abs(o.x - x) < r && Math.abs(o.z - z) < r).map(o => ({ id: o.id, name: vehicleOf(o.K)?.name ?? '', x: +o.x.toFixed(2), z: +o.z.toFixed(2), d: +Math.hypot(o.x - x, o.z - z).toFixed(2), traffic: isHost ? !!o.traffic : trafficRemote.has(o.id) }))
         .filter(v => v.d < r).sort((a, b) => a.d - b.d)
     },
     ram(vehicleId, agentId, speed = 13, back = 16) {
@@ -49261,7 +49264,13 @@ function failWords(type, trying) {
 
 function snapHz(n) { return n <= 4 ? 30 : n <= 12 ? 22 : n <= 20 ? 16 : 12 }
 function snapRateNow() {
-  return settings.rate ? clamp(settings.rate, SNAP_MIN, SNAP_MAX) : snapHz(players.size)
+  return settings.rate ? clamp(settings.rate, SNAP_MIN, SNAP_MAX) : SNAP_NEAR_HZ
+}
+function rawLink(c) {
+  if (c.serialization !== 'raw') return c
+  const send = c.send.bind(c)
+  c.send = m => { const s = typeof m === 'string' ? m : JSON.stringify(m); if (s.length > LINK_MSG_MAX) { failCount('linkBig'); return } return send(s) }
+  return c
 }
 
 function broadcast(msg, exceptId) {
@@ -49474,7 +49483,8 @@ function openHostPeer(attempt) {
   peer.on('disconnected', () => { if (phase !== 'menu') relinkLater() })
   peer.on('connection', c => {
     if (stopping) { try { c.close() } catch (e) { failN[102]++ } ; return }
-    if (c.serialization !== 'json') { try { c.close() } catch (e) { failN[103]++ } ; return }
+    if (c.serialization !== 'json' && c.serialization !== 'raw') { try { c.close() } catch (e) { failN[103]++ } ; return }
+    rawLink(c)
     if (!guardLink(c, FROM_GUEST)) return
     if (hostPeer !== peer) { try { c.close() } catch (e) { failN[104]++ } ; return }
     const id = conns.size + joining.size < MAX_PLAYERS - (serving ? 0 : 1) && takeId(), t0 = now()
@@ -49511,7 +49521,7 @@ function openHostPeer(attempt) {
       const gone = p && hooked['player.leave'] && players.has(id) && { player: hookWho(players.get(id)), reason: hookGone.get(id) || 'left' }
       hookGone.delete(id)
       if (players.has(id)) { clearSeat(players.get(id)); chainClear(players.get(id)); detachBody(players.get(id)) }
-      players.delete(id); roster.delete(id); GAME.lifecycle.left(id); inputs.delete(id); pkSent.delete(id); tierSent.delete(id); objSent.delete(id)
+      players.delete(id); roster.delete(id); GAME.lifecycle.left(id); inputs.delete(id); pkSent.delete(id); tierSent.delete(id); objSent.delete(id); trafficSeen.delete(id)
       inputSeq.delete(id); lastChatSeq.delete(id); lastChatAt.delete(id); lastSeen.delete(id); nickForget(id)
       inQ.delete(id); inAck.delete(id)
       if (p) churnSay(p.name, 'left')
@@ -49639,7 +49649,7 @@ const HOST_MSGS = {
     const c = conns.get(id)
     if (c && c.open) { try { c.send(JSON.stringify({ k: 'pong', t: d.t, s: d.s | 0 })) } catch (e) { failN[112]++ } }
   } },
-  ready: { apply: id => { const c = conns.get(id); if (!c || !players.has(id) || now() - (c.readyAt ?? -Infinity) < 5000) return; c.readyAt = now(); objSent.delete(id) } },
+  ready: { apply: id => { const c = conns.get(id); if (!c || !players.has(id) || now() - (c.readyAt ?? -Infinity) < 5000) return; c.readyAt = now(); objSent.delete(id); trafficSeen.delete(id) } },
   rtt: { apply: (id, d) => { const c = conns.get(id); if (c) c.rtt = clamp(+d.ms || 0, 0, 2000) } },
   radio: { apply: (id, d) => { const o = objs.find(o => o.V && o.riders[0] === id)
     if (o && Number.isInteger(d.s) && d.s >= -1 && d.s < RADIO.length) o.radio = d.s } },
@@ -49709,7 +49719,7 @@ function startJoin(code, again) {
     if (p !== peer) return
     relinkTries = 0
     if (conns.has(0)) return
-    const c = p.connect(ROOM_NS + roomCodeStr, { reliable: false, serialization: 'json' })
+    const c = rawLink(p.connect(ROOM_NS + roomCodeStr, { reliable: false, serialization: 'raw' }))
     conns.set(0, c)
     if (!guardLink(c, FROM_HOST)) return
     stage('asking the host')
@@ -50079,7 +50089,7 @@ function clearSession() {
   peer = null
   buf.length = 0; snapPk = []; snapTw = null; pkAt = twAt = 0; tracers = []; liveTracers = []; fxWait = []
   pkSent.clear(); pkRefreshAt = 0
-  tierSent.clear(); hotUntil.clear(); snapSeq = 0; tracks.clear()
+  tierSent.clear(); trafficSeen.clear(); hotUntil.clear(); snapSeq = 0; tracks.clear()
   sendRing.length = 0
   GAME.lifecycle.sessionEnd()
   bcastEnd()
@@ -70416,7 +70426,7 @@ function stepSim(t) {
 const PK_REFRESH_MS = 1000
 const pkSent = new Map()
 let pkRefreshAt = 0
-const tierSent = new Map()
+const tierSent = new Map(), trafficSeen = new Map()
 const hotUntil = new Map()
 const pairKey = (a, b) => a < b ? a + ':' + b : b + ':' + a
 let snapSeq = 0
@@ -70433,10 +70443,10 @@ const repeatField = (sent, key, text) => {
 function sendSnapshot(s) {
   const pk = JSON.stringify(s.pk)
   if (s.t >= pkRefreshAt) { pkRefreshAt = s.t + PK_REFRESH_MS; pkSent.clear() }
-  const k = tierK(snapRateNow()), seq = ++snapSeq
+  const hz = snapRateNow(), k = tierK(hz), seq = ++snapSeq, fe = Math.max(1, Math.round(hz / snapHz(players.size))), farK = Math.max(k, Math.round(hz))
   const seats = JSON.stringify(objs.flatMap(o => o.V ? o.riders.flatMap((p, i) => p === undefined ? [] : [o.id, i, p]) : []))
   const held = JSON.stringify(objs.flatMap(o => o.heldBy === undefined ? [] : [o.id, o.heldBy]))
-  const traffic = JSON.stringify(trafficRows()), live = objLiveRow()
+  const cars = trafficCars(), carIds = new Set(cars.map(o => o.id)), live = objLiveRow()
   const tuned = JSON.stringify(objs.flatMap(o => o.V && o.radio !== RADIO_START ? [o.id, o.radio] : []))
   const rows = s.P.map(r => ({ id: r[GAME.schema.col.id], json: JSON.stringify(wireRow(r)), state: rowState(r), c: players.get(r[GAME.schema.col.id]) }))
   const head = '{"k":"s","t":' + JSON.stringify(s.t) + ',"P":['
@@ -70451,29 +70461,37 @@ function sendSnapshot(s) {
     if (!had) tierSent.set(gid, had = new Map())
     const out = [], fx = me ? -Math.sin(me.yaw) : 0, fz = me ? -Math.cos(me.yaw) : 0
     for (const r of rows) {
-      const dx = r.c && me ? r.c.x - me.x : 0, dz = r.c && me ? r.c.z - me.z : 0
+      const dx = r.c && me ? r.c.x - me.x : 0, dz = r.c && me ? r.c.z - me.z : 0, d = r.c && me ? Math.hypot(dx, r.c.y - me.y, dz) : 0
+      const seen = fx * dx + fz * dz >= Math.cos(TIER_VIEW) * Math.hypot(dx, dz) || (hotUntil.get(pairKey(gid, r.id)) || 0) > s.t
       const due = r.id === gid || !me || !r.c ||
         had.get(r.id) !== r.state ||
-        (seq + r.id) % k === 0 ||
-        Math.hypot(dx, r.c.y - me.y, dz) <= TIER_NEAR ||
-        fx * dx + fz * dz >= Math.cos(TIER_VIEW) * Math.hypot(dx, dz) ||
-        (hotUntil.get(pairKey(gid, r.id)) || 0) > s.t
+        (d > FAR_M ? (seq + r.id) % (seen ? 2 * fe : farK) === 0
+          : d > NEAR_M ? (seq + r.id) % (seen ? fe : Math.max(k, fe)) === 0
+          : (seq + r.id) % k === 0 || d <= TIER_NEAR || seen)
       if (!due) continue
       out.push(r.json)
       had.set(r.id, r.state)
     }
     const sent = objSent.get(gid) || objSent.set(gid, new Map()).get(gid), ob = []
+    const sat = objs.find(o => o.V && o.riders.includes(gid)), at = sat || players.get(gid), far = o => Math.hypot(o.x - at.x, o.z - at.z)
+    const was = trafficSeen.get(gid), carsIn = new Set()
+    if (at) for (const o of cars) { const d = far(o); if (o === sat || d <= SEEN_M || was?.has(o.id) && d <= SEEN_OUT_M) carsIn.add(o.id) }
+    if (was) for (const id of was) if (!carsIn.has(id)) sent.delete(id)
+    trafficSeen.set(gid, carsIn)
+    const traffic = JSON.stringify(at ? cars.filter(o => carsIn.has(o.id)).map(trafficRow) : cars.map(trafficRow))
     for (const o of objs) {
       const h = sent.get(o.id), held = o.heldBy !== undefined
       if (!o.row || h && h.row === o.row && !held && h.n >= OBJ_REPEAT) continue
+      if (at && carIds.has(o.id) && !carsIn.has(o.id)) continue
       const dx = o.x - (me ? me.x : 0), dz = o.z - (me ? me.z : 0), d = Math.hypot(dx, dz)
-      if (o.K.drive && me && (!h || h.row !== o.row) && d > TIER_NEAR * 4 && fx * dx + fz * dz < Math.cos(TIER_VIEW) * d && (seq + o.id) % k) continue
+      if (o.K.drive && me && (!h || h.row !== o.row) && d > TIER_NEAR * 4 && d <= NEAR_M && fx * dx + fz * dz < Math.cos(TIER_VIEW) * d && (seq + o.id) % k) continue
+      if (me && d > NEAR_M && o !== sat && o.heldBy !== gid && (!h || h.row !== o.row) && fx * dx + fz * dz < Math.cos(TIER_VIEW) * d &&
+        (seq + o.id) % (d > FAR_M ? farK : Math.max(k, fe))) continue
       if (h && (h.row === o.row || held && h.held && s.t - h.t < 1000)) { if (h.n++ >= OBJ_REPEAT) continue }
       else sent.set(o.id, { row: o.row, n: 1, held, t: s.t })
       ob.push(o.row)
     }
     const oh = ['oh', 'od'].map((key, i) => repeatField(sent, key, i ? seats : held)).join('')
-    const sat = objs.find(o => o.V && o.riders.includes(gid)), at = sat || players.get(gid), far = o => Math.hypot(o.x - at.x, o.z - at.z)
     const exact = at ? [...sat ? [sat] : [], ...objs.filter(o => o !== sat && o.body.isActive() && far(o) < 15).sort((a, b) => far(a) - far(b)).slice(0, 6)] : []
     const ov = exact.length ? ',"ov":' + JSON.stringify(exact.map(o => [o.id, ...objState(o).map(v => +v.toPrecision(9))])) : ''
     const pv = me?.tie || me?.flung ? ',"pv":' + JSON.stringify([me.x, me.y, me.z, me.vx, me.vy, me.vz].map(v => +v.toPrecision(9))) : ''
