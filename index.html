@@ -32655,6 +32655,7 @@ function rigWarmProbe(only) {
       inkPrepare(mesh)
       mesh.traverse(n => { const m = n.material; if (!m || Array.isArray(m) || m.userData?.faustEye) return; if (!m.userData.ghostDither) ghostMaterial(m, n); if (soft && ![...rigAcc.mat.values()].includes(m)) { m.transparent = true; m.depthWrite = false } })
       mesh.traverse(n => { if (n.isMesh) n.castShadow = !n.material?.userData?.faustEye })
+      if (!soft) { const sk = []; inst.traverse(n => { if (n.isSkinnedMesh && n.skeleton && n.parent && n.name !== 'gore-skin') sk.push(n) }); for (const n of sk) try { n.userData.goreSkin = true; goreSkinMesh(n, goreSkinU(n)).visible = true } catch (e) { goreFaults++ } }
       grp.add(mesh)
     } catch (e) { failN[24]++ }
     const bKey = !!M.cape?.length + ':' + (M.file === RIG_FILES.blue_freak)
@@ -42009,7 +42010,7 @@ const GORE_CFG = {
   bone: { plain: 0xded6c2, ink: 0xe8e2d4, realistic: 0xb4a98f },
   color: { plain: 0xb3131b, ink: 0x781523, realistic: 0x520b0f },
   wet: { plain: [0xa8111b, 0x3a0306, 0x2e0708], ink: [0xb0121e, 0x6a0810, 0x5a0a10], realistic: [0xa0141b, 0x4a070b, 0x2e0909] },
-  meat: [0x7a0b10, 0x4a0507, 0x9a1a1e], brain: 0xb98d8a,
+  meat: [0x7a0b10, 0x4a0507, 0x9a1a1e], brain: 0x8e4a48,
   stone: { plain: 0x2a2724, ink: 0x0b0a09, realistic: 0x1a1816 },
 }
 const GORE_KINDS = ['splat', 'pool', 'crack'], GORE_WET = ['splat', 'pool']
@@ -42123,15 +42124,15 @@ function goreWetMat() {
   m.onBeforeCompile = shader => {
     faustLampHook(shader, 'pbr')
     Object.assign(shader.uniforms, goreU, { goreAtlas: { value: goreAtlas() }, goreLook: waterU.look, goreDryS: { value: GORE_CFG.dryS }, goreFadeS: { value: GORE_CFG.splat.fade }, goreBump: { value: GORE_CFG.bump } })
-    shader.vertexShader = 'attribute vec4 goreI;\nuniform float goreT, goreDryS, goreFadeS;\nvarying vec2 vGoreUv, vGoreK;\n' + shader.vertexShader.replace('#include <begin_vertex>', `#include <begin_vertex>
+    shader.vertexShader = 'attribute vec4 goreI;\nuniform float goreT, goreDryS, goreFadeS;\nvarying vec2 vGoreUv;\nvarying vec3 vGoreK;\n' + shader.vertexShader.replace('#include <begin_vertex>', `#include <begin_vertex>
  float goreCell = mod(goreI.x, 16.0), goreAge = goreT - goreI.y;
  float goreG = goreI.w > 0.0 ? 1.0 - pow(1.0 - clamp(goreAge / goreI.w, 0.0, 1.0), 2.0) : step(0.0, goreAge);
  vec2 goreLoc = position.xy + 0.5;
- if (goreI.x >= 16.0) goreLoc.x = 1.0 - goreLoc.x;
+ if (mod(goreI.x, 32.0) >= 16.0) goreLoc.x = 1.0 - goreLoc.x;
  vGoreUv = (vec2(mod(goreCell, 4.0), floor(goreCell / 4.0)) + 0.02 + goreLoc * 0.96) * 0.25;
- vGoreK = vec2(clamp(goreAge / goreDryS, 0.0, 1.0), clamp((goreI.z - goreT) / goreFadeS, 0.0, 1.0));
+ vGoreK = vec3(clamp(goreAge / goreDryS, 0.0, 1.0), clamp((goreI.z - goreT) / goreFadeS, 0.0, 1.0), step(32.0, goreI.x));
  transformed.xy *= goreG;`)
-    shader.fragmentShader = 'uniform sampler2D goreAtlas;\nuniform vec3 goreRim, goreCore, goreDry;\nuniform float goreLook, goreBump;\nvarying vec2 vGoreUv, vGoreK;\n' + shader.fragmentShader
+    shader.fragmentShader = 'uniform sampler2D goreAtlas;\nuniform vec3 goreRim, goreCore, goreDry;\nuniform float goreLook, goreBump;\nvarying vec2 vGoreUv;\nvarying vec3 vGoreK;\n' + shader.fragmentShader
       .replace('#include <color_fragment>', `#include <color_fragment>
  vec3 goreS = texture2D(goreAtlas, vGoreUv).rgb;
  float goreInk = step(0.5, goreLook) * step(goreLook, 1.5);
@@ -42142,11 +42143,12 @@ function goreWetMat() {
  goreCol = mix(goreCol, goreDry, goreDy);
  if (goreInk > 0.5) goreCol = mix(goreRim, goreCore, step(0.62, goreTh));
  goreCol = mix(goreCol, goreCol * vec3(1.4, 0.5, 0.5), goreReal);
+ goreCol = mix(goreCol, min(goreRim * 1.5, vec3(1.0)), vGoreK.z * (0.5 - 0.25 * goreDy) * smoothstep(0.25, 0.8, goreTh));
  diffuseColor.rgb = goreCol;
  diffuseColor.a *= goreA * vGoreK.y;`)
       .replace('#include <emissivemap_fragment>', '#include <emissivemap_fragment>\n totalEmissiveRadiance += goreCol * 0.1 * goreReal * goreA;')
-      .replace('#include <roughnessmap_fragment>', '#include <roughnessmap_fragment>\n roughnessFactor = mix(0.2, 0.6, goreDy) + 0.45 * (1.0 - smoothstep(0.35, 0.85, goreTh));')
-      .replace('#include <aomap_fragment>', '#include <aomap_fragment>\n vec3 goreSp = mix(goreRim * 1.6, vec3(0.6), 0.25) * (0.35 + 0.25 * smoothstep(0.4, 0.9, goreTh));\n reflectedLight.directSpecular *= goreSp; reflectedLight.indirectSpecular *= goreSp;')
+      .replace('#include <roughnessmap_fragment>', '#include <roughnessmap_fragment>\n roughnessFactor = mix(0.2, 0.6, goreDy) + 0.45 * (1.0 - smoothstep(0.35, 0.85, goreTh)) - 0.12 * vGoreK.z;')
+      .replace('#include <aomap_fragment>', '#include <aomap_fragment>\n vec3 goreSp = mix(goreRim * 1.6, vec3(0.6), 0.25) * (0.35 + 0.25 * smoothstep(0.4, 0.9, goreTh)) * (1.0 + vGoreK.z * (0.8 + 1.2 * goreReal) * (1.0 - goreDy));\n reflectedLight.directSpecular *= goreSp; reflectedLight.indirectSpecular *= goreSp;')
       .replace('#include <normal_fragment_maps>', `#include <normal_fragment_maps>
  {
   vec3 goreSx = normalize(dFdx(-vViewPosition)), goreSy = normalize(dFdy(-vViewPosition));
@@ -42157,14 +42159,22 @@ function goreWetMat() {
   normal = normalize(abs(goreDet) * normal - goreGr);
  }`)
   }
-  m.customProgramCacheKey = () => 'gore-wet-1'
+  m.customProgramCacheKey = () => 'gore-wet-3'
   return m
 }
 const goreCrackMat = () => goreCrack ||= new THREE.MeshBasicMaterial({ map: goreTex('crack'), transparent: true, depthWrite: false, toneMapped: false, alphaTest: 0.02, polygonOffset: true, polygonOffsetFactor: -2, polygonOffsetUnits: -2 })
 function goreGibMat() {
   if (goreGibM) return goreGibM
   const m = goreGibM = new THREE.MeshStandardMaterial({ roughness: 0.32, metalness: 0, flatShading: true })
-  m.name = 'gore-gib'; m.onBeforeCompile = shader => faustLampHook(shader, 'pbr'); m.customProgramCacheKey = () => 'gore-gib-1'
+  m.name = 'gore-gib'
+  m.onBeforeCompile = shader => {
+    faustLampHook(shader, 'pbr')
+    shader.uniforms.goreLook = waterU.look
+    shader.fragmentShader = 'uniform float goreLook;\n' + shader.fragmentShader
+      .replace('#include <color_fragment>', '#include <color_fragment>\n float goreReal = step(1.5, goreLook);\n diffuseColor.rgb *= 1.0 + 0.6 * goreReal * step(diffuseColor.g * 3.0, diffuseColor.r);')
+      .replace('#include <emissivemap_fragment>', '#include <emissivemap_fragment>\n totalEmissiveRadiance += diffuseColor.rgb * 0.15 * goreReal;')
+  }
+  m.customProgramCacheKey = () => 'gore-gib-2'
   return m
 }
 function goreChunkGeo() {
@@ -42188,7 +42198,7 @@ function goreProbes() {
 }
 function goreInit() {
   if (goreSt || !renderer || !objGroup || !camera) return false
-  const st = goreSt = { splat: null, pool: null, crack: null, gib: null, queue: [], vehQ: [], bleeders: [], live: 0, t0: null, casts: 0, sweep: 0, n: { blood: 0, rays: 0, landed: 0, missed: 0, intake: 0, fit: 0, thin: 0, veh: 0 }, err: '' }
+  const st = goreSt = { splat: null, pool: null, crack: null, gib: null, queue: [], vehQ: [], bleeders: [], live: 0, t0: null, casts: 0, sweep: 0, n: { blood: 0, rays: 0, landed: 0, missed: 0, intake: 0, fit: 0, thin: 0, veh: 0, vehCut: 0, vehMiss: 0, vehMask: 0 }, err: '' }
   goreS.set(0, 0, 0); goreM.compose(goreP.set(0, -999, 0), goreQ.identity(), goreS)
   for (const k of GORE_KINDS) {
     const C = GORE_CFG[k], wet = k !== 'crack', geo = wet ? goreDecalGeo(C.cap) : new THREE.PlaneGeometry(1, 1)
@@ -42278,7 +42288,7 @@ function goreAdd(kind, p, n, r, t, o = {}, car = null, veh = null) {
   const C = GORE_CFG[kind], born = (t - (goreSt.t0 ??= t)) / 1000 + (o.delay || 0), cell = o.cell >= 0 ? o.cell : (kind === 'pool' ? 12 : 0) + (i & 3)
   const e = g.ent[i] = { p: [p[0], p[1], p[2]], n: [n[0], n[1], n[2]], w: r * C.k * (o.sx || 1), h: r * C.k * (o.sy || 1), rot: o.rot ?? goreRot(n, o.along, 0), die: born + C.life, car, veh, lq: null, hide: false }
   const a = g.gi.array, j = i * 4
-  a[j] = cell + (o.flip ?? (i * 7 >> 1 & 1) ? 16 : 0); a[j + 1] = born; a[j + 2] = born + C.life; a[j + 3] = o.grow || 0
+  a[j] = cell + (o.flip ?? (i * 7 >> 1 & 1) ? 16 : 0) + (o.lift ? 32 : 0); a[j + 1] = born; a[j + 2] = born + C.life; a[j + 3] = o.grow || 0
   goreN.set(e.n[0], e.n[1], e.n[2]); goreQ.setFromUnitVectors(goreZ, goreN); goreQ2.setFromAxisAngle(goreZ, e.rot); goreQ.multiply(goreQ2)
   if (car && !car.P.q) e.lq = goreQ3.setFromAxisAngle(goreY, -car.P.yaw).multiply(goreQ).toArray()
   else if (veh?.q) e.lq = goreQ3.fromArray(veh.q).invert().multiply(goreQ).toArray()
@@ -42327,7 +42337,8 @@ function goreFrame(t) {
   }
   st.casts = casts
   const vq = st.vehQ[0]
-  if (vq) { try { goreVehStamp(vq, t) } catch (e) { goreFaults++ } if (++vq.n >= 3) st.vehQ.shift() }
+  if (vq) { let w; try { w = goreVehStamp(vq, t) } catch (e) { goreFaults++ } if (w !== -1 && ++vq.n >= 5) st.vehQ.shift() }
+  else if ((st.topScan = (st.topScan | 0) + 1) % 60 === 0) { try { goreTopScan(); goreVehRecheck() } catch (e) { goreFaults++ } }
   for (let i = st.bleeders.length - 1; i >= 0; i--) {
     const b = st.bleeders[i]
     if (t > b.until) { st.bleeders.splice(i, 1); continue }
@@ -42362,7 +42373,9 @@ function goreFrame(t) {
         else { G.g.matrixWorld.decompose(goreS2, goreQ3, goreV3); goreQ.copy(goreQ3).multiply(goreQ2.fromArray(e.lq)); goreP.fromArray(G.p).applyMatrix4(G.g.matrixWorld) }
       }
       goreN.set(0, 0, 1).applyQuaternion(goreQ); goreP.addScaledVector(goreN, 0.012)
-      goreM.compose(goreP, goreQ, goreS.set(e.w, e.h, 1)); g.mesh.setMatrixAt(i, goreM); goreDirty(g, i)
+      const sc = e.out ? 1 - (ct - e.out) / 300 : 1
+      if (sc <= 0) { g.ent[i] = null; g.att.delete(i); goreHide(g, i); continue }
+      goreM.compose(goreP, goreQ, goreS.set(e.w * sc, e.h * sc, 1)); g.mesh.setMatrixAt(i, goreM); goreDirty(g, i)
     }
     if (t > st.sweep) for (let i = 0; i < g.ent.length; i++) { const e = g.ent[i]; if (e && T > e.die) { g.ent[i] = null; g.att.delete(i); goreHide(g, i) } }
     goreFlush(g)
@@ -42468,7 +42481,16 @@ function goreStreetDeath(r, ag) {
 }
 function goreStreetOver(r, ag, x0, z0, x1, z1, y, L) {
   const ram = r?.cause === 2, O = GORE_CFG.over[ram ? 'ram' : GUNS[r?.gun]?.name], ux = L > 0.01 ? (x1 - x0) / L : 1, uz = L > 0.01 ? (z1 - z0) / L : 0, b = y - 2
-  if (ram) goreVehQueue(undefined, x0, b + 1, z0, ux, uz, Math.min(3, L / 2))
+  const rc = ram && r.a?.length === 12 ? drawOblById.get(r.a[9]) : null
+  if (rc?.q) {
+    const f = rotq(rc.q, [0, 0, -1]), n = Math.hypot(f[0], f[2]) || 1, fx = f[0] / n, fz = f[2] / n, al = r.a[10], ac = r.a[11]
+    goreVehQueue(rc.id, rc.x + fx * al - fz * ac, b + 1, rc.z + fz * al + fx * ac, ux, uz, Math.min(3, L / 2))
+    const v = goreSt?.vehQ.at(-1)
+    if (v?.id === rc.id && !v.loc) {
+      const q = goreQ3.set(rc.q[0], rc.q[1], rc.q[2], rc.q[3]).invert(), l = goreV3.set(fx * al - fz * ac, b + 1 - rc.y, fz * al + fx * ac).applyQuaternion(q), d = goreV2.set(ux, 0, uz).applyQuaternion(q)
+      v.loc = [l.x, l.y, l.z, d.x, d.y, d.z]; v.seed = (al * 13 + ac * 7) * 101
+    }
+  } else if (ram) goreVehQueue(undefined, x0, b + 1, z0, ux, uz, Math.min(3, L / 2))
   if (!O || ram && L < 3.5 || !Number.isFinite(r?.t) || !Number.isInteger(r?.id)) return
   const h = goreRng(r.id * 7919 + (r.t | 0))(), head = h < O[0]
   if (!head && h >= O[0] + O[1]) return
@@ -42488,46 +42510,311 @@ function goreQueue(q) { if (goreSt && goreSt.queue.length < GORE_CFG.queue) gore
 function goreVehQueue(id, x, y, z, dx, dz, a) { const q = goreSt?.vehQ; if (q && q.length < GORE_CFG.veh && [x, y, z].every(Number.isFinite)) q.push({ id, x, y, z, dx, dz, a: a || 1, n: 0 }) }
 function goreVehStamp(v, t) {
   let o = Number.isInteger(v.id) ? drawOblById.get(v.id) : null
-  if (!o) { let best = 49; for (const q of drawOblById.values()) { if (!OBJECTS[q.k]?.drive) continue; const d = (q.x - v.x) ** 2 + (q.z - v.z) ** 2; if (d < best) { best = d; o = q } } }
-  if (!o) return
-  const mc = !objOf.get(o.id) && typeof mcViews !== 'undefined' ? mcViews.get(o.id)?.root : null, g = mc || objOf.get(o.id), R = goreRng((v.x * 13 + v.z * 7) * 101 + v.n * 977)
-  if (!g?.visible || !g.parent) return goreVehHull(v, o, R, t)
+  if (!o) { let best = 79; for (const q of drawOblById.values()) { if (!OBJECTS[q.k]?.drive) continue; const f = q.q && rotq(q.q, [0, 0, -1]), d = (q.x - v.x) ** 2 + (q.z - v.z) ** 2 + (f && f[0] * v.dx + f[2] * v.dz > 0.5 ? 0 : 30); if (d < best) { best = d; o = q } } }
+  if (!o) return goreMiss('NoCar')
+  if (o.q) {
+    const q = goreQ3.set(o.q[0], o.q[1], o.q[2], o.q[3])
+    if (!v.loc) {
+      q.invert(); v.id = o.id
+      const l = goreV3.set(v.x - o.x, v.y - o.y, v.z - o.z).applyQuaternion(q), d = goreV2.set(v.dx, 0, v.dz).applyQuaternion(q)
+      v.loc = [l.x, l.y, l.z, d.x, d.y, d.z]
+    } else {
+      const l = goreV3.set(v.loc[0], v.loc[1], v.loc[2]).applyQuaternion(q), d = goreV2.set(v.loc[3], v.loc[4], v.loc[5]).applyQuaternion(q)
+      v.x = o.x + l.x; v.y = o.y + l.y; v.z = o.z + l.z; v.dx = d.x; v.dz = d.z
+    }
+  }
+  const mc = !objOf.get(o.id) && typeof mcViews !== 'undefined' ? mcViews.get(o.id)?.root : null, g = mc || objOf.get(o.id), R = goreRng((v.seed ??= (v.x * 13 + v.z * 7) * 101) + v.n * 977)
+  const A = goreVehAim(v, o, R)
+  if (!g?.visible || !g.parent) { goreSt.n.vehHullPath = (goreSt.n.vehHullPath | 0) + 1; return goreVehHull(v, o, R, t, A) }
+  const key = goreTopKey(g, o), T = key && goreTopOf(g, key)
+  if (!T) return (v.wait = (v.wait | 0) + 1) < 600 ? -1 : goreMiss('Wait')
   goreRc ||= new THREE.Raycaster()
-  const ox = v.x - o.x, oz = v.z - o.z, ol = Math.hypot(ox, oz) || 1
-  goreP.set(v.x + ox / ol * 1.8, v.y + (R() - 0.3) * 0.6, v.z + oz / ol * 1.8)
-  goreS2.set(o.x + (R() - 0.5) * 0.8, o.y + 0.1 + R() * 0.4, o.z + (R() - 0.5) * 0.8).sub(goreP)
-  const L = goreS2.length(); if (L < 1e-3 || L > 11) return
+  goreP.set(A[0], A[1], A[2])
+  goreS2.set(A[3], A[4], A[5]).sub(goreP)
+  const L = goreS2.length(); if (L < 1e-3 || L > 11) return goreMiss('Far')
   g.updateWorldMatrix(true, true)
   goreRc.set(goreP, goreS2.divideScalar(L)); goreRc.far = L + 3
-  const hit = goreRc.intersectObject(g, true)[0]
-  if (!hit?.face) return
+  const hit = goreRc.intersectObject(g, true).find(h => goreSeen(h.object, g))
+  if (!hit?.face) return goreMiss('NoHit')
   const n = goreV1.copy(hit.face.normal).transformDirection(hit.object.matrixWorld)
   if (n.dot(goreRc.ray.direction) > 0) n.negate()
   goreSt.n.veh++
-  const d = goreRc.ray.direction
-  goreAdd('splat', [hit.point.x, hit.point.y, hit.point.z], [n.x, n.y, n.z], 0.1 + 0.08 * Math.min(v.a, 2.5), t,
-    { cell: goreCellOf(v.n ? 'cast' : 'impact', R), sx: v.n ? GORE_ATLAS.aspect[4] : 1, along: [d.x, d.y, d.z] }, null, { id: o.id, g, p: null, mc: !!mc })
+  const sx = v.n ? GORE_ATLAS.aspect[4] : 1, pt = hit.point.clone(), nn = n.clone(), d = goreRc.ray.direction.clone()
+  const r = goreVehMesh(g, T, hit.object, pt, nn, d, goreVehFit(pt, nn, d, goreVehR(v), sx, goreVehIn(o, nn)), sx)
+  if (!r) return
+  const inv = g.matrixWorld.clone().invert(), ms = []
+  g.traverse(x => { if (x.isMesh && !x.isSkinnedMesh && !x.isInstancedMesh) ms.push(x) })
+  const fit = { p: pt.clone().applyMatrix4(inv).toArray(), n: nn.clone().transformDirection(inv).toArray(), a: d.clone().transformDirection(inv).toArray(), r, sx, mi: ms.indexOf(hit.object) }
+  goreAdd('splat', [pt.x, pt.y, pt.z], [nn.x, nn.y, nn.z], r, t,
+    { cell: goreCellOf(v.n ? 'cast' : 'impact', R), sx, along: [d.x, d.y, d.z], lift: true }, null, { id: o.id, g, p: null, mc: !!mc, key, fit })
+  if (v.n) goreAdd('splat', [pt.x, pt.y, pt.z], [nn.x, nn.y, nn.z], r, t,
+    { cell: goreCellOf('impact', R), along: [d.x, d.y, d.z], lift: true }, null, { id: o.id, g, p: null, mc: !!mc, key, fit: { ...fit, sx: 1 } })
 }
-function goreVehHull(v, o, R, t) {
+const GORE_GRID = [-1, -0.5, 0, 0.5, 1].flatMap(a => [-1, -0.5, 0, 0.5, 1].map(c => [a, c]))
+const goreTop = new Map()
+function goreTopOf(g, key) {
+  const T = goreTop.get(key)
+  if (T) return T.cells ? T : null
+  goreTop.set(key, {})
+  g.updateWorldMatrix(true, true)
+  const inv = g.matrixWorld.clone().invert(), ms = []
+  g.traverse(m => { if (m.isMesh && !m.isSkinnedMesh && !m.isInstancedMesh) ms.push([m.geometry, inv.clone().multiply(m.matrixWorld)]) })
+  background.run('gore grid ' + key, function* () {
+    const v = new THREE.Vector3(), P = [], TM = [], GL = [], [u0, v0, u1, v1] = CAR_DMG.glassUV
+    let x0 = Infinity, x1 = -Infinity, z0 = Infinity, z1 = -Infinity
+    for (let i = 0; i < ms.length; i++) {
+      const [geo, M] = ms[i], pos = geo.attributes.position, uv = geo.attributes.uv, ix = geo.index, n = ix ? ix.count : pos.count
+      let gl = 1
+      for (let j = 0; j < n; j++) {
+        const vi = ix ? ix.getX(j) : j, u = uv ? uv.getX(vi) : 0, w = uv ? uv.getY(vi) : 0
+        v.fromBufferAttribute(pos, vi).applyMatrix4(M); P.push(v.x, v.y, v.z)
+        x0 = Math.min(x0, v.x); x1 = Math.max(x1, v.x); z0 = Math.min(z0, v.z); z1 = Math.max(z1, v.z)
+        if (j % 3 === 0) { TM.push(i); gl = 1 }
+        if (!(uv && u > u0 && u < u1 && w > v0 && w < v1)) gl = 0
+        if (j % 3 === 2) GL.push(gl)
+        if (j % 1500 === 1499) yield
+      }
+      yield
+    }
+    const c = 0.1, nx = Math.max(1, Math.ceil((x1 - x0) / c)), nz = Math.max(1, Math.ceil((z1 - z0) / c)), cells = Array.from({ length: nx * nz }, () => [])
+    yield
+    for (let t = 0; t < TM.length; t++) {
+      const a = t * 9, i0 = Math.floor((Math.min(P[a], P[a + 3], P[a + 6]) - x0) / c), i1 = Math.floor((Math.max(P[a], P[a + 3], P[a + 6]) - x0) / c)
+      const k0 = Math.floor((Math.min(P[a + 2], P[a + 5], P[a + 8]) - z0) / c), k1 = Math.floor((Math.max(P[a + 2], P[a + 5], P[a + 8]) - z0) / c)
+      for (let k = Math.max(0, k0); k <= Math.min(nz - 1, k1); k++) for (let i = Math.max(0, i0); i <= Math.min(nx - 1, i1); i++) cells[k * nx + i].push(t)
+      if (t % 1000 === 999) yield
+    }
+    yield
+    if (goreTop.size > 16) goreTop.delete(goreTop.keys().next().value)
+    goreTop.set(key, { P: new Float32Array(P), TM, cells, x0, z0, c, nx, nz, GL: Uint8Array.from(GL), seen: new Uint32Array(TM.length), q: 0, ms: ms.length })
+  }, { priority: 1 }).catch(e => { goreTop.delete(key); goreFaults++ })
+  return null
+}
+function goreMiss(why) {
+  goreSt.n['miss' + why] = (goreSt.n['miss' + why] | 0) + 1
+}
+function goreTopKey(g, o) {
+  const D = carPartOf(o), hurt = !!D && !!(D.m || D.l.length), ids = []
+  let pending = false
+  g.traverse(m => {
+    if (!m.isMesh || m.isSkinnedMesh || m.isInstancedMesh) return
+    ids.push(m.geometry.id)
+    if (hurt && m.geometry === m.userData.carShared && m.userData.part !== 'wheel' && m.geometry.index && goreSeen(m, g)) pending = true
+  })
+  return pending ? null : ids.join(',')
+}
+function goreVehHolds(g, T, f) {
+  const ms = []
+  g.traverse(x => { if (x.isMesh && !x.isSkinnedMesh && !x.isInstancedMesh) ms.push(x) })
+  if (!f || f.mi < 0 || T.ms !== ms.length) return 'Model'
+  const vis = ms.map(x => goreSeen(x, g)), grp = ms.map((x, i) => x.userData.lod ?? 'm' + i)
+  if (!vis.some((v, i) => v && grp[i] === grp[f.mi])) return 'Wait'
+  const p = new THREE.Vector3(...f.p), n = new THREE.Vector3(...f.n), t = new THREE.Vector3(...f.a), q = new THREE.Vector3()
+  t.addScaledVector(n, -t.dot(n))
+  if (t.lengthSq() < 1e-6) t.set(n.y, -n.x, 0).lengthSq() < 1e-6 && t.set(1, 0, 0)
+  t.normalize()
+  const b = n.clone().cross(t), ld = n.clone().negate(), k = GORE_CFG.splat.k * 0.5, sink = 0.04 + 0.08 * f.r * k
+  for (const [a, c] of GORE_GRID) {
+    q.copy(p).addScaledVector(t, a * (f.sx * f.r * k + 0.03)).addScaledVector(b, c * (f.r * k + 0.03)).addScaledVector(n, 0.25)
+    const h = goreTopRay(T, q, ld, 0.5, vis)
+    const why = !h ? 'Edge' : grp[h.mesh] !== grp[f.mi] ? 'Part' : h.glass ? 'Glass' : h.dist < 0.215 ? 'Above' : h.dist > 0.25 + sink ? 'Below' : h.n.dot(n) < 0.68 ? 'Normal' : ''
+    if (why) return why
+  }
+  return ''
+}
+function goreVehRefit(e, V, T) {
+  const g = V.g, f = V.fit, W = g.matrixWorld, ms = []
+  g.traverse(x => { if (x.isMesh && !x.isSkinnedMesh && !x.isInstancedMesh) ms.push(x) })
+  const m = ms[f.mi]
+  if (!m) return false
+  const vis = ms.map(x => goreSeen(x, g)), grp = ms.map((x, i) => x.userData.lod ?? 'm' + i), n0 = new THREE.Vector3(...f.n), p0 = new THREE.Vector3(...f.p)
+  const h = goreTopRay(T, p0.clone().addScaledVector(n0, 0.25), n0.clone().negate(), 0.6, vis)
+  if (!h || h.glass || grp[h.mesh] !== grp[f.mi] || h.n.dot(n0) < 0.5 || Math.abs(h.dist - 0.25) > f.r * GORE_CFG.splat.k * 0.25) return false
+  const nl = h.n.clone()
+  const pt = p0.addScaledVector(n0, 0.25 - h.dist).applyMatrix4(W), nn = nl.transformDirection(W), d = new THREE.Vector3(...f.a).transformDirection(W)
+  const r = goreVehMesh(g, T, m, pt, nn, d, f.r, f.sx, true)
+  if (!r) return false
+  const C = GORE_CFG.splat, inv = W.clone().invert()
+  e.n = nn.toArray(); e.w = r * C.k * f.sx; e.h = r * C.k; e.rot = goreRot(e.n, [d.x, d.y, d.z], 0)
+  goreQ.setFromUnitVectors(goreZ, goreN.set(...e.n)).multiply(goreQ2.setFromAxisAngle(goreZ, e.rot))
+  W.decompose(goreS2, goreQ3, goreV3); e.lq = goreQ3.invert().multiply(goreQ).toArray()
+  V.p = pt.clone().applyMatrix4(inv).toArray()
+  V.fit = { p: V.p.slice(), n: nn.clone().transformDirection(inv).toArray(), a: f.a, r, sx: f.sx, mi: f.mi }
+  return true
+}
+function goreVehRecheck() {
+  const gs = goreSt.splat, keys = new Map()
+  for (const i of gs.att) {
+    const e = gs.ent[i], V = e?.veh
+    if (!V?.fit || e.hide || e.out || !V.g?.parent) continue
+    if (!keys.has(V.id)) { const o = drawOblById.get(V.id); keys.set(V.id, o ? goreTopKey(V.g, o) : null) }
+    const k = keys.get(V.id)
+    if (!k || k === V.key) continue
+    const T = goreTopOf(V.g, k)
+    if (!T) continue
+    const why = goreVehHolds(V.g, T, V.fit)
+    if (why === 'Wait') continue
+    if (!why || goreVehRefit(e, V, T)) { V.key = k; if (why) goreSt.n.vehRefit = (goreSt.n.vehRefit | 0) + 1; continue }
+    goreSt.n['drop' + why] = (goreSt.n['drop' + why] | 0) + 1
+    e.out = drawNow()
+  }
+}
+function goreTopScan() {
+  for (const o of drawOblById.values()) {
+    if (!OBJECTS[o.k]?.drive) continue
+    const g = objOf.get(o.id) || (typeof mcViews !== 'undefined' ? mcViews.get(o.id)?.root : null)
+    if (!g?.visible || !g.parent) continue
+    const key = goreTopKey(g, o)
+    if (key && !goreTop.has(key)) { goreTopOf(g, key); return }
+  }
+}
+function goreSeen(m, g) {
+  for (let p = m; p && p !== g.parent; p = p.parent) if (!p.visible) return false
+  return true
+}
+function goreTopRay(T, o, d, far, vis) {
+  const P = T.P, q = ++T.q
+  let best = far, bt = -1
+  for (let s = 0; s <= far + 1e-6; s += 0.02) {
+    const i = Math.floor((o.x + d.x * s - T.x0) / T.c), k = Math.floor((o.z + d.z * s - T.z0) / T.c)
+    if (i < 0 || k < 0 || i >= T.nx || k >= T.nz) continue
+    for (const t of T.cells[k * T.nx + i]) {
+      if (T.seen[t] === q) continue
+      T.seen[t] = q
+      if (vis && !vis[T.TM[t]]) continue
+      const a = t * 9, e1x = P[a + 3] - P[a], e1y = P[a + 4] - P[a + 1], e1z = P[a + 5] - P[a + 2], e2x = P[a + 6] - P[a], e2y = P[a + 7] - P[a + 1], e2z = P[a + 8] - P[a + 2]
+      const px = d.y * e2z - d.z * e2y, py = d.z * e2x - d.x * e2z, pz = d.x * e2y - d.y * e2x, det = e1x * px + e1y * py + e1z * pz
+      if (Math.abs(det) < 1e-9) continue
+      const tx = o.x - P[a], ty = o.y - P[a + 1], tz = o.z - P[a + 2], u = (tx * px + ty * py + tz * pz) / det
+      if (u < 0 || u > 1) continue
+      const qx = ty * e1z - tz * e1y, qy = tz * e1x - tx * e1z, qz = tx * e1y - ty * e1x, w = (d.x * qx + d.y * qy + d.z * qz) / det
+      if (w < 0 || u + w > 1) continue
+      const h = (e2x * qx + e2y * qy + e2z * qz) / det
+      if (h > 0 && h < best) { best = h; bt = t }
+    }
+  }
+  if (bt < 0) return null
+  const a = bt * 9, e1 = new THREE.Vector3(P[a + 3] - P[a], P[a + 4] - P[a + 1], P[a + 5] - P[a + 2]), e2 = new THREE.Vector3(P[a + 6] - P[a], P[a + 7] - P[a + 1], P[a + 8] - P[a + 2])
+  return { dist: best, mesh: T.TM[bt], glass: T.GL[bt], n: e1.cross(e2).normalize() }
+}
+function goreVehMesh(g, T, m, p, n, along, r, sx, fixed) {
+  if (!r) return 0
+  const t = new THREE.Vector3(), b = new THREE.Vector3(), q = new THREE.Vector3(), k = GORE_CFG.splat.k * 0.5, ms = []
+  g.traverse(x => { if (x.isMesh && !x.isSkinnedMesh && !x.isInstancedMesh) ms.push(x) })
+  const mi = ms.indexOf(m), vis = ms.map(x => goreSeen(x, g)), grp = ms.map((x, i) => x.userData.lod ?? 'm' + i), inv = g.matrixWorld.clone().invert(), ld = new THREE.Vector3(), ln = new THREE.Vector3(), N = goreSt.n
+  if (mi < 0 || T.ms !== ms.length) { N.vehMiss++; N.missModel = (N.missModel | 0) + 1; return 0 }
+  const frame = () => {
+    t.copy(along).addScaledVector(n, -along.dot(n))
+    if (t.lengthSq() < 1e-6) t.set(n.y, -n.x, 0).lengthSq() < 1e-6 && t.set(1, 0, 0)
+    t.normalize(); b.copy(n).cross(t); ld.copy(n).negate().transformDirection(inv); ln.copy(n).transformDirection(inv)
+  }
+  const fit = r0 => {
+    let why = ''
+    for (let r = r0; r * k >= 0.12; r *= 0.75) {
+      const sink = 0.04 + 0.08 * r * k
+      why = ''
+      for (const [a, c] of GORE_GRID) {
+        q.copy(p).addScaledVector(t, a * (sx * r * k + 0.03)).addScaledVector(b, c * (r * k + 0.03)).addScaledVector(n, 0.25)
+        const h = goreTopRay(T, q.applyMatrix4(inv), ld, 0.5, vis)
+        why = !h ? 'Edge' : grp[h.mesh] !== grp[mi] ? 'Part' : h.glass ? 'Glass' : h.dist < 0.215 ? 'Above' : h.dist > 0.25 + sink ? 'Below' : h.n.dot(ln) < 0.68 ? 'Normal' : ''
+        if (why) break
+      }
+      if (!why) return [r, '']
+    }
+    return [0, why]
+  }
+  frame()
+  let [got, why] = fit(r)
+  if (!got && why !== 'Edge' && !fixed) {
+    const p0 = p.clone(), n0 = n.clone(), t0 = t.clone(), b0 = b.clone(), ld0 = ld.clone(), c = new THREE.Vector3(), w = new THREE.Vector3()
+    const dn = new THREE.Vector3(0, -1, 0).addScaledVector(n0, n0.y), D = []
+    if (dn.lengthSq() > 1e-3) { dn.normalize(); for (const s of [0.25, 0.5, 0.75]) D.push(dn.clone().multiplyScalar(s)) }
+    for (const s of [0.25, 0.5, 0.75]) for (const [a, e] of [[-1, 0], [1, 0], [0, -1], [0, 1]]) D.push(t0.clone().multiplyScalar(a * s).addScaledVector(b0, e * s))
+    let tries = 0
+    for (const off of D) {
+      if (got || tries >= 4) break
+      c.copy(p0).add(off).addScaledVector(n0, 0.4)
+      const h = goreTopRay(T, q.copy(c).applyMatrix4(inv), ld0, 0.8, vis)
+      if (!h || h.glass || grp[h.mesh] !== grp[mi]) continue
+      w.copy(h.n).transformDirection(g.matrixWorld)
+      if (w.dot(n0) < 0.5) continue
+      tries++
+      p.copy(c).addScaledVector(n0, -h.dist); n.copy(w); frame()
+      got = fit(r * 0.75)[0]
+      if (got) N.vehMoved = (N.vehMoved | 0) + 1
+    }
+    if (!got) { p.copy(p0); n.copy(n0) }
+  }
+  if (got) {
+    const h = goreTopRay(T, q.copy(p).addScaledVector(n, 1.5).applyMatrix4(inv), ld, 1.6, vis)
+    if (h && h.dist > 1.47 && grp[h.mesh] === grp[mi] && !h.glass && h.n.dot(ln) > 0) return got
+    why = 'Hidden'
+  }
+  N.vehMiss++
+  N['miss' + (why || 'Small')] = (N['miss' + (why || 'Small')] | 0) + 1
+  return 0
+}
+function goreVehIn(o, n) {
+  const H = hullOf(OBJECTS[o.k])
+  if (!H?.planes || !o.q) return q => q.clone()
+  const qi = new THREE.Quaternion(o.q[0], o.q[1], o.q[2], o.q[3]).invert(), c = new THREE.Vector3(o.x, o.y, o.z), l = new THREE.Vector3()
+  return q => { l.copy(q).addScaledVector(n, -0.1).sub(c).applyQuaternion(qi); return H.planes.every(P => P[0] * l.x + P[1] * l.y + P[2] * l.z - P[3] <= 0.05) ? q.clone() : null }
+}
+function goreVehFit(p, n, along, r, sx, test) {
+  const t = along.clone().addScaledVector(n, -along.dot(n))
+  if (t.lengthSq() < 1e-6) t.set(n.y, -n.x, 0).lengthSq() < 1e-6 && t.set(1, 0, 0)
+  t.normalize()
+  const b = n.clone().cross(t), q = new THREE.Vector3(), k = GORE_CFG.splat.k * 0.45, D = [[sx, 0], [-sx, 0], [0, 1], [0, -1]]
+  let m = 0
+  for (let s = 0; s < 5; s++) {
+    m = 0; D.forEach(([a, c], j) => { if (!test(q.copy(p).addScaledVector(t, a * r * k).addScaledVector(b, c * r * k))) m |= 1 << j })
+    if (!m) { if (s) goreSt.n.vehCut++; return r }
+    const ma = m & 3, mb = m >> 2 & 3
+    if ((ma === 1 || ma === 2) && !mb) q.copy(p).addScaledVector(t, (ma === 1 ? -0.3 : 0.3) * sx * r * k)
+    else if ((mb === 1 || mb === 2) && !ma) q.copy(p).addScaledVector(b, (mb === 1 ? -0.3 : 0.3) * r * k)
+    else { r *= 0.72; continue }
+    const h = test(q)
+    if (h) p.copy(h); else r *= 0.72
+  }
+  goreSt.n.vehMiss++; goreSt.n.vehMask = m; goreSt.n.missHull = (goreSt.n.missHull | 0) + 1
+  return 0
+}
+const goreVehR = v => (v.n ? 0.14 : 0.12) + 0.09 * Math.min(v.a, 2.5)
+function goreVehAim(v, o, R) {
+  const ox = v.x - o.x, oz = v.z - o.z, ol = Math.hypot(ox, oz) || 1, ux = ox / ol, uz = oz / ol
+  const fw = o.q && rotq(o.q, [0, 0, -1]), Hu = fw && hullOf(OBJECTS[o.k]), ext = Hu?.pts ? (Hu.ext ??= [Math.max(...Hu.pts.map(p => Math.abs(p[0]))), Math.max(...Hu.pts.map(p => Math.abs(p[2])))]) : [1.1, 2.4]
+  if (fw && Math.abs(ox * fw[2] - oz * fw[0]) * ext[1] > Math.abs(ox * fw[0] + oz * fw[2]) * ext[0]) {
+    const lim = Math.max(0.3, ext[1] - 0.3), al = Math.max(-lim, Math.min(lim, ox * fw[0] + oz * fw[2])), s = v.n ? (R() < 0.5 ? -0.5 : 0.5) : 0, h = o.y + (R() - 0.3) * 0.25
+    const w = Math.max(-lim, Math.min(lim, al + (v.n ? (R() - 0.5) * 2 * Math.min(1.6, lim) : (R() - 0.5) * 0.6))) - al, t = Math.max(-lim, Math.min(lim, al + w + s))
+    return [v.x + ux * 1.2 + fw[0] * w, h, v.z + uz * 1.2 + fw[2] * w, o.x + fw[0] * t, h - 0.05, o.z + fw[2] * t]
+  }
+  if (!v.n) return [v.x + ux * 1.8, v.y + (R() - 0.3) * 0.5, v.z + uz * 1.8, o.x + (R() - 0.5) * 0.6, o.y + 0.1 + R() * 0.3, o.z + (R() - 0.5) * 0.6]
+  const f = 0.1 + R() * 0.9, w = (R() - 0.5) * 1.1
+  return [v.x + ux * 0.6 - uz * w, o.y + 3.2, v.z + uz * 0.6 + ux * w, o.x + ux * f - uz * w * 0.6, o.y, o.z + uz * f + ux * w * 0.6]
+}
+function goreVehHull(v, o, R, t, A) {
   const H = hullOf(OBJECTS[o.k])
   if (!H?.planes || !o.q) return
   const q = goreQ3.set(o.q[0], o.q[1], o.q[2], o.q[3]), qi = goreQ2.copy(q).invert()
-  const ox = v.x - o.x, oz = v.z - o.z, ol = Math.hypot(ox, oz) || 1, vx = v.x + ox / ol * 1.8, vz = v.z + oz / ol * 1.8
-  const org = goreV1.set(vx - o.x, v.y + (R() - 0.3) * 0.5 - o.y, vz - o.z).applyQuaternion(qi)
-  const dir = goreV2.set(o.x + (R() - 0.5) * 0.6 - vx, o.y + 0.1 + R() * 0.3 - v.y, o.z + (R() - 0.5) * 0.6 - vz).normalize().applyQuaternion(qi)
+  const org = goreV1.set(A[0] - o.x, A[1] - o.y, A[2] - o.z).applyQuaternion(qi)
+  const dir = goreV2.set(A[3] - A[0], A[4] - A[1], A[5] - A[2]).normalize().applyQuaternion(qi)
   let t0 = 0, t1 = 9, hit = null
   for (const P of H.planes) {
-    const dn = P[0] * dir.x + P[1] * dir.y + P[2] * dir.z, dist = P[0] * org.x + P[1] * org.y + P[2] * org.z + P[3]
+    const dn = P[0] * dir.x + P[1] * dir.y + P[2] * dir.z, dist = P[0] * org.x + P[1] * org.y + P[2] * org.z - P[3]
     if (Math.abs(dn) < 1e-6) { if (dist > 0) return; continue }
     const u = -dist / dn
     if (dn < 0) { if (u > t0) { t0 = u; hit = P } } else if (u < t1) t1 = u
   }
   if (!hit || t0 > t1) return
-  const lp = [org.x + dir.x * t0, org.y + dir.y * t0, org.z + dir.z * t0], wn = goreV3.set(hit[0], hit[1], hit[2]).applyQuaternion(q)
+  const lp = [org.x + dir.x * t0, org.y + dir.y * t0, org.z + dir.z * t0], sx = v.n ? GORE_ATLAS.aspect[4] : 1
+  const lv = new THREE.Vector3().fromArray(lp), r = goreVehFit(lv, new THREE.Vector3(hit[0], hit[1], hit[2]), dir.clone(), goreVehR(v), sx, p => H.planes.every(P => P[0] * p.x + P[1] * p.y + P[2] * p.z - P[3] <= 0.03) ? p.clone() : null)
+  if (!r) return
+  lv.toArray(lp)
+  const wn = goreV3.set(hit[0], hit[1], hit[2]).applyQuaternion(q)
   const wp = goreS2.fromArray(lp).applyQuaternion(q).add(goreP.set(o.x, o.y, o.z)), wd = goreV2.applyQuaternion(q)
   goreSt.n.veh++
-  goreAdd('splat', [wp.x, wp.y, wp.z], [wn.x, wn.y, wn.z], 0.1 + 0.08 * Math.min(v.a, 2.5), t,
-    { cell: goreCellOf(v.n ? 'cast' : 'impact', R), sx: v.n ? GORE_ATLAS.aspect[4] : 1, along: [wd.x, wd.y, wd.z] }, null, { id: o.id, q: q.toArray(), p: lp })
+  goreAdd('splat', [wp.x, wp.y, wp.z], [wn.x, wn.y, wn.z], r, t,
+    { cell: goreCellOf(v.n ? 'cast' : 'impact', R), sx, along: [wd.x, wd.y, wd.z], lift: true }, null, { id: o.id, q: q.toArray(), p: lp })
 }
 const GORE = {
   blood(x, y, z, nx = 0, ny = 1, nz = 0, amount = 1, kind = 0, seed, back = 0) {
@@ -42594,10 +42881,10 @@ const GORE = {
     const floor = goreRay2.length >= 6 ? goreRay2[1] : y - 1.6
     for (let k = 0; k < n; k++) {
       const i = G.head; G.head = (i + 1) % GORE_CFG.gib
-      const kind = mode === 1 ? k % 3 : mode === 0 && k === 0 ? 0 : 2, s = (kind === 0 ? 0.06 : 0.08) + R() * 0.07, sp = 2.5 + R() * 5
+      const kind = mode === 1 ? k % 3 : mode === 0 && k === 0 ? 0 : 2, s = (kind === 0 ? 0.09 : 0.12) + R() * 0.105, sp = 2.5 + R() * 5
       const v = [(nx + (R() - 0.5) * 1.3) * sp, (ny * 0.6 + 0.5 + R() * 0.8) * sp * 0.7, (nz + (R() - 0.5) * 1.3) * sp], vh = Math.hypot(v[0], v[2]) || 1
       const wall = staticRay(x, y, z, v[0] / vh, 0, v[2] / vh, 6, null)
-      G.ent[i] = { p: [x, y, z], v, ax: goreV1.set(R() - 0.5, R() - 0.5, R() - 0.5).normalize().toArray(), ang: R() * 6.283, w: 6 + R() * 14, s: kind === 0 ? [s * 1.6, s * 0.5, s] : [s, s * 0.8, s], floor, wall: wall - 0.05, run: 0, hit: false, meat: kind === 2 }
+      G.ent[i] = { p: [x, y, z], v, ax: goreV1.set(R() - 0.5, R() - 0.5, R() - 0.5).normalize().toArray(), ang: R() * 6.283, w: 6 + R() * 14, s: kind === 0 ? [s * 1.6, s * 0.5, s] : [s, s * 0.8, s], floor, wall: wall - 0.05 - s, run: 0, hit: false, meat: kind === 2 }
       G.mesh.setColorAt(i, goreC.setHex(kind === 0 ? bone : kind === 1 ? GORE_CFG.brain : M[Math.floor(R() * M.length)]))
       G.act.add(i)
     }
@@ -42763,6 +43050,7 @@ function goreSkinMesh(m0, u) {
   o.name = 'gore-skin'; o.frustumCulled = false; o.castShadow = o.receiveShadow = false; o.renderOrder = 2; o.visible = false
   m0.parent.add(o)
   if (typeof inkPrepare === 'function') inkPrepare(o)
+  ghostMaterial(mat, o)
   return o
 }
 function goreSkinU(m0) {
@@ -56535,7 +56823,7 @@ function slDeadHeld(ag, r, t, o) {
   if (partsHolder(r.by, partsHolderTmp)) { if (dog) o.ct = 0.25; else { o.clip = 'death'; o.ct = 0.5; o.y = Math.max(0, o.y - 0.57) } return }
   o.y = 0; o.pitch = 0; o.clip = dog ? 'down' : 'death'; o.ct = 2.39; if (dog) { o.roll = Math.PI / 2; o.y = 0.12 }
 }
-function slHurt(ag, p, ux, uz, power, by, T, fling, dmg, gun, cause, bump) {
+function slHurt(ag, p, ux, uz, power, by, T, fling, dmg, gun, cause, bump, car) {
   const st = slState, H = st.hp || (st.hp = new Map()), h = H.get(ag.id)
   const left = (h && T - h.t < SL_HP.heal * 1000 ? h.hp : slHpOf(ag)) - dmg
   if (left > 0) { H.set(ag.id, { hp: left, t: T }); return false }
@@ -56549,7 +56837,7 @@ function slHurt(ag, p, ux, uz, power, by, T, fling, dmg, gun, cause, bump) {
     const ps = faustPrisonCorpseSafe(x, (p.y || 0) + 0.92, z, p.yaw || 0, 0.54, 0.38)
     if (ps) { x = ps.x; z = ps.z; x1 = ps.x - Math.sin(ps.ry) * 0.6; z1 = ps.z - Math.cos(ps.ry) * 0.6 }
   }
-  slAddRec([SL_REC.death, ag.id, Math.round(T), slR2(x), slR2(z), slR2(x1), slR2(z1), (cause ?? (gun >= 0 ? 1 : 6)) | (p.down && !sw ? 32 : 0), gun ?? -1])
+  slAddRec([SL_REC.death, ag.id, Math.round(T), slR2(x), slR2(z), slR2(x1), slR2(z1), (cause ?? (gun >= 0 ? 1 : 6)) | (p.down && !sw ? 32 : 0), gun ?? -1, ...car ? [car[0], slR2(car[1]), slR2(car[2])] : []])
   slPanic(x, z, T, STREET.scareR * 2, p.y || 0)
   if (by && typeof by === 'object') achEvent(by.id, 'kill', { weapon: gun >= 0 ? GUNS[gun]?.name : undefined, ...achStreet(ag) })
   if (by && !by.bot && !bump && ag.kind !== SL_K.stray) heatCrime(by, ag.client && HEAT.crime.dealerKill !== undefined ? 'dealerKill' : 'kill', x, z, 1, true, ag)
@@ -56585,11 +56873,11 @@ function slUndercoverTick(who) {
   }
   if (moved && conns.size) pushRoster()
 }
-function slKnock(ag, p, ux, uz, power, by, T, fling, step, hold, dmg, gun, cause, bump) {
+function slKnock(ag, p, ux, uz, power, by, T, fling, step, hold, dmg, gun, cause, bump, car) {
   if (ag.kind === SL_K.pram && !bump) slPramHit(ag, p, by, T)
   if (slDeathOf(ag.id, Math.round(T))) return
   if (by && !by.bot && !bump && ag.undercover && !p.down && !p.dead && !(dmg >= slHpOf(ag) * 1.45) && slUndercoverWake(ag, p, by, T)) return
-  if (dmg > 0 && slHurt(ag, p, ux, uz, power, by, T, fling, dmg, gun, cause, bump)) return
+  if (dmg > 0 && slHurt(ag, p, ux, uz, power, by, T, fling, dmg, gun, cause, bump, car)) return
   const lightHit = fling === undefined && gun >= 0 && (GUNS[gun]?.knock ?? 6) < KNOCKDOWN.at && GUNS[gun]?.kind !== 'radius'
   if (p.rec?.kind === 10 && !lightHit) return
   if ((fling < 0.5 && (!p.rec || p.rec.kind === 2 && !(p.v > 0.5)) || lightHit && !p.down) && ag.kind !== SL_K.cyclist) {
@@ -56898,7 +57186,8 @@ function slHostTick() {
         const v = o.body.getLinearVelocity(); velVec.setValue(0, v.y(), 0); o.body.setLinearVelocity(velVec); o.body.activate()
         return slKnock(ag, p, Ls > 0 ? -fz * side : fx, Ls > 0 ? fx * side : fz, sp * 0.45, null, T, fl)
       }
-      slKnock(ag, p, fx * A + -fz * side * Ls, fz * A + fx * side * Ls, sp * 0.45, players.get(o.riders?.[0]), T, d, undefined, undefined, 12 * (sp - 2), -1, 2)
+      const cf = rotq(o.q, [0, 0, -1]), cn = Math.hypot(cf[0], cf[2]) || 1, cx = cf[0] / cn, cz = cf[2] / cn
+      slKnock(ag, p, fx * A + -fz * side * Ls, fz * A + fx * side * Ls, sp * 0.45, players.get(o.riders?.[0]), T, d, undefined, undefined, 12 * (sp - 2), -1, 2, undefined, [o.id, dx * cx + dz * cz, dx * -cz + dz * cx])
     })
   }
   lap('sl cars')
@@ -57172,7 +57461,7 @@ function slWireOut() {
 }
 function slWireIn(d) {
   if (isHost || !slState || !Array.isArray(d.sl) || d.sl.length > 400) return
-  for (const a of d.sl) if (Array.isArray(a) && a.length >= 5 && a.every(Number.isFinite) && (a.length <= 12 && (a[0] >= 1 && a[0] <= 5 || a[0] === 10 && (a.length === 7 || a.length === 8) || a[0] === 11 && a.length === 9 || a[0] === 13 && a.length === 8 || a[0] === 14 && a.length === 5) || partsRecOk(a))) slAddRec(a, true)
+  for (const a of d.sl) if (Array.isArray(a) && a.length >= 5 && a.every(Number.isFinite) && (a.length <= 12 && (a[0] >= 1 && a[0] <= 5 || a[0] === 10 && (a.length === 7 || a.length === 8) || a[0] === 11 && (a.length === 9 || a.length === 12) || a[0] === 13 && a.length === 8 || a[0] === 14 && a.length === 5) || partsRecOk(a))) slAddRec(a, true)
 }
 
 const SL_CLIPS = {
