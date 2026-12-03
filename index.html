@@ -32112,6 +32112,7 @@ function drawWreckFires(t, tier) {
     if (Math.hypot(x - c.x, z - c.z) > 90) continue
     const fire = age < 14 ? Math.min(1, (age - 0.8) / 1.5) : Math.max(0, 1 - (age - 14) / 8), smoke = age < 20 ? Math.min(1, (age - 1.5) / 2.5) : Math.max(0, 1 - (age - 20) / 6)
     const P = [], rng = genRng(w.seed + 31), wx = rng() - 0.5, wz = rng() - 0.5
+    inkOrbSalt = w.seed
     if (fire > 0.02) {
       for (let k = 0, n = tier > 0 ? 4 : 2; k < n; k++) {
         const ox = (rng() - 0.5) * 2.2, oz = (rng() - 0.5) * 1.1, h = 0.5 + 0.5 * Math.sin(t / 110 + k * 2.3 + w.seed), px = x + ox, py = y + 0.4 + 0.5 * h * fire, pz = z + oz
@@ -33403,7 +33404,7 @@ function inkPrepare(root, inSky = root === faustState?.skyScene) {
               #endif
               float inkQB = smoothstep(inkQT - 0.5 * inkQF, inkQT + 0.5 * inkQF, inkQA);
               vec3 inkQC = mix(vec3(inkQL), gl_FragColor.rgb, inkQR);
-              ${additive ? 'gl_FragColor = vec4(inkQC, inkQB * clamp(inkQA * 1.5, 0.0, 1.0));'
+              ${additive ? 'gl_FragColor = vec4(inkQC / max(max(inkQC.r, max(inkQC.g, inkQC.b)), 0.001) * 0.85, inkQB);'
                 : 'float inkQE = 1.0 - smoothstep(inkQT + 0.5 * inkQF, inkQT + 3.0 * inkQF, inkQA); vec3 inkQV = inkQC * mix(0.78, 1.0, smoothstep(inkQT, 0.85, inkQA)); gl_FragColor = vec4(mix(inkQV, vec3(0.025), inkQE * 0.9), inkQB);'}
             }
             #include <tonemapping_fragment>`)
@@ -33563,6 +33564,7 @@ function inkPrepare(root, inSky = root === faustState?.skyScene) {
           outgoingLight = vec3(tone); diffuseColor.a = 0.96;
         ` : `
           float grey = inkLuma(outgoingLight);
+          ${m.userData?.inkHardGlow ? 'diffuseColor.a = smoothstep(0.33, 0.37, diffuseColor.a) * 0.9;' : ''}
           float red = inkRed(diffuseColor.rgb);
           float warm = step(diffuseColor.b * 1.4 + 0.08, diffuseColor.r) * step(diffuseColor.b * 1.2, diffuseColor.g);
           ${groundLight ? 'discard' : signal ? 'outgoingLight = diffuseColor.rgb' : 'outgoingLight = mix(vec3(grey), outgoingLight, max(red, warm))'};
@@ -33597,7 +33599,7 @@ function inkPrepare(root, inSky = root === faustState?.skyScene) {
           }`)
       }
       m.onBeforeCompile.inkHook = true
-      m.customProgramCacheKey = m.onBeforeCompile.inkCacheKey = () => key + '|ink-9|' + Number(paper) + Number(cloud) + Number(globe) + Number(sky) + Number(facade) + Number(farSky) + Number(groundLight) + Number(character) + Number(signal) + Number(vehicleLamp) + Number(vehicleLamps) + Number(inkWallMask) + (water ? 'w' : '')
+      m.customProgramCacheKey = m.onBeforeCompile.inkCacheKey = () => key + '|ink-9|' + Number(paper) + Number(cloud) + Number(globe) + Number(sky) + Number(facade) + Number(farSky) + Number(groundLight) + Number(character) + Number(signal) + Number(vehicleLamp) + Number(vehicleLamps) + Number(inkWallMask) + (water ? 'w' : '') + (m.userData?.inkHardGlow ? 'g' : '')
       m.needsUpdate = true
     }
   })
@@ -43692,7 +43694,8 @@ function glowTex() {
   glowMap.magFilter = glowMap.minFilter = THREE.LinearFilter; glowMap.needsUpdate = true
   return glowMap
 }
-const GLOW = () => ({ map: glowTex(), blending: THREE.AdditiveBlending, side: THREE.DoubleSide, forceSinglePass: true, toneMapped: false })
+// inkHardGlow: in Ink, a glow billboard keeps a hard edge (its soft radial alpha thresholded) instead of a soft halo.
+const GLOW = () => ({ map: glowTex(), blending: THREE.AdditiveBlending, side: THREE.DoubleSide, forceSinglePass: true, toneMapped: false, userData: { inkHardGlow: true } })
 const GLOW_MAX = 6144
 function glowMesh(hex, alpha, cell) {
   if (!(glowPool.cur > 0 && glowPool[glowPool.cur - 1].visible)) glowPool.cur = 0
@@ -43888,7 +43891,56 @@ function fxShot(o, G, t, hex, viewId) {
   for (const kind of kinds) burst(kind, f[3], f[4], f[5], f[0] - f[3], f[1] - f[4], f[2] - f[5], hex, (f[7] ? 0.8 : 1.8) * k)
 }
 
+// Ink kit orbs: opaque unlit shapes that write depth, so Ink's outline pass rims them, drawn at their grey value (true red kept)
+// and fading by shrinking. A saturated or very bright orb (fire, a flash) draws as two pointed flame tongues; a large very bright
+// orb (a blast) as a star of seven tongues pointing outward; any other orb (smoke, dust) as a lump of three spheres of mixed sizes.
+// Each tongue's place, width, height, lean and tip come from a seed made of the effect (fxKey) and the orb's order within it this
+// frame, so a moving part keeps its tongues; tongues sway and stretch with time. No shape is over 1.8 m across, a shape the camera
+// is inside or within 1.5 m of is not drawn, and all shapes are instances of three meshes (sphere, two tongues): three draws.
+const INK_ORB_CAP = 1024
+const inkOrbPool = [], inkOrbCol = new THREE.Color(), inkOrbMat4 = new THREE.Matrix4(), inkOrbQuat = new THREE.Quaternion(), inkOrbEul = new THREE.Euler(), inkOrbPos = new THREE.Vector3(), inkOrbScl = new THREE.Vector3()
+// inkOrbSalt: the current source of Ink orbs (a wreck fire's seed, an effect's birth time), set by their draw loops; a new salt
+// restarts the orb order, so one source's orbs keep their seeds whatever happens to another sharing its fxKey ('boom').
+let inkOrbGeo = null, inkFlameGeos = null, inkOrbKey, inkOrbFrame = -1, inkOrbSeed = 0, inkOrbIdx = 0, inkOrbSalt = 0, inkOrbSaltSeen
+const INK_ORB_LUMPS = [[0, 0, 0, 1], [0.6, -0.2, 0.3, 0.68], [-0.5, 0.25, -0.35, 0.52]]
+// A flame tongue: a lathed teardrop, round at the base and tapering to a point; two tip sharpnesses.
+const inkFlameShape = p => { const pts = []; for (let i = 0; i <= 14; i++) { const t = i / 14; pts.push(new THREE.Vector2(t < 0.3 ? Math.sqrt(Math.max(0, 1 - ((0.3 - t) / 0.3) ** 2)) : ((1 - t) / 0.7) ** p, t * 2 - 0.6)) } return new THREE.LatheGeometry(pts, 14) }
+const inkOrbShapes = () => [inkOrbGeo ||= new THREE.SphereGeometry(1, 20, 14), ...(inkFlameGeos ||= [inkFlameShape(1.2), inkFlameShape(2.2)])]
+const inkOrbBatch = geo => { const m = new THREE.InstancedMesh(geo, new THREE.MeshBasicMaterial({ color: 0xffffff }), INK_ORB_CAP); m.instanceMatrix.setUsage(THREE.DynamicDrawUsage); m.setColorAt(0, inkOrbCol.set(0xffffff)); m.instanceColor.setUsage(THREE.DynamicDrawUsage); m.count = 0; m.frustumCulled = false; m.fxInkOrb = true; return m }
+const inkOrbMake = () => { const b = inkOrbBatch(inkOrbShapes()[0]); b.count = 1; return b }
+const inkOrbCount = () => inkOrbPool.reduce((n, m) => n + (m.visible ? m.count : 0), 0)
+const inkOrbHash = (id, k) => { const h = Math.sin(id * 12.9898 + k * 37.719) * 43758.5453; return h - Math.floor(h) }
+function inkOrbPut(x, y, z, r, tall, c, shape, rx, ry, rz) {
+  if (camera && Math.hypot(x - camera.position.x, y - camera.position.y, z - camera.position.z) < r * Math.max(1, tall) + 1.5) return
+  if (!inkOrbPool.length) for (const g of inkOrbShapes()) { const b = inkOrbBatch(g); b.visible = false; inkOrbPool.push(b); tracerGroup.add(b) }
+  const m = inkOrbPool[shape || 0]
+  if (!m.visible) { m.visible = true; m.count = 0 }
+  if (m.count >= INK_ORB_CAP) return
+  inkOrbPos.set(x, y, z); inkOrbScl.set(r, r * tall, r); inkOrbQuat.setFromEuler(inkOrbEul.set(rx || 0, ry || 0, rz || 0))
+  m.setMatrixAt(m.count, inkOrbMat4.compose(inkOrbPos, inkOrbQuat, inkOrbScl)); m.setColorAt(m.count, c); m.count++
+  m.instanceMatrix.needsUpdate = true; m.instanceColor.needsUpdate = true
+}
 function fxOrb(x, y, z, r, hex, alpha, tall = 1) {
+  if (activeLook === 'ink') {
+    const fr = renderer.info.render.frame
+    if (fr !== inkOrbFrame) { inkOrbFrame = fr; inkOrbKey = undefined }
+    if (fxKey !== inkOrbKey || inkOrbSalt !== inkOrbSaltSeen) { inkOrbKey = fxKey; inkOrbSaltSeen = inkOrbSalt; inkOrbIdx = 0; let h = 7; for (const ch of String(fxKey)) h = (h * 31 + ch.charCodeAt(0)) | 0; inkOrbSeed = (h >>> 0) % 9973 + (inkOrbSalt % 1009) * 0.37 }
+    // The order counts every orb of the source, drawn or faded out, so a fading puff does not shift the later orbs' seeds.
+    const id = inkOrbSeed * 0.731 + inkOrbIdx++ * 1.618
+    if (!(alpha > 0.12)) return
+    const c = inkOrbCol.setHex(hex), hi = Math.max(c.r, c.g, c.b), lo = Math.min(c.r, c.g, c.b), l = 0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b
+    const flame = (hi - lo) / Math.max(hi, 1e-4) > 0.4 || l > 0.75
+    if (!(c.r - Math.max(c.g, c.b) > 0.03 && c.g / Math.max(c.r, 1e-4) < 0.42 && (c.g - c.b) / Math.max(c.r, 1e-4) < 0.05)) c.setRGB(l, l, l)
+    const s = Math.min(r * Math.sqrt(Math.min(1, alpha)), 0.9), T = now() / 1000
+    if (flame && l > 0.75 && r > 1.6) {
+      for (let k = 0; k < 7; k++) { const a = k * 0.8976 + inkOrbHash(id, 9) * 6.283, ca = Math.cos(a), sa = Math.sin(a), w = 0.32 + 0.12 * inkOrbHash(id, k)
+        inkOrbPut(x + ca * s * 0.35, y + 0.2 * s, z + sa * s * 0.35, s * w, 2.2, c, 1 + (k & 1), sa * 1.2, 0, -ca * 1.2) }
+    } else if (flame) {
+      for (let k = 0; k < 2; k++) { const h1 = inkOrbHash(id, k), h2 = inkOrbHash(id, k + 2), h3 = inkOrbHash(id, k + 4), sw = Math.sin(T * 9 + h1 * 6.283)
+        inkOrbPut(x + (k ? 1 : -1) * s * (0.15 + 0.25 * h1), y, z + (h2 - 0.5) * s * 0.4, s * (0.26 + 0.14 * h2), 1.5 * (0.8 + 0.45 * h3) * (0.9 + 0.1 * Math.sin(T * 13 + h3 * 12)), c, h3 > 0.5 ? 2 : 1, 0, h1 * 6.283, (h2 - 0.5) * 0.5 + 0.12 * sw) }
+    } else { const a = r * 7.31, ca = Math.cos(a), sa = Math.sin(a); for (const [u, v, w, q] of INK_ORB_LUMPS) inkOrbPut(x + (u * ca - w * sa) * s, y + v * s, z + (u * sa + w * ca) * s, s * 0.8 * q, tall, c, 0) }
+    return
+  }
   const m = fxMesh(orbPool, () => fxSolid(new THREE.SphereGeometry(1, 12, 8)), hex, alpha)
   m.position.set(x, y, z)
   m.scale.set(r, r * tall, r)
@@ -44159,7 +44211,7 @@ function boomWarm() {
 function warmEffects() {
   if (renderHeadless || !camera || !scene.fog || !renderer.compileAsync) return
   fxWarmed ||= new THREE.Group().add(fxRibbon(3, [0, 1, 2], { blending: THREE.AdditiveBlending }),
-    fxRibbon(3, [0, 1, 2], { fog: false, blending: THREE.AdditiveBlending }), fxSolid(new THREE.PlaneGeometry()), struckMesh(),
+    fxRibbon(3, [0, 1, 2], { fog: false, blending: THREE.AdditiveBlending }), fxSolid(new THREE.PlaneGeometry()), struckMesh(), inkOrbMake(),
     ...effectTypes.map(k => effectBatch(k, new THREE.PlaneGeometry(), 1)), ...WHEEL_PARTS.map(w => wheelPart(w, 1)), snowOf(1),
     ...Object.values(EFFECT_LOOKS).map(L => lookMesh(L, 1)), fxBare(tornadoEdge()), fxBare(craterLook()), craterSoot([0, 0, 0, 1, 0, 0, 0, 0, 1], [{ x: 0, z: 0, r: 1 }]),
     new THREE.Mesh(scarDummyGeo(), scarMaterial()),
@@ -44644,7 +44696,7 @@ function craterPaint(paint,positions,size=3,fill=1) {
   return out
 }
 
-const fxPools = [...effectSources, effectPool, slashPool, whipPool, ringPool, wordPool]
+const fxPools = [...effectSources, effectPool, slashPool, whipPool, ringPool, wordPool, inkOrbPool]
 const webHand = new THREE.Vector3()
 function drawWebs(me, others) {
   fxKey = 'web'
@@ -44690,7 +44742,7 @@ function drawTracers(t, me, others, viewId) {
   for (const o of liveTracers) {
     const f = o.f, G = GUNS[f[6]]
     if (f[7] < 3 && f[9] !== 1 && G && !G.melee && G.look === 'blizzard') continue
-    fxKey = o.fxKey || (o.fxKey = o.born + ':' + f[8] + ':' + f[6] + ':' + (f[9] || 0))
+    fxKey = o.fxKey || (o.fxKey = o.born + ':' + f[8] + ':' + f[6] + ':' + (f[9] || 0)); inkOrbSalt = o.born
     const age = (t - o.born) / lifeOf(f)
     const hex = G ? G.color : 0xffffff
     if (f[7] === 7) { const age = clamp((t - o.born) / 650, 0, 1), radius = f[3] * (0.15 + 0.85 * (1 - (1-age)**2)); for (let i=0;i<40;i++) { const a=i*Math.PI/20,b=(i+1)*Math.PI/20; fxBox(f[0]+Math.cos(a)*radius,f[1]+0.045,f[2]+Math.sin(a)*radius,f[0]+Math.cos(b)*radius,f[1]+0.045,f[2]+Math.sin(b)*radius,0.07,0xe8dfc6,0.8*(1-age)) } }
@@ -48685,6 +48737,7 @@ Object.defineProperty(globalThis, 'gameHooks', { value: Object.freeze({
   },
   camera: () => { const d = camera.getWorldDirection(new THREE.Vector3()), p = camera.position; return { position: [p.x, p.y, p.z], target: [p.x + d.x, p.y + d.y, p.z + d.z], fov: camera.fov } },
   prison: () => faustPrisonInfo(),
+  inkOrbs: () => ({ calls: lookStats.calls, orbs: inkOrbCount(), frame: renderer.info.render.frame }),
   isle: (op = 'state', a) => {
     const me = selfChar(), G = GAME.isle, S = G.site()
     if (op === 'start') return G.start(a === 'ship' ? 'ship' : 'now')
@@ -63938,12 +63991,20 @@ function heatSet(id, n) {
   return true
 }
 
+function slRingPtsOf(i, j) {
+  const st = slState, key = i + ' ' + j, cell = st.cells.get(key)
+  if (cell) return cell.rings.map(g => g.pts)
+  ;(st.warmQ ||= new Map()).set(key, [i, j])
+  const P = slPlan(i, j)
+  return P.lots.map(l => slLotRing(l)).filter(r => !P.diagonal || P.net || r[3] - r[0] - 384 < -21.2 || r[1] - r[2] - 384 > 21.2)
+    .map(r => [[r[0], r[1]], [r[2], r[1]], [r[2], r[3]], [r[0], r[3]]])
+}
 function enforcerSpot(p) {
   const st = slState; if (!st) return null
   const S = st.S, A = S * 48, ci = Math.floor((p.x + A) / 96), cj = Math.floor((p.z + A) / 96), K = HEAT.spawn, cand = []
   for (let i = Math.max(0, ci - 1); i <= Math.min(S - 1, ci + 1); i++) for (let j = Math.max(0, cj - 1); j <= Math.min(S - 1, cj + 1); j++)
-    for (const g of slCell(i, j).rings) for (let k = 0; k < 4; k++) {
-      const a = g.pts[k], b = g.pts[(k + 1) % 4], f = Math.random(), x = a[0] + (b[0] - a[0]) * f, z = a[1] + (b[1] - a[1]) * f, d = Math.hypot(x - p.x, z - p.z)
+    for (const pts of slRingPtsOf(i, j)) for (let k = 0; k < 4; k++) {
+      const a = pts[k], b = pts[(k + 1) % 4], f = Math.random(), x = a[0] + (b[0] - a[0]) * f, z = a[1] + (b[1] - a[1]) * f, d = Math.hypot(x - p.x, z - p.z)
       if (d >= K.near && d <= K.far && Math.abs(x) < A - 8 && Math.abs(z) < A - 8) cand.push({ x, z, d })
     }
   for (let i = cand.length; i > 1; i--) { const j = Math.random() * i | 0; [cand[i - 1], cand[j]] = [cand[j], cand[i - 1]] }
