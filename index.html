@@ -5097,7 +5097,9 @@ function faustPrisonLot(lot, boxes) {
   const k0 = lot.mass[0], kx = (k0.ex + m1.ex) / 2, kz = (k0.ez + m1.ez) / 2, zf = lot.z + lot.d
   lot.skyMass = [faustBox(lot.x, 5, lot.z - 6, lot.w, 5, lot.d - 8), faustBox(k0.cx, y2 / 2, k0.cz, kx, y2 / 2, kz), faustBox(lot.x, 13.3, zf - 1.65, 4.1, 4.9, 1.85),
     faustBox(lot.x - 3.6 - fw, 8, zf - 1.5, fw, 8, 1.5), faustBox(lot.x + 3.6 + fw, 8, zf - 1.5, fw, 8, 1.5)]
-  lot.skyBanner = [0, 0, 0, 2, 3]
+  // The gatehouse box (2) stands 0.2 m proud over the inner 0.4 m of each banner from 8.4 m up, so its street face draws those
+  // banner edges too (4: a banner each side, centred 1 m past the box's ends).
+  lot.skyBanner = [0, 0, 4, 2, 3]
   lot.door = [lot.x, dims.kz1]; lot.skyBlank = true
   lot.keepLot = { ...lot, prison: undefined, keepLot: undefined, district: 'core', gothic: false, stop: false, venue: undefined, landmark: undefined, club: undefined, alley: undefined, backDoors: undefined,
     z: mid, w: dims.kw, d: K.keep[0] / 2, height: 44, mass: lot.mass, skyMass: lot.mass.slice(0, 2), floorTypes: ['lobby', 'mess', 'cells', 'cells', 'cells', 'cells', 'cells', 'cells', 'cells', 'cells', 'cells'], atrium: { k0: 2, k1: 4, hx: dims.kw - K.wallIn - 9.5, hz: K.keep[0] / 2 - K.wallIn - K.cellDepth - K.walk } }
@@ -5638,7 +5640,7 @@ function faustPrisonBeamTick(t) {
     beam.updateMatrix(); beam.matrixWorld.copy(beam.matrix)
   }
 }
-const FAUST_PRISON_GUARDS = { join: 140, rest: 25, riotPerTier: 6, maxGuards: 6, maxInmates: 6, dropRad: 46 }
+const FAUST_PRISON_GUARDS = { join: 140, rest: 25, riotPerTier: 6, maxGuards: 6, maxInmates: 6, dropRad: 46, trespass: 15 }
 const SL_PRISON_ID = 0x2800000
 let faustPrisonState = null, faustPrisonSite = null, faustPrisonGuestAwake = false, faustPrisonGuestG = 0, faustPrisonGuestI = 0
 let faustPrisonMaskF = -1, faustPrisonOpenM = 0, faustPrisonGuardM = 0, faustPrisonInmateM = 0, faustPrisonChunkId = -1
@@ -5884,6 +5886,7 @@ function faustPrisonInfo() {
   let slGuards = 0, slInmates = 0
   if (slState && lot) for (const ag of slState.agentById.values()) if (ag.venue === 'prison') { if (ag.role === 'guard') slGuards++; else if (ag.role === 'inmate') slInmates++ }
   return { has: !!S, awake: faustPrisonAwake(), guardMask: faustPrisonGuardMask(), inmateMask: faustPrisonInmateMask(), openTiers, riot: openTiers.length > 0, lot: lot && { x: lot.x, z: lot.z, w: lot.w, d: lot.d }, err: S?.err, tries: S?.tries, addFail: S?.addFail, noRow: S?.noRow, ticks: S?.ticks, enf: enforcersEnabled(), host: isHost, faust: LV.faust,
+    seen: S?.seen ? [...S.seen].map(([id, t]) => [id, Math.round(t), S.seenBy?.get(id) ?? -1]) : [], clock: Math.round(tickAt || now()),
     sl: { guards: slGuards, inmates: slInmates, total: slGuards + slInmates },
     rows: { armed: ENFORCER_ROWS.prisonArmed.length, baton: ENFORCER_ROWS.prisonBaton.length, heavy: ENFORCER_ROWS.prisonHeavy.length, inmates: PRISON_INMATE_ROWS.light.length + PRISON_INMATE_ROWS.heavy.length,
       free: ENFORCER_ROWS.prisonArmed.filter(r => !players.has(BOT_ID0 + r)).length + '/' + ENFORCER_ROWS.prisonBaton.filter(r => !players.has(BOT_ID0 + r)).length + '/' + ENFORCER_ROWS.prisonHeavy.filter(r => !players.has(BOT_ID0 + r)).length },
@@ -5903,7 +5906,9 @@ function faustPrisonHome(lot, post, c) {
 }
 function faustPrisonSleep(S) {
   for (const id of S.guards.values()) { const c = players.get(id); if (c?.ai?.post !== undefined) enforcerDrop(c) }
-  S.guards.clear(); S.fallenG?.clear(); S.inside?.clear()
+  // Humans still inside the lot stay in S.inside (the tick removes them when they leave), so the prison's own sleep does not
+  // stage a fresh break-in by a human who never left.
+  S.guards.clear(); S.fallenG?.clear()
   if (S.inmates) { for (const id of S.inmates.values()) { const c = players.get(id); if (c?.bot?.inmate) dropBot(c) }; S.inmates.clear() }
   S.awake = false; if (conns.size) pushRoster()
 }
@@ -5943,7 +5948,9 @@ function faustPrisonTick(dt, all) {
   }
   const wanted = humans.filter(p => heat.get(p.id)?.stars && Math.hypot(p.x - lot.x, p.z - lot.z) < FAUST_PRISON_GUARDS.join)
   const nearRiot = openTiers.length > 0 && humans.some(p => Math.hypot(p.x - lot.x, p.z - lot.z) < FAUST_PRISON_GUARDS.join)
-  if (wanted.length || nearRiot) { S.awake = true; S.rest = 0 }
+  // The prison also stays awake while a living human is inside the lot, so the guards holding their posts do not vanish around
+  // a human who was cleared but stayed.
+  if (wanted.length || nearRiot || humans.some(p => S.inside.has(p.id))) { S.awake = true; S.rest = 0 }
   else if (S.awake && (S.rest += dt) > FAUST_PRISON_GUARDS.rest) { faustPrisonSleep(S); return }
   if (!S.awake) return
   for (const [n, id] of S.guards) {
@@ -5954,6 +5961,26 @@ function faustPrisonTick(dt, all) {
     if (c.ai.hunt >= 0 && c.ai.hunt < BOT_ID0 && !wanted.some(p => p.id === c.ai.hunt)) { const p0 = lot.posts[n]; c.ai.hunt = -999; c.ai.home = p0.tower ? null : faustPrisonHome(lot, p0, c) }
     if (c.ai.hunt === -999 && wanted.length) { c.ai.hunt = wanted.reduce((a, p) => Math.hypot(p.x - c.x, p.z - c.z) < Math.hypot(a.x - c.x, a.z - c.z) ? p : a).id; c.still = undefined; c.ai.home = null; if (!lot.posts[n].tower) c.ai.pin = false }
     if (openTiers.length && !lot.posts[n].tower) c.ai.pin = false
+  }
+  // Trespass: a living human with no stars who stays inside the lot while a posted guard watches him for FAUST_PRISON_GUARDS.trespass
+  // seconds without a break is reported by that guard (heatCrime, the official-saw-it path), which raises one star.
+  S.seen ||= new Map(); S.seenBy ||= new Map()
+  if ((S.seenGap = (S.seenGap || 0) - dt) <= 0) {
+    S.seenGap = 0.25
+    for (const p of humans) {
+      if (!S.inside.has(p.id) || heat.get(p.id)?.stars) { S.seen.delete(p.id); S.seenBy.delete(p.id); continue }
+      const watcher = [...S.guards.values()].find(id => {
+        const c = players.get(id)
+        if (!c || c.dead > 0 || c.ai?.post === undefined) return false
+        const dx = p.x - c.x, dz = p.z - c.z, d = Math.hypot(dx, dz)
+        if (d > HEAT.sight || d > 5 && Math.abs(wrapPi(Math.atan2(-dx, -dz) - c.yaw)) > 80 * Math.PI / 180) return false
+        return clearLine(c, p)
+      })
+      if (watcher == null) { S.seen.delete(p.id); S.seenBy.delete(p.id); continue }
+      if (!S.seen.has(p.id)) S.seen.set(p.id, T)
+      S.seenBy.set(p.id, watcher)
+      if (T - S.seen.get(p.id) >= FAUST_PRISON_GUARDS.trespass * 1000) { S.seen.delete(p.id); S.seenBy.delete(p.id); heatCrime(p, 'trespass', p.x, p.z, 1, true) }
+    }
   }
   for (const [k, id] of S.inmates) {
     const c = players.get(id)
@@ -25512,6 +25539,7 @@ function stillInput(b) {
 }
 function botThink(b, all, dt) {
   const ai = b.ai, spec = b.bot
+  b.postHold = 0
   ai.t += dt
   if (ai.rallyT > 0) ai.rallyT -= dt
   if (b.still && (b.dead > 0 || b.hp < b.still.hp)) b.still = undefined
@@ -25596,6 +25624,8 @@ function botThink(b, all, dt) {
     let w = H.way[0], hx = 0, hz = 0, hd = 0
     while (w) { hx = w[0] - b.x; hz = w[1] - b.z; hd = Math.hypot(hx, hz); if (hd >= (H.way.length > 1 ? 1.2 : 0.8)) break; H.way.shift(); H.t = 0; H.d0 = -1; w = H.way[0] }
     if (w) { if (H.d0 < 0) H.d0 = hd; if ((H.t += dt) >= 1.5) { if (H.d0 - hd < 0.5) { H.way.length = 0; w = null } H.t = 0; H.d0 = hd } }
+    // Holding the post: the snapshot's 'post' column tells every client to holster the gun (drawHeld).
+    if (!w) b.postHold = 1
     return w ? { f: H.way.length > 1 || hd > 3 ? 0.7 : 0.4, r: 0, j: false, descend: false, fire: false, yaw: turn(Math.atan2(-hx, -hz)), pitch: 0, use: car?.use }
       : { f: 0, r: 0, j: false, descend: false, fire: false, yaw: turn(H.yaw), pitch: 0, use: car?.use }
   }
@@ -34476,12 +34506,16 @@ RealSurf realSurface() {
   #ifdef REAL_FAR
     if (vRealBlank > 0.5) s.albedo = tint * ${FAUST_PRISON.farReal.toFixed(3)};
     if (vRealBlank > 1.5 && N.z > 0.5) {
-      float bs = vRealW.x - (vRealBlank > 2.5 ? vRealBox.x - vRealBox.z + 1.5 : vRealBox.x + vRealBox.z - 1.5), bu = abs(bs), by = vRealW.y - vRealBaseY;
-      if (bu < 1.4 && by > 1.0 && by < 12.4) {
+      float bs = vRealW.x - (vRealBlank > 3.5 ? vRealBox.x + sign(vRealW.x - vRealBox.x) * (vRealBox.z + 1.0) : vRealBlank > 2.5 ? vRealBox.x - vRealBox.z + 1.5 : vRealBox.x + vRealBox.z - 1.5), bu = abs(bs), by = vRealW.y - vRealBaseY;
+      float btf = mod(bs + 1.26, 0.42);
+      if (bu < 1.4 && by < 12.4 && (by > 1.0 || by > 0.5 && bu <= 1.26 && btf > 0.04 && btf < 0.252)) {
         float bq = by - 8.19;
         bool bred = (bs > 0.0 ? bs * bs / 0.9604 + bq * bq / 1.5876 < 1.0 && bs * bs / 0.4356 + bq * bq / 0.8836 > 1.0 : bu < 0.98 && by > 6.93 && by < 9.45 && !(bu < 0.66 && by > 7.25 && by < 9.13))
           || bs > -0.98 && bs < 0.98 && by > 3.28 && by < 5.8 && (bs < -0.66 || by > 5.48 || by > 4.38 && by < 4.7 && bs < 0.5);
-        s.albedo = bred ? vec3(0.6, 0.02, 0.015) : vec3(0.004); s.emit = bred ? vec3(1.0, 0.03, 0.02) * 1.6 : vec3(0.0); s.rough = 0.7;
+        s.albedo = bred ? vec3(0.62, 0.06, 0.057) : vec3(0.004); s.emit = vec3(0.0); s.rough = 1.0; s.reflect = 0.0; s.metal = 0.0;
+        // The detail's gold trim (light beige-gold in this look): a 0.12 m outline inset 0.04 m on all four sides, and six teeth
+        // under the panel.
+        if (!bred && (by < 1.0 || bu < 1.36 && by > 1.04 && by < 12.36 && (bu > 1.24 || by < 1.16 || by > 12.24))) { s.albedo = vec3(0.43, 0.35, 0.21); s.emit = vec3(0.0); }
       }
     }
   #endif
@@ -40840,7 +40874,7 @@ function drawFlash(a, held, G, gun, age, view) {
 function drawHeld(id, state, t, view = null, fade = 1) {
   const a = avatars.get(id)
   if (!a) return
-  if (!state || state.dead > 0) { if (a.held) a.held.visible = false; if (a.flash) a.flash.visible = false; return }
+  if (!state || state.dead > 0 || state.post) { if (a.held) a.held.visible = false; if (a.flash) a.flash.visible = false; return }
   const gun = heldGun(id, state, t), age = a.shotAt === undefined ? Infinity : t - a.shotAt
   if (a.chargeAt !== undefined && a.chargeGun !== gun) a.chargeAt = undefined
   const G = GUNS[gun]
@@ -50207,7 +50241,7 @@ function remoteAt(t) {
     const dy = Math.atan2(Math.sin(p[F.yaw] - q[F.yaw]), Math.cos(p[F.yaw] - q[F.yaw])) || 0
     const pf = Number.isFinite(p[F.face]) ? p[F.face] : p[F.yaw], qf = Number.isFinite(q[F.face]) ? q[F.face] : q[F.yaw]
     out.push({ id, x: s.x + tr.ox, y: s.y + tr.oy, z: s.z + tr.oz, ox: tr.ox, oy: tr.oy, oz: tr.oz,
-               yaw: q[F.yaw] + dy * k, face: qf + (wrapPi(pf - qf) || 0) * k, vx: p[F.vx], vz: p[F.vz], hp: p[F.hp], dead: p[F.dead], cid: looksCidOf(p[F.cid], p[F.disg]), disg: p[F.disg] || 0, smk: p[F.smk] >= q[F.smk] ? lerp(q[F.smk] || 0, p[F.smk] || 0, k) : p[F.smk] || 0, kills: p[F.kills] | 0,
+               yaw: q[F.yaw] + dy * k, face: qf + (wrapPi(pf - qf) || 0) * k, vx: p[F.vx], vz: p[F.vz], hp: p[F.hp], dead: p[F.dead], cid: looksCidOf(p[F.cid], p[F.disg]), disg: p[F.disg] || 0, post: p[F.post] || 0, smk: p[F.smk] >= q[F.smk] ? lerp(q[F.smk] || 0, p[F.smk] || 0, k) : p[F.smk] || 0, kills: p[F.kills] | 0,
                prot: p[F.prot] || 0, anim: p[F.anim] >= 0 && p[F.anim] < 7 ? p[F.anim] | 0 : 0, pow: p[F.pow] || 0, markT: p[F.markT] || 0, web: p[F.web] || 0, jl: p[F.jLock] || 0, swim: p[F.swim] | 0,
                cap: p[F.cap] || 0, gun: p[F.gun] | 0, move: p[F.move] || 0, springT: p[F.leapCharge] || 0, hayAge: p[F.hay] >= q[F.hay] ? lerp(q[F.hay] || 0, p[F.hay] || 0, k) : p[F.hay] || 0, chainNet: chainBetween(q[F.chain], p[F.chain], k),
                prof: p[F.prof] | 0, sprof: p[F.sprof] | 0, vy: p[F.vy], mark: effId(p[F.mark]), grab: p[F.grab] | 0, act: p[F.act] || 0, gm: p[F.gm] | 0,
@@ -50835,6 +50869,7 @@ const PLAYER_STATE = stateSchema([
   ['win', c => c.winIn ? [c.winIn[0], r4(c.winIn[1]), ...c.winIn.slice(2).map(r2)] : 0, (c, v) => { c.winNet = Array.isArray(v) && v.length === 11 && v.every(Number.isFinite) && v[0] >= 0 && v[1] >= 0 && v[1] <= 1 ? v : null }],
   ['step', c => c.mstep ? c.mstep.map(r2) : 0, (c, v) => { c.stepNet = Array.isArray(v) && v.length === 3 && v.every(Number.isFinite) && Number.isInteger(v[0]) && v[0] > 0 && v[0] <= 60 && Math.hypot(v[1], v[2]) < 20 ? v : null }],
   ['kd', c => c.kdT > 0 ? r2(c.kdT) : c.stagT > 0 ? -r2(c.stagT) : 0, (c, v) => { c.kdT = v > 0 ? clamp(v, 0, 4) : 0; c.stagT = v < 0 ? clamp(-v, 0, 2) : 0 }],
+  ['post', c => c.postHold ? 1 : 0],
 ])
 GAME.schema = PLAYER_STATE
 
@@ -60702,14 +60737,22 @@ void dsRoomLook(vec2 q, vec2 size, uint key, vec3 N, float lit, vec3 glow, float
 // The gate-tower banner on a blank stand-in front half (faustBlank 2: by the box's +x end, 3: by its -x end): a black panel 2.8 m
 // wide from 1 to 12.4 m, its centre 1.5 m from that end, the D and F as glowing red blocks.
 vec3 dsBanner(vec3 wall) {
-  float su = vDsW.x - (vDsBlank > 2.5 ? vDsBox.x - vDsBox.z + 1.5 : vDsBox.x + vDsBox.z - 1.5), u = abs(su), y = vDsW.y - vDsBaseY;
-  if (u > 1.4 || y < 1.0 || y > 12.4) return wall;
+  float su = vDsW.x - (vDsBlank > 3.5 ? vDsBox.x + sign(vDsW.x - vDsBox.x) * (vDsBox.z + 1.0) : vDsBlank > 2.5 ? vDsBox.x - vDsBox.z + 1.5 : vDsBox.x + vDsBox.z - 1.5), u = abs(su), y = vDsW.y - vDsBaseY;
+  if (u > 1.4 || y < 0.5 || y > 12.4) return wall;
+  // Plain: six gold teeth 0.5 m tall under the panel, as on the detail (Ink keeps the wall there).
+  if (y < 1.0) { float tf = mod(su + 1.26, 0.42); if (dsInk > 0.5 || u > 1.26 || tf < 0.04 || tf > 0.252) return wall; dsEmit = ${dsLin(FAUST_PRISON.gold)} * 0.3; return ${dsLin(FAUST_PRISON.gold)}; }
+  // Ink: the detail's banner reads as a light panel framed by ink lines, so the stand-in's panel keeps Ink's light tone and its
+  // edge band (0.14 m) is inked dark through dsInkDark.
+  dsInkDark = u > 1.26 || y < 1.14 || y > 12.26 ? 1.0 : 0.0;
   // The D above (a straight left half, an elliptical bowl to the right), the F as a stem and two bars below, in 0.3 m strokes.
   float dq = y - 8.19;
   bool red = (su > 0.0 ? su * su / 0.9604 + dq * dq / 1.5876 < 1.0 && su * su / 0.4356 + dq * dq / 0.8836 > 1.0 : u < 0.98 && y > 6.93 && y < 9.45 && !(u < 0.66 && y > 7.25 && y < 9.13))
     || su > -0.98 && su < 0.98 && y > 3.28 && y < 5.8 && (su < -0.66 || y > 5.48 || y > 4.38 && y < 4.7 && su < 0.5);
   dsEmit = red ? ${dsLin(FAUST_PRISON.hot)} * 2.0 : vec3(0.0);
-  return red ? ${dsLin(FAUST_PRISON.hot)} : ${dsLin(FAUST_PRISON.black)};
+  // Plain: the detail's gold trim, a 0.12 m outline inset 0.04 m on all four sides (Ink keeps its ink frame).
+  bool trim = dsInk < 0.5 && !red && u < 1.36 && y > 1.04 && y < 12.36 && (u > 1.24 || y < 1.16 || y > 12.24);
+  if (trim) dsEmit = ${dsLin(FAUST_PRISON.gold)} * 0.3;
+  return red ? ${dsLin(FAUST_PRISON.hot)} : trim ? ${dsLin(FAUST_PRISON.gold)} : ${dsLin(FAUST_PRISON.black)};
 }
 vec3 dsFacade() {
   vec3 wall = ${dsLin(0x9b9fa5)}, N = normalize(vDsN);
@@ -63790,7 +63833,7 @@ function slBabyFrame(dt) {
 
 const HEAT = {
   stars: [0, 3, 8, 16, 30, 50, 80], cap: 100,
-  crime: { civilian: 1, ram: 1, hijack: 2, property: 0.5, hurt: 0.4, kill: 3, dealer: 0.3, dealerKill: 0.5 }, limit: { property: 2.5, hurt: 0.8, dealer: 0.8 },
+  crime: { civilian: 1, ram: 1, hijack: 2, property: 0.5, hurt: 0.4, kill: 3, dealer: 0.3, dealerKill: 0.5, trespass: 3 }, limit: { property: 2.5, hurt: 0.8, dealer: 0.8 },
   witness: { people: 40, enforcers: 60 },
   sight: 75, seen: 3, hide: 14, hideStar: 4, disguised: 5,
   force: [0, 3, 5, 7, 8, 10, 10], armed: 0.5,
@@ -71383,7 +71426,7 @@ function draw(dt, t) {
       const P = drawnPoseTo(c, drawnPoseTmp)
       v.id = id; v.x = P ? P[0] : c.x; v.y = P ? P[1] : c.y; v.z = P ? P[2] : c.z; v.sim = P ? c : undefined
       v.yaw = c.yaw; v.wy = c.wy; v.vx = c.vx; v.vz = c.vz; v.dead = c.dead
-      v.cid = looksCid(c); v.disg = c.disguised ? 1 : 0; v.smk = c.smk || 0; v.prot = c.prot; v.anim = animOf(c); v.cap = c.cap | 0; v.web = c.web
+      v.cid = looksCid(c); v.disg = c.disguised ? 1 : 0; v.post = c.postHold ? 1 : 0; v.smk = c.smk || 0; v.prot = c.prot; v.anim = animOf(c); v.cap = c.cap | 0; v.web = c.web
       v.move = c.winIn ? 5 : c.mantle || c.mantleFall ? 4 : smashDiving(c) ? 3 : c.leap ? 2 : c.springT > SPRING_TAP ? 1 : 0
       v.chainNet = drawnChain(c, id); v.hayAge = c.hayAge || 0; v.springT = c.springT || 0; v.grab = partsPack(c); v.act = partsAct(c); v.gm = c.gm | 0
       v.gun = c.gun; v.pitch = c.pitch; v.hp = c.hp; v.kills = c.kills | 0; v.mark = c.mark; v.markT = c.markT; v.vy = c.vy; v.jl = c.jLock; v.swim = c.water | 0; v.kdT = c.kdT || 0; v.stagT = c.stagT || 0; v.ceil = false
