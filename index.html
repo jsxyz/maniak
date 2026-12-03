@@ -26563,6 +26563,26 @@ const chase = { yaw: NaN, yaw0: NaN, t: 0, look: 0, inYaw: NaN, inPitch: NaN, id
 const CHASE_CAM = { w: 6 }
 let carCamLast = null
 const LOOK_REST = 1500
+const BOARD_EASE = { ms: 300, glide: 1500, cut: 25 }
+const boardEase = { key: null, t: 0, dy: 0, dp: 0, look: 0, done: 1 }
+function boardEaseStep(o, inp) {
+  const key = o ? o.id ?? o : null
+  if (key !== boardEase.key) {
+    boardEase.key = key; boardEase.done = 1
+    if (!o) return
+    const f = rotq(o.q, [0, 0, -1])
+    boardEase.t = now(); boardEase.done = 0
+    const hd = Math.atan2(-f[0], -f[2])
+    boardEase.dy = o.V?.fly ? wrapPi(hd - inp.yaw) : 0
+    boardEase.look = o.V?.fly ? 0 : wrapPi(inp.yaw - hd)
+    chase.look = boardEase.look
+    boardEase.dp = -inp.pitch
+  }
+  if (!o || boardEase.done >= 1) return
+  const k = clamp((now() - boardEase.t) / BOARD_EASE.ms, 0, 1), e = k * k * (3 - 2 * k), step = e - boardEase.done
+  boardEase.done = e; chase.idle = 0
+  inp.yaw += boardEase.dy * step; inp.pitch += boardEase.dp * step; chase.look -= boardEase.look * step
+}
 function chaseStep(o, inp) {
   const f = rotq(o.q, [0, 0, -1]), want = Math.atan2(-f[0], -f[2]), now_ = tickAt, dt = now_ - chase.t, on = chase.yaw === chase.yaw && dt < 500
   chase.yaw0 = on ? chase.yaw : want
@@ -26687,13 +26707,16 @@ function updateCamera(me, inp, cam, firstPerson) {
   if (C.key[0] === 'v' && key === 'foot' && carCamLast && now() - carCamLast.at < 200) inp.yaw = carCamLast.yaw
   const r = cameraFrame(me, inp, cam, firstPerson), p = cam.position, dt = Number.isFinite(C.at) ? clamp((tf - C.at) / 1000, 0, 0.1) : 0, w = CAM_GLIDE, e = Math.exp(-w * dt)
   const D = cam.getWorldDirection(camDir), L = clamp(Math.hypot(p.x - me.x, p.y - me.y, p.z - me.z), 2, 30), tx = p.x + D.x * L, ty = p.y + D.y * L, tz = p.z + D.z * L
-  if (Number.isFinite(C.at) && key !== C.key && key !== 'first' && C.key !== 'first' && Math.hypot(C.p[0] - p.x, C.p[1] - p.y, C.p[2] - p.z) > 1) { C.off = [C.p[0] - p.x, C.p[1] - p.y, C.p[2] - p.z]; C.vel = [0, 0, 0] }
+  if (Number.isFinite(C.at) && key !== C.key && key !== 'first' && C.key !== 'first' && Math.hypot(C.p[0] - p.x, C.p[1] - p.y, C.p[2] - p.z) > 1) { C.off = Math.hypot(C.p[0] - p.x, C.p[1] - p.y, C.p[2] - p.z) > BOARD_EASE.cut ? [0, 0, 0] : [C.p[0] - p.x, C.p[1] - p.y, C.p[2] - p.z]; C.vel = [0, 0, 0] }
   else for (let i = 0; i < 3; i++) { const x = C.off[i], u = C.vel[i] + w * x; C.off[i] = (x + u * dt) * e; C.vel[i] = (C.vel[i] - w * u * dt) * e }
   if (!C.off.every(Number.isFinite)) { C.off = [0, 0, 0]; C.vel = [0, 0, 0] }
   p.set(p.x + C.off[0], p.y + C.off[1], p.z + C.off[2])
   if (C.off.some(c => Math.abs(c) > 1e-3)) {
-    const hx = tx - p.x, hz = tz - p.z, hh = Math.hypot(hx, hz), pitch = clamp(Math.atan2(ty - p.y, hh), -0.5, 0.5)
-    cam.lookAt(hh > 0.5 ? tx : p.x - Math.sin(inp.yaw) * 4, p.y + Math.tan(pitch) * Math.max(hh, 0.5), hh > 0.5 ? tz : p.z - Math.cos(inp.yaw) * 4)
+    if (boardEase.key !== null && now() - boardEase.t < BOARD_EASE.glide) cam.lookAt(p.x + D.x, p.y + D.y, p.z + D.z)
+    else {
+      const hx = tx - p.x, hz = tz - p.z, hh = Math.hypot(hx, hz), pitch = clamp(Math.atan2(ty - p.y, hh), -0.5, 0.5)
+      cam.lookAt(hh > 0.5 ? tx : p.x - Math.sin(inp.yaw) * 4, p.y + Math.tan(pitch) * Math.max(hh, 0.5), hh > 0.5 ? tz : p.z - Math.cos(inp.yaw) * 4)
+    }
   }
   if (!r.hideSelf) r.fade = Math.min(r.fade, camBodyFade(me, cam))
   Object.assign(C, { key, p: [p.x, p.y, p.z], at: tf })
@@ -26701,11 +26724,12 @@ function updateCamera(me, inp, cam, firstPerson) {
 }
 function cameraFrame(me, inp, cam, firstPerson) {
   const seat = !(me.dead > 0) && !jackSeating(me) && seatOf(me)
-  if (seat) { followCam.at = NaN; return vehicleCamera(seat[0], me, inp, cam, firstPerson) }
+  if (seat) { followCam.at = NaN; boardEaseStep(seat[0], inp); return vehicleCamera(seat[0], me, inp, cam, firstPerson) }
   const rd = !(me.dead > 0) && rideOf(me)
-  if (rd) { followCam.at = NaN; return vehicleCamera(rd, me, inp, cam, firstPerson) }
+  if (rd) { followCam.at = NaN; boardEaseStep(rd, inp); return vehicleCamera(rd, me, inp, cam, firstPerson) }
   const pz = !(me.dead > 0) && airPilots.size && airProxyOf(me)
-  if (pz) { followCam.at = NaN; return vehicleCamera(pz, me, inp, cam, false) }
+  if (pz) { followCam.at = NaN; boardEaseStep(pz, inp); return vehicleCamera(pz, me, inp, cam, false) }
+  boardEaseStep(null, inp)
   const wantFov = Math.min(FOV_MAX, settings.fov + sprintKick(me, firstPerson))
   if (cam.fov !== wantFov) { cam.fov = wantFov; if (cam.updateProjectionMatrix) cam.updateProjectionMatrix() }
   if (firstPerson) {
