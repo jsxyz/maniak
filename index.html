@@ -32987,12 +32987,12 @@ function inkPrepare(root, inSky = root === faustState?.skyScene) {
       if (m.onBeforeCompile?.inkHook) { if (m.onBeforeCompile.inkCacheKey) m.customProgramCacheKey = m.onBeforeCompile.inkCacheKey; inkPatched.add(m); continue }
       if (!(m.isMeshStandardMaterial || m.isMeshLambertMaterial || m.isMeshPhongMaterial || m.isMeshBasicMaterial || m.isSpriteMaterial)) {
         inkPatched.add(m)
-        const previous = m.onBeforeCompile, cache = m.customProgramCacheKey()
+        const previous = m.onBeforeCompile, cache = m.customProgramCacheKey(), particle = !!m.isShaderMaterial && typeof m.fragmentShader === 'string' && m.fragmentShader.includes('#include <tile_fragment>') && m.fragmentShader.includes('#include <soft_fragment>'), additive = m.blending === THREE.AdditiveBlending
         m.onBeforeCompile = function(shader, r) {
           previous.call(this, shader, r)
           if (shader.fragmentShader.includes('inkNormalOutput')) return
-          if (m.isPointsMaterial) Object.assign(shader.uniforms, inkUniforms)
-          shader.fragmentShader = 'layout(location = 1) out highp vec4 inkNormalOutput;\n' + (m.isPointsMaterial ? 'uniform bool inkEnabled;\n' : '') + shader.fragmentShader.replace(/void\s+main\s*\(\s*\)\s*\{/, 'void main() { inkNormalOutput = vec4(0.0);')
+          if (m.isPointsMaterial || particle) Object.assign(shader.uniforms, inkUniforms)
+          shader.fragmentShader = 'layout(location = 1) out highp vec4 inkNormalOutput;\n' + (m.isPointsMaterial || particle ? 'uniform bool inkEnabled;\n' : '') + shader.fragmentShader.replace(/void\s+main\s*\(\s*\)\s*\{/, 'void main() { inkNormalOutput = vec4(0.0);')
           if (m.isPointsMaterial) shader.fragmentShader = shader.fragmentShader.replace('#include <opaque_fragment>', `#include <opaque_fragment>
             if (inkEnabled) {
               float inkPL = dot(gl_FragColor.rgb, vec3(0.2126, 0.7152, 0.0722));
@@ -33000,9 +33000,29 @@ function inkPrepare(root, inSky = root === faustState?.skyScene) {
               float inkPW = step(gl_FragColor.b * 1.4 + 0.08, gl_FragColor.r) * step(gl_FragColor.b * 1.2, gl_FragColor.g);
               gl_FragColor.rgb = mix(vec3(inkPL), gl_FragColor.rgb, max(inkPR, inkPW));
             }`)
+          if (particle) {
+            // Ink particles: grey value (true red keeps its colour, as Ink keeps it on surfaces), a hard anti-aliased edge, lobed on
+            // single-tile puffs; normally blended ones are solid, shaded darker toward the edge, with a dark ink rim.
+            shader.fragmentShader = shader.fragmentShader.replace('#include <tonemapping_fragment>', `if (inkEnabled) {
+              float inkQA = gl_FragColor.a, inkQF = max(fwidth(inkQA), 1e-4);
+              float inkQL = dot(gl_FragColor.rgb, vec3(0.2126, 0.7152, 0.0722)), inkQr = max(gl_FragColor.r, 0.0001);
+              float inkQR = smoothstep(0.015, 0.03, gl_FragColor.r - max(gl_FragColor.g, gl_FragColor.b)) * (1.0 - smoothstep(0.42, 0.55, gl_FragColor.g / inkQr))
+                * (1.0 - smoothstep(0.025, 0.07, (gl_FragColor.g - gl_FragColor.b) / inkQr));
+              #ifdef UV_TILE
+              float inkQT = 0.28;
+              #else
+              float inkQAng = atan(vUv.y - 0.5, vUv.x - 0.5), inkQT = 0.28 + 0.05 * sin(5.0 * inkQAng) + 0.025 * sin(3.0 * inkQAng + 1.7);
+              #endif
+              float inkQB = smoothstep(inkQT - 0.5 * inkQF, inkQT + 0.5 * inkQF, inkQA);
+              vec3 inkQC = mix(vec3(inkQL), gl_FragColor.rgb, inkQR);
+              ${additive ? 'gl_FragColor = vec4(inkQC, inkQB * clamp(inkQA * 1.5, 0.0, 1.0));'
+                : 'float inkQE = 1.0 - smoothstep(inkQT + 0.5 * inkQF, inkQT + 3.0 * inkQF, inkQA); vec3 inkQV = inkQC * mix(0.78, 1.0, smoothstep(inkQT, 0.85, inkQA)); gl_FragColor = vec4(mix(inkQV, vec3(0.025), inkQE * 0.9), inkQB);'}
+            }
+            #include <tonemapping_fragment>`)
+          }
         }
         m.onBeforeCompile.inkHook = true
-        m.customProgramCacheKey = m.onBeforeCompile.inkCacheKey = () => cache + (m.isPointsMaterial ? '|ink-output-2' : '|ink-output-1'); m.needsUpdate = true
+        m.customProgramCacheKey = m.onBeforeCompile.inkCacheKey = () => cache + (m.isPointsMaterial ? '|ink-output-2' : particle ? '|ink-particle-1' + (additive ? 'a' : 'n') : '|ink-output-1'); m.needsUpdate = true
         continue
       }
       inkPatched.add(m)
