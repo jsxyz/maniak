@@ -26626,12 +26626,16 @@ const chase = { yaw: NaN, yaw0: NaN, t: 0, look: 0, inYaw: NaN, inPitch: NaN, id
 const CHASE_CAM = { w: 6 }
 let carCamLast = null
 const LOOK_REST = 1500
-const BOARD_EASE = { ms: 300, glide: 1500, cut: 25 }
-const boardEase = { key: null, t: 0, dy: 0, dp: 0, look: 0, done: 1 }
+const BOARD_EASE = { ms: 300, glide: 1500, cut: 25, drop: 500, reseat: 1000, lift: 1.8 }
+const boardEase = { key: null, o: null, t: 0, dy: 0, dp: 0, look: 0, done: 1, lost: NaN, useAt: -Infinity, left: null }
 function boardEaseStep(o, inp) {
   const key = o ? o.id ?? o : null
+  if (o) boardEase.lost = NaN
   if (key !== boardEase.key) {
-    boardEase.key = key; boardEase.done = 1
+    if (!o && boardEase.key !== null && carCamLast && now() - carCamLast.at < 200) inp.yaw = carCamLast.yaw
+    if (!o && boardEase.key !== null) boardEase.left = { key: boardEase.key, at: now() }
+    if (o && boardEase.left?.key === key && now() - boardEase.left.at < BOARD_EASE.reseat) { boardEase.key = key; boardEase.o = o; boardEase.done = 1; return }
+    boardEase.key = key; boardEase.o = o; boardEase.done = 1
     if (!o) return
     const f = rotq(o.q, [0, 0, -1])
     boardEase.t = now(); boardEase.done = 0
@@ -26641,7 +26645,15 @@ function boardEaseStep(o, inp) {
     chase.look = boardEase.look
     boardEase.dp = -inp.pitch
   }
-  if (!o || boardEase.done >= 1) return
+  if (o) boardEaseRun(inp)
+}
+function boardEaseHeld(me) {
+  if (isHost || !boardEase.o || me.dead > 0 || now() - boardEase.t > BOARD_EASE.glide || boardEase.useAt > boardEase.t + 50) return null
+  if (!(boardEase.lost >= 0)) boardEase.lost = now()
+  return now() - boardEase.lost < BOARD_EASE.drop ? boardEase.o : null
+}
+function boardEaseRun(inp) {
+  if (boardEase.done >= 1) return
   const k = clamp((now() - boardEase.t) / BOARD_EASE.ms, 0, 1), e = k * k * (3 - 2 * k), step = e - boardEase.done
   boardEase.done = e; chase.idle = 0
   inp.yaw += boardEase.dy * step; inp.pitch += boardEase.dp * step; chase.look -= boardEase.look * step
@@ -26764,16 +26776,33 @@ function camBodyFade(me, cam) {
   const th = (cam.fov || 72) * Math.PI / 360, fPad = Math.max(0, (cam.near || 0.1) * Math.hypot(1, Math.tan(th), Math.tan(th) * (cam.aspect || 1.78)) - 0.2)
   return THREE.MathUtils.smoothstep(d - fPad, ...CAM.bodyFade)
 }
+function camGroundY(x, z, top, reach) {
+  const hit = []
+  return staticRay(x, top, z, 0, -1, 0, reach, hit) < reach && hit.length ? hit[1] : -Infinity
+}
+function camClearTo(p, me) {
+  const fx = me.x, fy = me.y + 1, fz = me.z, dx = p.x - fx, dy = p.y - fy, dz = p.z - fz, L = Math.hypot(dx, dy, dz)
+  if (!(L > 0.5)) return
+  const t = staticRay(fx, fy, fz, dx / L, dy / L, dz / L, L)
+  if (t < L) { const k = Math.max(0.3, t - 0.3) / L; p.set(fx + dx * k, fy + dy * k, fz + dz * k) }
+}
+function camAboveGround(p, me) {
+  const top = Math.max(p.y, me.y) + 0.5
+  p.y = Math.max(p.y, camGroundY(p.x, p.z, top, top - p.y + 0.35) + 0.35)
+}
 function updateCamera(me, inp, cam, firstPerson) {
   const C = camCut, tf = frameT || now(), v = !(me.dead > 0) && (!jackSeating(me) && seatOf(me)?.[0] || rideOf(me))
-  const key = firstPerson ? 'first' : v ? 'v' + v.id : airPilots.size && airHeld(me) ? 'air' : 'foot'
+  const key0 = firstPerson ? 'first' : v ? 'v' + v.id : airPilots.size && airHeld(me) ? 'air' : 'foot', key = key0 === 'foot' && boardEaseHeld(me) ? C.key : key0
   if (C.key[0] === 'v' && key === 'foot' && carCamLast && now() - carCamLast.at < 200) inp.yaw = carCamLast.yaw
   const r = cameraFrame(me, inp, cam, firstPerson), p = cam.position, dt = Number.isFinite(C.at) ? clamp((tf - C.at) / 1000, 0, 0.1) : 0, w = CAM_GLIDE, e = Math.exp(-w * dt)
   const D = cam.getWorldDirection(camDir), L = clamp(Math.hypot(p.x - me.x, p.y - me.y, p.z - me.z), 2, 30), tx = p.x + D.x * L, ty = p.y + D.y * L, tz = p.z + D.z * L
   if (Number.isFinite(C.at) && key !== C.key && key !== 'first' && C.key !== 'first' && Math.hypot(C.p[0] - p.x, C.p[1] - p.y, C.p[2] - p.z) > 1) { C.off = Math.hypot(C.p[0] - p.x, C.p[1] - p.y, C.p[2] - p.z) > BOARD_EASE.cut ? [0, 0, 0] : [C.p[0] - p.x, C.p[1] - p.y, C.p[2] - p.z]; C.vel = [0, 0, 0] }
+  else if (boardEase.key !== null && now() - boardEase.t < BOARD_EASE.glide && C.off.some(c => Math.abs(c) > 1e-3)) { for (let i = 0; i < 3; i++) { const x = C.off[i], u = C.vel[i] + w * x; C.off[i] = (x + u * dt) * e; C.vel[i] = (C.vel[i] - w * u * dt) * e } const lo = Math.min(C.p[1], p.y, camGroundY(p.x + C.off[0], p.z + C.off[2], Math.max(p.y, me.y) + 0.5, 40) + BOARD_EASE.lift), y = p.y + C.off[1]; if (y < lo) { C.off[1] = lo - p.y; C.vel[1] = 0 } }
   else for (let i = 0; i < 3; i++) { const x = C.off[i], u = C.vel[i] + w * x; C.off[i] = (x + u * dt) * e; C.vel[i] = (C.vel[i] - w * u * dt) * e }
   if (!C.off.every(Number.isFinite)) { C.off = [0, 0, 0]; C.vel = [0, 0, 0] }
   p.set(p.x + C.off[0], p.y + C.off[1], p.z + C.off[2])
+  if (key !== 'first' && boardEase.key !== null && now() - boardEase.t < BOARD_EASE.glide && C.off.some(c => Math.abs(c) > 1e-3)) camClearTo(p, me)
+  if (key !== 'first' && (C.off.some(c => Math.abs(c) > 1e-3) || now() - boardEase.t < BOARD_EASE.glide)) camAboveGround(p, me)
   if (C.off.some(c => Math.abs(c) > 1e-3)) {
     if (boardEase.key !== null && now() - boardEase.t < BOARD_EASE.glide) cam.lookAt(p.x + D.x, p.y + D.y, p.z + D.z)
     else {
@@ -26792,6 +26821,8 @@ function cameraFrame(me, inp, cam, firstPerson) {
   if (rd) { followCam.at = NaN; boardEaseStep(rd, inp); return vehicleCamera(rd, me, inp, cam, firstPerson) }
   const pz = !(me.dead > 0) && airPilots.size && airProxyOf(me)
   if (pz) { followCam.at = NaN; boardEaseStep(pz, inp); return vehicleCamera(pz, me, inp, cam, false) }
+  const held = boardEaseHeld(me)
+  if (held) { followCam.at = NaN; boardEaseRun(inp); return vehicleCamera(held, me, inp, cam, held === airProxy ? false : firstPerson) }
   boardEaseStep(null, inp)
   const wantFov = Math.min(FOV_MAX, settings.fov + sprintKick(me, firstPerson))
   if (cam.fov !== wantFov) { cam.fov = wantFov; if (cam.updateProjectionMatrix) cam.updateProjectionMatrix() }
@@ -41682,6 +41713,7 @@ const lensView = { r: null, me: null, mine: undefined, ease: new Map(), cap: { p
 function lensFade(o) {
   const r = lensView.r, me = lensView.me
   let want = 1
+  if (me && o.id === (seatOf(me)?.[0]?.id ?? me.ride?.[0])) { lensView.ease.delete(o.id); return 1 }
   if (r && me && o.id !== lensView.mine && o.heldBy === undefined) {
     const R = objR(o.K), d = Math.hypot(r.x - o.x, r.y - o.y, r.z - o.z)
     if (d <= 2.5 * R + 3) {
@@ -45202,7 +45234,7 @@ const INPUT_SCHEMA = {
              j: !!(bits & B.j), fire: !!(bits & B.fire),
              sh: !!(bits & B.sh), alt: !!(bits & B.alt), sw: !!(bits & B.sw), sprint: !!(bits & B.sprint), descend: !!(bits & B.descend), use: !!(bits & B.use), dis: !!(bits & B.dis), pipe: !!(bits & B.pipe), grip: !!(bits & B.grip), car: !!(bits & B.car) }
   },
-  consume(input) { input.sw = input.sh = input.use = input.dis = input.pipe = input.car = false; jumpTapped = false },
+  consume(input) { if (input.use) boardEase.useAt = now(); input.sw = input.sh = input.use = input.dis = input.pipe = input.car = false; jumpTapped = false },
   key: { forward: 'KeyW', back: 'KeyS', right: 'KeyD', left: 'KeyA', jump: 'Space',
          descend: 'KeyQ', swap: 'KeyR', shift: 'KeyF', use: 'KeyE', sprint: 'ShiftLeft', disguise: 'KeyG', pipe: 'KeyP', car: 'KeyH' },
   keyDown(e) {
@@ -47744,7 +47776,7 @@ function cmdLook(a) {
   const w = String(a || '').trim().split(/\s+/), h = Number(w[0]), q = w[1] === undefined ? 0 : Number(w[1])
   if (!w[0] || w.length > 2 || !Number.isFinite(h) || !Number.isFinite(q)) return sysMsg('§cUsage: §f/look <yaw degrees> [pitch degrees]', 'c')
   if (serving) return sysMsg('§cA server has no view.', 'c')
-  const me = selfChar(), car = me && !(me.dead > 0) && (seatOf(me) || rideOf(me)) && chase.yaw === chase.yaw
+  const me = selfChar(), lv = me && !(me.dead > 0) && (seatOf(me)?.[0] || rideOf(me) || airPilots.size && airProxyOf(me)), car = lv && !lv.V?.fly && chase.yaw === chase.yaw
   input.yaw += wrapPi(-h * Math.PI / 180 - (car ? chase.yaw + chase.look + chaseTurn(input) : input.yaw))
   input.pitch = clamp(q * Math.PI / 180, -PITCH_MAX, PITCH_MAX)
   sysMsg('§7Looking §f' + h + '° §7pitched §f' + Math.round(input.pitch * 180 / Math.PI) + '°', 'c')
@@ -48078,7 +48110,7 @@ const autoAct = k => {
 }
 let autoRun = null
 function autoLook(h, q) {
-  const me = selfChar(), car = me && !(me.dead > 0) && (seatOf(me) || rideOf(me)) && chase.yaw === chase.yaw
+  const me = selfChar(), lv = me && !(me.dead > 0) && (seatOf(me)?.[0] || rideOf(me) || airPilots.size && airProxyOf(me)), car = lv && !lv.V?.fly && chase.yaw === chase.yaw
   input.yaw += wrapPi(-h * Math.PI / 180 - (car ? chase.yaw + chase.look + chaseTurn(input) : input.yaw))
   input.pitch = clamp((q || 0) * Math.PI / 180, -PITCH_MAX, PITCH_MAX)
 }
@@ -65444,7 +65476,12 @@ const testTools = (() => {
       return [{ x, z, y0: y, what: 'platform beside monorail car ' + b.car.key + ': it stops ' + (b.open ? 'in ' + Math.round(b.open) + ' s' : 'now') + ', leaves in ' + Math.round(b.depart) + ' s', spot: { x, z, face: [f[0] / L, f[1] / L], up: 0.6 } }] },
     train: () => (railState?.cars || []).map(car => { const p = carrierPose(car.carrier), K = RAIL.car, [x, y, z] = carrierWorld(p, 0, K.floor, 0)
       return { x, z, y0: y, what: 'monorail car ' + car.key + ' at ' + Math.round(Math.hypot(p.vx, p.vz)) + ' m/s', spot: { x, z, face: [-Math.sin(p.yaw), -Math.cos(p.yaw)], up: 1.2 } } }),
-    zeppelin: () => (GAME.air?.fleet || []).map(id => { const p = GAME.air.pose(id); return p && { x: p.x, z: p.z, y0: 0, what: id.replace('air:', '') + ' at ' + Math.round(p.y) + ' m' + (p.at ? ', docked' : '') } }).filter(Boolean),
+    zeppelin: () => (GAME.air?.fleet || []).map(id => { const p = GAME.air.pose(id), k = p?.at && carriers.get(id)
+      if (!p) return null
+      const q = { x: p.x, z: p.z, y0: 0, what: id.replace('air:', '') + ' at ' + Math.round(p.y) + ' m' + (p.at ? ', docked (go: gondola deck behind the helm)' : '') }
+      if (k) { const P = carrierPose(k), w = carrierWorld(P, 0, AIR.deck, AIRP.helm[1] + 4), h = carrierWorld(P, 0, AIR.deck, AIRP.helm[1]), L = Math.hypot(h[0] - w[0], h[2] - w[2]) || 1
+        q.y0 = w[1]; q.spot = { x: w[0], z: w[2], face: [(h[0] - w[0]) / L, (h[2] - w[2]) / L], up: 1.5 } }
+      return q }).filter(Boolean),
     stop: () => { const seen = new Map()
       for (const l of GAME.air?.lines || []) for (const s of l.stops) seen.set(s.id, { x: s.x, z: s.z, y0: s.y, what: 'stop ' + s.id + ', roof ' + Math.round(s.y) + ' m (' + l.name + ')' })
       return [...seen.values()] },
