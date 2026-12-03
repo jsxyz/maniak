@@ -56599,45 +56599,69 @@ function slStruck(c, h, G, ux, uy, uz, mul = 1) {
 const slRoadFuture = SL_POSE()
 const slRoadPose = SL_POSE()
 function slRoadJob(st, T) {
-  const humans = [...players.values()].filter(c => !c.bot), pts = []
-  for (const c of players.values()) if (!c.bot || !(c.dead > 0) && !humans.some(h => Math.abs(h.x - c.x) < 160 && Math.abs(h.z - c.z) < 160)) pts.push([c.x, c.z])
-  return { T, pts, pi: 0, items: null, ii: 0, list: [], seen: new Set(), at: 0,
+  const humans = [...players.values()].filter(c => !c.bot), pts = [], reach = TRAFFIC.retire + 400
+  for (const c of players.values()) if (!c.bot || !(c.dead > 0) && !humans.some(h => Math.abs(h.x - c.x) < 160 && Math.abs(h.z - c.z) < 160) && humans.some(h => Math.hypot(h.x - c.x, h.z - c.z) < reach)) pts.push([c.x, c.z])
+  return { T, pts, pi: 0, list: [], seen: new Set(), at: 0, cells: [], cellPts: new Map(), ci: 0, ai: 0, lines: [], linePts: new Map(), li: 0, ri: 0, exits: false,
     live: st.panics.filter(q => q.t <= T && T - q.t < STREET.backS * 1000) }
 }
 function slRoadStep(st, job, budget) {
-  const T = job.T, list = job.list, seen = job.seen, live = job.live, t0 = performance.now(), pose = slRoadPose
+  const T = job.T, list = job.list, seen = job.seen, live = job.live, t0 = performance.now(), pose = slRoadPose, R = 160, pad = 25, A = st.S * 48
   const quiet = ag => { if (ag.cr || ag.kind === SL_K.cyclist || st.byId.has(ag.id)) return false
     for (let qi = 0; qi < live.length; qi++) {
       const q = live[qi], pk = ag.pan?.get(q.key)
       if (pk === true || (pk === undefined && slPanicTouchesBox(ag, q))) return false
     }
     return true }
+  const inPts = (P, x, z) => { for (let k = 0; k < P.length; k++) if (Math.abs(x - P[k][0]) < R && Math.abs(z - P[k][1]) < R) return true; return false }
+  const boxPts = (P, b) => { for (let k = 0; k < P.length; k++) { const p = P[k]; if (!(b[0] > p[0] + R || b[2] < p[0] - R || b[1] > p[1] + R || b[3] < p[1] - R)) return true } return false }
+  const take = (ag, P) => {
+    slPose(ag, T, pose)
+    if (pose.hidden || !inPts(P, pose.x, pose.z)) return
+    const p = pose
+    if ((p.y || 0) > 2 || !(p.mode === 2 || ag.kind === SL_K.cyclist || p.rec) || seen.has(ag.id)) return
+    seen.add(ag.id)
+    let ahead
+    if (ag.kind === SL_K.cyclist && !p.rec) {
+      const q = slPose(ag, T + 6000, slRoadFuture)
+      if (!q.hidden && Math.hypot(q.x - p.x, q.z - p.z) < 80) ahead = [q.x, q.z]
+    }
+    list.push({ id: ag.id, x: p.x, y: p.y, z: p.z, ahead, radius: ag.kind === SL_K.cyclist ? (ag.route ? 0.45 : 0.9) : ag.kind === SL_K.pram ? 0.8 : 0.45,
+      vx: Math.sin(p.yaw) * p.v, vz: Math.cos(p.yaw) * p.v, kind: ag.kind === SL_K.cyclist ? 'cyclist' : ag.kind === SL_K.pram ? 'pram' : ag.kind === SL_K.stray ? 'dog' : 'ped' })
+  }
   while (job.pi < job.pts.length) {
-    const [x, z] = job.pts[job.pi]
-    if (!job.items) { job.items = []; job.ii = 0; slAround(x, z, 160, T, null, null, true, job.items) }
-    const it = job.items
-    while (job.ii < it.length) {
-      const ag = it[job.ii], cell = it[job.ii + 1], line = it[job.ii + 2]; job.ii += 3
-      if (cell && (seen.has(ag.id) || quiet(ag))) continue
-      if (line) ag.line = line
-      slPose(ag, T, pose)
-      if (!pose.hidden && Math.abs(pose.x - x) < 160 && Math.abs(pose.z - z) < 160) {
-        const p = pose
-        if ((p.y || 0) > 2 || !(p.mode === 2 || ag.kind === SL_K.cyclist || p.rec) || p.hidden || seen.has(ag.id)) continue
-        seen.add(ag.id)
-        let ahead
-        if (ag.kind === SL_K.cyclist && !p.rec) {
-          const q = slPose(ag, T + 6000, slRoadFuture)
-          if (!q.hidden && Math.hypot(q.x - p.x, q.z - p.z) < 80) ahead = [q.x, q.z]
-        }
-        list.push({ id: ag.id, x: p.x, y: p.y, z: p.z, ahead, radius: ag.kind === SL_K.cyclist ? (ag.route ? 0.45 : 0.9) : ag.kind === SL_K.pram ? 0.8 : 0.45,
-          vx: Math.sin(p.yaw) * p.v, vz: Math.cos(p.yaw) * p.v, kind: ag.kind === SL_K.cyclist ? 'cyclist' : ag.kind === SL_K.pram ? 'pram' : ag.kind === SL_K.stray ? 'dog' : 'ped' })
-      }
+    const pt = job.pts[job.pi++], x = pt[0], z = pt[1], cs = []
+    const i0 = Math.max(0, Math.floor((x - R - pad + A) / 96)), i1 = Math.min(st.S - 1, Math.floor((x + R + pad + A) / 96))
+    const j0 = Math.max(0, Math.floor((z - R - pad + A) / 96)), j1 = Math.min(st.S - 1, Math.floor((z + R + pad + A) / 96))
+    for (let i = i0; i <= i1; i++) for (let j = j0; j <= j1; j++) {
+      const c = st.cells.get(i + ' ' + j)
+      if (c) { c.used = performance.now(); cs.push(c) } else (st.warmQ ||= new Map()).set(i + ' ' + j, [i, j])
+    }
+    slSubCellsIn(x - R - pad, z - R - pad, x + R + pad, z + R + pad, cs)
+    for (const c of cs) { let P = job.cellPts.get(c); if (!P) { job.cellPts.set(c, P = []); job.cells.push(c) } P.push(pt) }
+    for (const L of slLinesNear(x, z, R)) { let P = job.linePts.get(L); if (!P) { job.linePts.set(L, P = []); job.lines.push(L) } P.push(pt) }
+    if (performance.now() - t0 > budget) return false
+  }
+  while (job.ci < job.cells.length) {
+    const cell = job.cells[job.ci], P = job.cellPts.get(cell), ags = cell.agents
+    while (job.ai < ags.length) {
+      const ag = ags[job.ai++], b = ag.box
+      if (b && !st.byId.has(ag.id) && !boxPts(P, b)) continue
+      if (seen.has(ag.id) || quiet(ag)) continue
+      take(ag, P)
       if (performance.now() - t0 > budget) return false
     }
-    job.items = null; job.pi++
-    if (performance.now() - t0 > budget) return job.pi >= job.pts.length
+    job.ai = 0; job.ci++
   }
+  while (job.li < job.lines.length) {
+    const L = job.lines[job.li], P = job.linePts.get(L), rs = L.riders
+    while (job.ri < rs.length) {
+      const ag = rs[job.ri++]
+      ag.line = L; take(ag, P)
+      if (performance.now() - t0 > budget) return false
+    }
+    job.ri = 0; job.li++
+  }
+  if (!job.exits) { job.exits = true; for (const r of st.exits.values()) take(r.ag, job.pts) }
   return true
 }
 const slRoadKey = o => Math.floor(o.x / SL_ROAD_CELL) * 65536 + Math.floor(o.z / SL_ROAD_CELL)
@@ -56653,13 +56677,13 @@ function slRoadGridStep(job, budget) {
 function slRoadList(warm = false) {
   const st = slState, T = slNow(), key = warm ? 'roadWarm' : 'road', cur = st[key]
   if (cur && Math.abs(T - cur.T) < (warm ? 250 : 100)) return cur.list
-  if (warm && cur && Math.abs(T - cur.T) < 3000) {
-    const job = st.roadJob ||= slRoadJob(st, T), now = performance.now()
+  if (warm && cur) {
+    const job = st.roadJob ||= slRoadJob(st, T), now = performance.now(), budget = Math.abs(T - cur.T) < 3000 ? 0.7 : 4
     if (now - job.at < 6) return cur.list
     job.at = now
     let ready = false
-    if (!job.listDone) job.listDone = slRoadStep(st, job, 0.7)
-    else ready = slRoadGridStep(job, 0.7)
+    if (!job.listDone) job.listDone = slRoadStep(st, job, budget)
+    else ready = slRoadGridStep(job, budget)
     background.simAdd('sl road', performance.now() - now)
     if (!ready) return cur.list
     st.roadJob = null; slRoadGrids.set(job.list, job.g); st[key] = { T: job.T, list: job.list }
