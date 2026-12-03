@@ -33201,7 +33201,7 @@ function requestLook(name) {
     let success = false
     try {
       const Q = QUALITY[settings.quality] || QUALITY.high
-      const ratio = Math.min(devicePixelRatio || 1, Q.ratio, IS_TOUCH ? 1.5 : Infinity) * GOV_LEVELS[govLevel].d * (softGL() ? SOFT_SCALE : 1) * (LOOKS[name]?.scale?.(settings.quality) ?? 1)
+      const ratio = Math.min(devicePixelRatio || 1, Q.ratio, IS_TOUCH ? 1.5 : Infinity) * govPixD * (softGL() ? SOFT_SCALE : 1) * (LOOKS[name]?.scale?.(settings.quality) ?? 1)
       const w = Math.floor(innerWidth * ratio), h = Math.floor(innerHeight * ratio)
       if (name === 'realistic') yield* realPrepSteps(w, h, ratio)
       else if (name === 'ink') yield* inkPrepSteps(w, h)
@@ -36740,7 +36740,9 @@ function buildWorld() {
       const programsBefore = renderer.info.programs.length
       background.sec(s === scene ? 'pre-render' : null)
       if (s === scene) gpuTimerBegin()
+      const renderT0 = performance.now()
       lookRender(render, s, cam)
+      govRenderMs += performance.now() - renderT0
       if (s === scene) gpuTimerEnd(pageLife.frames + 1)
       background.sec(s === scene ? 'render' : 'render ' + (s.name || s.type))
       if (motionJob && s === scene) try { motionFrame() } catch (e) { motionJob.done('motion failed: ' + (e?.message || e)) }
@@ -36878,7 +36880,8 @@ function placeChunk(cell, g) {
 }
 const VIEW = { short: 0.6, normal: 1, far: 1.6 }
 const GOV_LEVELS = [{ s: 1, d: 1, v: 1 }, { s: 0.7, d: 1, v: 1 }, { s: 0.5, d: 1, v: 1 }, { s: 0.5, d: 0.8, v: 1 }, { s: 0.35, d: 0.67, v: 1 }, { s: 0.35, d: 0.67, v: 0.6 }, { s: 0.25, d: 0.5, v: 0.6 }]
-let govLevel = 0, govAt = 0
+let govLevel = 0, govAt = 0, govPixD = 1, govRenderMs = 0
+const govGpu = ([, m, g]) => g >= m * 0.4
 function memReport() {
   const pm = performance.memory, im = renderer?.info.memory || {}, ir = renderer?.info.render || {}
   const tex = new Set(), geo = new Set(), bufs = new Set()
@@ -36959,24 +36962,30 @@ function botDue(c, dt) {
   return true
 }
 const govAwake = () => { let n = 0; for (const o of objs) if (o.body?.isActive?.()) n++; return n }
-function govSet(level, why, ms) {
+function govSet(level, why, ms, gpu = true) {
+  govPixD = level < govLevel ? Math.max(govPixD, GOV_LEVELS[level].d) : gpu ? GOV_LEVELS[level].d : govPixD
   govLevel = level; govAt = realNow()
-  govLog.push({ i: pageLife.frames, t: Math.round(performance.now()), level, why, ms, awake: govAwake() }); if (govLog.length > 40) govLog.shift()
+  govLog.push({ i: pageLife.frames, t: Math.round(performance.now()), level, pixels: govPixD, why, ms, awake: govAwake() }); if (govLog.length > 40) govLog.shift()
   govWin.length = 0
   try { applySettings() } catch (e) { failN[32]++ }
   viewScale = VIEW[settings.distance] * GOV_LEVELS[level].v; applyView()
 }
 function govern() {
+  const rendered = govRenderMs
+  govRenderMs = 0
   if (phase !== 'playing' || startingGame || document.hidden || softGL()) { govWin.length = 0; return }
   const f = background.frames(1)[0]
   if (!f) return
   const t = realNow()
-  govWin.push([t, f.ms]); while (govWin.length && t - govWin[0][0] > 5000) govWin.shift()
+  govWin.push([t, f.ms, f.gap + rendered]); while (govWin.length && t - govWin[0][0] > 5000) govWin.shift()
   if (t - govAt < 1500) return
   const second = govWin.filter(([s]) => t - s <= 1000), slow = second.filter(([, m]) => m > 40).length
+  const gpuSlow = second.filter(r => r[1] > 40 && govGpu(r)).length >= slow * 0.5
   const govNext = govLevel === 2 || govLevel === 3 ? 4 : govLevel === 4 || govLevel === 5 ? 6 : govLevel + 1
-  if (second.length >= 5 && slow >= second.length * 0.7 && govLevel < GOV_LEVELS.length - 1 && (GOV_LEVELS[govNext].d === GOV_LEVELS[govLevel].d || t - govAt > 10000)) return govSet(govNext, slow + ' of ' + second.length + ' frames over 40 ms', f.ms)
-  if (govLevel === GOV_LEVELS.length - 1 && settings.quality === 'high' && !settings.qualityChosen && t - govAt > 4000 && govWin.length >= 40 && govWin.filter(([, m]) => m > 33).length >= govWin.length * 0.5) {
+  if (second.length >= 5 && slow >= second.length * 0.7 && govLevel < GOV_LEVELS.length - 1 && (GOV_LEVELS[govNext].d === GOV_LEVELS[govLevel].d || t - govAt > 10000)) return govSet(govNext, slow + ' of ' + second.length + ' frames over 40 ms' + (gpuSlow ? '' : ', script-bound: pixels kept'), f.ms, gpuSlow)
+  if (second.length >= 5 && slow >= second.length * 0.7 && gpuSlow && govPixD > GOV_LEVELS[govLevel].d && t - govAt > 10000) return govSet(govLevel, slow + ' of ' + second.length + ' frames over 40 ms, GPU-bound: pixels cut', f.ms, true)
+  if (govLevel === GOV_LEVELS.length - 1 && settings.quality === 'high' && !settings.qualityChosen && t - govAt > 4000 && govWin.length >= 40 && govWin.filter(([, m]) => m > 33).length >= govWin.length * 0.5 &&
+    govWin.filter(r => r[1] > 33 && govGpu(r)).length >= govWin.filter(([, m]) => m > 33).length * 0.5) {
     govTierLog.push({ i: pageLife.frames, t: Math.round(performance.now()), from: settings.quality, to: 'medium', why: govWin.filter(([, m]) => m > 33).length + ' of ' + govWin.length + ' frames over 33 ms at the lowest level', ms: f.ms })
     settings.quality = 'medium'
     return govSet(4, 'quality high>medium', f.ms)
@@ -45474,7 +45483,7 @@ function drawDebug(me, fps) {
         (startLog.warmProgs != null ? ' (in play +' + v(background.stats.lateCount) + ')' : '')) : '') +
     (rescues.n ? row('rescue', v(rescues.n) + '  last ' + esc(rescues.last.who + ' at ' + [rescues.last.x, rescues.last.y, rescues.last.z].map(Math.round).join(' ') +
         ' vy ' + Math.round(rescues.last.vy) + (rescues.last.cell ? '  cell ' + rescues.last.cell : '') + ' (' + rescues.last.cause + ')')) : '') +
-    row('perf', 'level ' + v(govLevel) + '  scale ' + v(GOV_LEVELS[govLevel].s) + '  pixels x' + v(GOV_LEVELS[govLevel].d) + '  view x' + v(GOV_LEVELS[govLevel].v) + '  awake ' + v(govAwake()) + '  ' + esc(simWho()) +
+    row('perf', 'level ' + v(govLevel) + '  scale ' + v(GOV_LEVELS[govLevel].s) + '  pixels x' + v(govPixD) + '  view x' + v(GOV_LEVELS[govLevel].v) + '  awake ' + v(govAwake()) + '  ' + esc(simWho()) +
       (govLog.length ? '  ' + esc(govLog.slice(-3).map(e => '#' + e.i + ' L' + e.level + ' (' + e.why + ')').join(', ')) : '')) +
     row('models', (D => 'libs ' + esc(D.libs) + '  workers ' + v(D.workers ?? '-') + (D.noWorkers ? ' (' + esc(D.noWorkers) + ')' : '') + '  files ' + v([...D.files.values()].filter(f => f.state === 'loaded').length) + '/' + v(D.files.size) +
       '  rigs ' + v([...D.rigs.values()].filter(s => s === 'ready').length) + '/' + v(D.rigs.size) + '  cars ' + esc(periodFleet ? periodFleet.failed ? 'failed' : periodFleet.ready ? 'ready' : 'loading' : '-') +
@@ -45613,7 +45622,7 @@ function applySettings() {
   const Q = QUALITY[settings.quality] || QUALITY.high
   fxStride = Q.fx >= 1 ? 1 : Math.max(2, Math.round(1 / Q.fx))
   if (renderer) {
-    const want = Math.min(devicePixelRatio || 1, Q.ratio, IS_TOUCH ? 1.5 : Infinity) * GOV_LEVELS[govLevel].d * (softGL() ? SOFT_SCALE : 1) * (LOOKS[activeLook || 'plain']?.scale?.(settings.quality) ?? 1)
+    const want = Math.min(devicePixelRatio || 1, Q.ratio, IS_TOUCH ? 1.5 : Infinity) * govPixD * (softGL() ? SOFT_SCALE : 1) * (LOOKS[activeLook || 'plain']?.scale?.(settings.quality) ?? 1)
     if (Math.abs(renderer.getPixelRatio() - want) > 0.01) {
       renderer.setPixelRatio(want)
       renderer.setSize(innerWidth, innerHeight)
@@ -48776,7 +48785,7 @@ Object.defineProperty(globalThis, 'gameHooks', { value: Object.freeze({
   models: () => ({ ...modelDiag, files: Object.fromEntries(modelDiag.files), rigs: Object.fromEntries(modelDiag.rigs), cars: periodFleet && { ready: !!periodFleet.ready, failed: !!periodFleet.failed }, street: slKitJob && { done: !!slKitJob.done, failed: !!slKitJob.failed }, gpu: modelGpu() }),
   renderInfo: n => ({ frames: infoLog.slice(-(n || 60)), geometries: renderer?.info.memory.geometries, textures: renderer?.info.memory.textures, memory: memReport() }),
   sceneSplit: n => sceneSplit(n),
-  perf: () => ({ tier: settings.quality, tierAuto: qualityAuto || null, tierChosen: settings.qualityChosen, tierLog: govTierLog.slice(), ratio: renderer?.getPixelRatio(), gpu: gpuName(), drops: slDrops, dropsFrame: slDropFrame, lying: slLie.length, frozen: slFrozen.size, level: govLevel, ...GOV_LEVELS[govLevel], awake: govAwake(), bodies: objs.filter(o => o.body).length, who: simWho(), log: govLog.slice() }),
+  perf: () => ({ tier: settings.quality, tierAuto: qualityAuto || null, tierChosen: settings.qualityChosen, tierLog: govTierLog.slice(), ratio: renderer?.getPixelRatio(), pixels: govPixD, gpu: gpuName(), drops: slDrops, dropsFrame: slDropFrame, lying: slLie.length, frozen: slFrozen.size, level: govLevel, ...GOV_LEVELS[govLevel], awake: govAwake(), bodies: objs.filter(o => o.body).length, who: simWho(), log: govLog.slice() }),
   perfSet: n => govSet(clamp(n | 0, 0, GOV_LEVELS.length - 1), 'hook', 0),
   fps(n) { if (n !== undefined) fpsCap = +n >= 5 && +n <= 240 ? +n : 0; return fpsCap },
   faustEyes: on => { FAUST_EYES_FORCE = on === undefined ? null : !!on; faustEyesPoll() },
