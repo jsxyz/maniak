@@ -32949,7 +32949,7 @@ function* environmentSteps(env) {
       if (col === 1) { cam.up.set(0, 0, up[i]); cam.lookAt(0, sign[i], 0) }
       else { cam.up.set(0, up[i], 0); cam.lookAt(col === 0 ? sign[i] : 0, 0, col === 2 ? sign[i] : 0) }
       target.viewport.set(col * 256, i > 2 ? 256 : 0, 256, 256); target.scissor.copy(target.viewport); target.scissorTest = true
-      gpuState(target, () => { renderer.autoClear = false; renderer.toneMapping = THREE.NoToneMapping; renderer.render(backdrop, cam); renderer.render(env, cam) })
+      gpuState(target, () => { renderer.autoClear = false; renderer.toneMapping = THREE.NoToneMapping; gateOff++; try { renderer.render(backdrop, cam); renderer.render(env, cam) } finally { gateOff-- } })
       yield 'frame'
     }
     const phi = (1 + Math.sqrt(5)) / 2, inv = 1 / phi
@@ -32957,9 +32957,9 @@ function* environmentSteps(env) {
     const passes = [[0, 0, .02, null]]
     for (let i = 1; i < pm._lodPlanes.length; i++) passes.push([i - 1, i, Math.sqrt(pm._sigmas[i] ** 2 - pm._sigmas[i - 1] ** 2), axes[(pm._lodPlanes.length - i - 1) % axes.length]])
     for (const [from, to, sigma, pole] of passes) {
-      gpuState(undefined, () => { renderer.autoClear = false; pm._halfBlur(target, pm._pingPongRenderTarget, from, to, sigma, 'latitudinal', pole) })
+      gpuState(undefined, () => { renderer.autoClear = false; gateOff++; try { pm._halfBlur(target, pm._pingPongRenderTarget, from, to, sigma, 'latitudinal', pole) } finally { gateOff-- } })
       if (from < 2) yield 'frame'
-      gpuState(undefined, () => { renderer.autoClear = false; pm._halfBlur(pm._pingPongRenderTarget, target, to, to, sigma, 'longitudinal', pole) })
+      gpuState(undefined, () => { renderer.autoClear = false; gateOff++; try { pm._halfBlur(pm._pingPongRenderTarget, target, to, to, sigma, 'longitudinal', pole) } finally { gateOff-- } })
       yield 'frame'
     }
     target.scissorTest = false; target.viewport.set(0, 0, target.width, target.height); target.scissor.copy(target.viewport)
@@ -33190,7 +33190,7 @@ function* lookFirstDrawSteps(name) {
         sm.autoUpdate = false; sm.needsUpdate = false; o.frustumCulled = false; scene.onBeforeRender = () => {}
         o.layers.enable(L); for (const l of lights) l.layers.enable(L); camera.layers.set(L)
         tg.scissorTest = true; tg.scissor.set(0, 0, 1, 1); renderer.setRenderTarget(tg)
-        rawRender(scene, camera)
+        gateLive++; try { rawRender(scene, camera) } finally { gateLive-- }
         gl.getError()
       } finally {
         camera.layers.mask = mask; o.layers.mask = own; lights.forEach((l, i) => { l.layers.mask = lightMasks[i] })
@@ -33267,7 +33267,7 @@ function* inkPostDrawOnce() {
     for (let k = 0; k < 30 && !background.gate.open; k++) yield 'frame'
     const old = { rt: renderer.getRenderTarget(), sc: renderer.getScissorTest(), box: renderer.getScissor(new THREE.Vector4()), reset: renderer.info.autoReset, check: renderer.debug.checkShaderErrors }
     const ri = renderer.info.render, keep = { calls: ri.calls, triangles: ri.triangles, points: ri.points, lines: ri.lines }
-    renderer.info.autoReset = false; if (phase === 'playing') renderer.debug.checkShaderErrors = false
+    renderer.info.autoReset = false; renderer.debug.checkShaderErrors = false
     renderer.setRenderTarget(tg); renderer.setScissorTest(true); renderer.setScissor(0, 0, 1, 1)
     try { rawRender(sc, P.camera); background.gpu('cell') } catch (e) { frameFailed('ink post warm', e) }
     finally { renderer.setScissorTest(old.sc); renderer.setScissor(old.box); renderer.setRenderTarget(old.rt); renderer.info.autoReset = old.reset; renderer.debug.checkShaderErrors = old.check; Object.assign(ri, keep) }
@@ -33297,7 +33297,7 @@ function* realPostDrawOnce() {
     for (let j = 0; j < 30 && !background.gate.open; j++) yield 'frame'
     const old = { rt: renderer.getRenderTarget(), sc: renderer.getScissorTest(), box: renderer.getScissor(new THREE.Vector4()), ac: renderer.autoClear, reset: renderer.info.autoReset, check: renderer.debug.checkShaderErrors }
     const ri = renderer.info.render, keep = { calls: ri.calls, triangles: ri.triangles, points: ri.points, lines: ri.lines }
-    R.quad.material = m; renderer.autoClear = false; renderer.info.autoReset = false; if (phase === 'playing') renderer.debug.checkShaderErrors = false
+    R.quad.material = m; renderer.autoClear = false; renderer.info.autoReset = false; renderer.debug.checkShaderErrors = false
     renderer.setRenderTarget(tg); renderer.setScissorTest(true); renderer.setScissor(0, 0, 1, 1)
     try { rawRender(R.post, R.postCam); background.gpu('cell') } catch (e) { frameFailed('real post warm', e) }
     finally { renderer.setScissorTest(old.sc); renderer.setScissor(old.box); renderer.setRenderTarget(old.rt); renderer.autoClear = old.ac; renderer.info.autoReset = old.reset; renderer.debug.checkShaderErrors = old.check; Object.assign(ri, keep) }
@@ -36671,7 +36671,7 @@ function pageResumed() {
 }
 const COMPILE_WAIT_MS = 30000, COMPILE_PROBE_MS = 8000, compileSignal = { epoch: -1, seen: false, broken: false, cuts: 0 }
 const PROGRAM_WAIT = { wait: true }, PROGRAM_WAIT_MS = 1500, PROGRAM_WAIT_MAX_MS = 30000, QUIET_FRAME_MS = 40, QUIET_CAP_MS = 250
-let programGate = false, gateHits = 0, gateMat = null, gateObj = null
+let programGate = false, gateHits = 0, gateMat = null, gateObj = null, gateLive = 0, gateOff = 0
 const gateList = [], gateSeen = new WeakMap()
 const gateOk = (m, o) => {
   const mm = Array.isArray(m) ? m[0] : m
@@ -36763,11 +36763,11 @@ function initGraphicsLifecycle() {
   {
     const get = gl.getProgramParameter.bind(gl)
     gl.getProgramParameter = (program, name) => {
-      if (programGate && name !== 0x91B1 && get(program, 0x91B1) === false && gateOk(gateMat, gateObj)) {
+      if (programGate && name !== 0x91B1 && get(program, 0x91B1) === false && (phase !== 'playing' || gateOk(gateMat, gateObj))) {
         const now = realNow()
         let g = gateSeen.get(program)
         if (!g) { g = { t0: now, f0: renderer.info.render.frame, f1: 0, skips: 0, ms: 0, late: false, who: gateName(gateMat, gateObj) }; gateSeen.set(program, g); if (gateList.length < 400) gateList.push(g) }
-        if (now - g.t0 < (compileSignal.broken ? PROGRAM_WAIT_MS : PROGRAM_WAIT_MAX_MS)) { g.skips++; g.f1 = renderer.info.render.frame; g.ms = now - g.t0; gateHits++; throw PROGRAM_WAIT }
+        if (phase !== 'playing' && !compileSignal.broken || now - g.t0 < (compileSignal.broken ? PROGRAM_WAIT_MS : PROGRAM_WAIT_MAX_MS)) { g.skips++; g.f1 = renderer.info.render.frame; g.ms = now - g.t0; gateHits++; throw PROGRAM_WAIT }
         g.late = true
       }
       return get(program, name)
@@ -36928,12 +36928,12 @@ function buildWorld() {
   scene.onBeforeRender = (r, s, cam) => { cullView(cam); inkSweep(s) }
   const render = rawRender = renderer.render.bind(renderer)
   for (const k of ['intersectsObject', 'intersectsSprite']) { const f = THREE.Frustum.prototype[k]; THREE.Frustum.prototype[k] = function (o) { gpuView.who = o; return f.call(this, o) } }
-  if (renderer.renderBufferDirect) { const rbd = renderer.renderBufferDirect; renderer.renderBufferDirect = function (c, s, g, m, o, gr) { gpuView.who = o; if (s === scene || s === faustState?.skyScene) inkTouch(s, m, o); programGate = phase === 'playing'; gateMat = m; gateObj = o; try { return rbd.call(this, c, s, g, m, o, gr) } catch (e) { if (e === PROGRAM_WAIT) return; throw e } finally { programGate = false } } }
+  if (renderer.renderBufferDirect) { const rbd = renderer.renderBufferDirect; renderer.renderBufferDirect = function (c, s, g, m, o, gr) { gpuView.who = o; if (s === scene || s === faustState?.skyScene) inkTouch(s, m, o); programGate = gateOff ? false : compileDrawing || gateLive ? phase === 'playing' : true; gateMat = m; gateObj = o; try { return rbd.call(this, c, s, g, m, o, gr) } catch (e) { if (e === PROGRAM_WAIT) return; throw e } finally { programGate = false } } }
   renderer.render = (s, cam) => {
     if (renderer.getContext().isContextLost()) { graphicsLost(); return }
     if (graphics.state === 'lost') return
     try {
-      renderer.debug.checkShaderErrors = phase !== 'playing'
+      renderer.debug.checkShaderErrors = false
       if (fpsCap && s === scene && !startingGame && !landingBusy()) {
         const t = performance.now()
         if (t - fpsDrawnAt < 1000 / fpsCap - 2) return
@@ -69981,7 +69981,7 @@ function* railBuildPlain(S) {
   const signs = railSigns(S), view = S.view
   for (const [, r] of regions) {
     if (!r.geo.count) continue
-    const see = r.kind !== 'glass', mesh = new THREE.Mesh(r.geo.geometry(), see ? view.mat : view.hallGlass)
+    const see = r.kind !== 'glass', mesh = new THREE.Mesh(r.geo.geometry(), see ? view.mat : view.hallGlass); r.geo = null
     mesh.castShadow = see && !r.kind.startsWith('flick'); mesh.receiveShadow = see; mesh.userData.railRegion = r
     if (GEO_WARM.on && !renderHeadless && rawRender) yield* geometryWarm(mesh, [mesh])
     view.group.add(mesh); still(mesh)
