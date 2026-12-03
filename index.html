@@ -9241,7 +9241,7 @@ function faustRoadsFrame() {
       else { const bytes = geometryBytes(rm); while (!background.uploadSlot(bytes)) yield 'frame' }
       v.mesh = rm; worldGroup.add(rm); still(rm)
       } finally { if (!v.mesh) g.dispose() }
-    }, { stream: true, valid: () => faustState === F && F.roadLooks === V && V.get(k) === v }).catch(e => frameFailed('roads', e))
+    }, { stream: true, near: () => dist(k), cell: C, valid: () => faustState === F && F.roadLooks === V && V.get(k) === v }).catch(e => frameFailed('roads', e))
   }
 }
 function faustRoadsMapLayer() {
@@ -9892,7 +9892,7 @@ function faustChanFrame() {
       if (GEO_WARM.on && !renderHeadless && rawRender && !nearFoot) { yield* geometryWarm(cm, [cm]); yield* geometryWarm(wm, [wm]) }
       faustChanWaterPlace(wm, ch, GAME.faustland.channels.water.level)
       v.mesh = cm; v.water = wm; worldGroup.add(cm); still(cm); worldGroup.add(wm); still(wm)
-    }, { priority: () => { const d = chanNear(); return d < 350 ? 2.4 : d < 600 ? 1.2 : 0 }, stream: true, valid: () => faustState === F && F.chanLooks === V && V.get(key) === v }).catch(e => frameFailed('channels', e))
+    }, { priority: () => { const d = chanNear(); return d < 350 ? 2.4 : d < 600 ? 1.2 : 0 }, near: chanNear, cell: 96, stream: true, valid: () => faustState === F && F.chanLooks === V && V.get(key) === v }).catch(e => frameFailed('channels', e))
   }
 }
 function faustChanMapLayer() {
@@ -14371,6 +14371,10 @@ function faustReset() {
     last: '', revision: 0, ringStamp: '' }
   dsReset(); slReset()
 }
+function faustChunkNear(F, ci, cj) {
+  const p = camera?.position, A = F.S * 48, x0 = ci * 96 - A, z0 = cj * 96 - A
+  return p ? Math.hypot(Math.max(x0 - p.x, 0, p.x - x0 - 96), Math.max(z0 - p.z, 0, p.z - z0 - 96)) : Infinity
+}
 function faustGet(ci, cj) {
   const F = faustState, key = faustKey(ci, cj)
   if (F.chunks.has(key)) return F.chunks.get(key)
@@ -14493,7 +14497,7 @@ function faustPumpVisuals(F) {
     jobs.add(c.key)
     background.run('city:' + c.key, function* () {
       yield* faustVisualSteps(c)
-    }, { priority: () => faustNearPriority(c, F.viewPoint, F.spawnPoint), stream: true, valid: () => faustState === F && F.chunks.get(c.key) === c && !!F.selection?.drawn.has(c.key) })
+    }, { priority: () => faustNearPriority(c, F.viewPoint, F.spawnPoint), near: () => faustChunkNear(F, c.ci, c.cj), cell: 96, stream: true, valid: () => faustState === F && F.chunks.get(c.key) === c && !!F.selection?.drawn.has(c.key) })
       .catch(e => frameFailed('city preparation', e))
       .finally(() => { jobs.delete(c.key); if (faustState === F) faustPumpVisuals(F) })
   }
@@ -23142,18 +23146,22 @@ const background = (() => {
   const uploadCapKB = () => livePlay() ? 2048 : UPLOAD_KB
   const gpuEvent = e => { gpuLog.push({ t: Math.round(performance.now()), i: frameNo + 1, ...e }); if (gpuLog.length > 3000) gpuLog.shift() }
   const UPLOAD_KB = 4096
-  let scheduled = false, order = 0, current = null, gpuPause = false, fairTurn = false
-  const FAIR_MS = 1500, FAIR_LONG_MS = 8, FAIR_SLOW_MS = 10 * FAIR_MS
+  let scheduled = false, order = 0, current = null, gpuPause = false, fairTurn = false, fairSkip = false, fairLeft = Infinity
+  const FAIR_MS = 1500, FAIR_LONG_MS = 8, FAIR_SLOW_MS = 10 * FAIR_MS, FAIR_BUDGET_MS = 1, FAIR_GATE_STEPS = 24, FAIR_CLOSE_MS = 16
+  const kindFirst = new Map()
   function starved(at) {
-    let best = null, picked = null
+    let best = null, picked = null, bestTier = 0, bestScore = 0
     const rest = lookPending?.name ? 'warm-rest:' + lookPending.name : ''
     for (let ji = 0; ji < jobListTmp.length; ji++) {
       const j = jobListTmp[ji]
       if (j.stream && j._p > 0 || j.waiting || jobs.get(j.key) !== j || !(j._p >= 0)) continue
-      if (j.key === 'look' || j.key === rest || j.key === 'real-textures' && lookPending?.name === 'realistic') { picked ||= j; continue }
+      if (j.key === 'look' || j.key === rest || j.key === 'real-textures' && lookPending?.name === 'realistic') { if (!fairSkip) picked ||= j; continue }
       const slow = !(j.lastMs < FAIR_LONG_MS)
-      if (slow ? at - Math.max(j.ranAt, j.fairAt || 0) < FAIR_SLOW_MS : at - j.ranAt < FAIR_MS) continue
-      if (!best || j._p > best._p || j._p === best._p && j.ranAt < best.ranAt) best = j
+      const d = j.near ? j.near() : -1, close = d >= 0 && d <= j.cell
+      if (at - j.ranAt < (slow && !(close && fairLeft === Infinity && (j.lastMs ?? kindFirst.get(j.kind ??= j.key.split(/[: ]/, 1)[0])) < FAIR_CLOSE_MS) ? FAIR_SLOW_MS : FAIR_MS)) continue
+      if (fairLeft < Infinity && !((j.lastMs ?? kindFirst.get(j.kind ??= j.key.split(/[: ]/, 1)[0])) <= fairLeft)) continue
+      const tier = !(d >= 0) ? 1 : close ? 0 : 2, score = tier === 1 ? -j._p : d
+      if (!best || tier < bestTier || tier === bestTier && (score < bestScore || score === bestScore && j.ranAt < best.ranAt)) { best = j; bestTier = tier; bestScore = score }
     }
     for (const j of [picked, best]) {
       if (!j) continue
@@ -23203,7 +23211,7 @@ const background = (() => {
     const fair = !rush && !hostLoading && !hidden && livePlay() && fairTurn && (lastFr?.js || 0) >= 11
     if (!fair) fairTurn = true
     try {
-      let extraCap = 0, maxRunP = -Infinity
+      let extraCap = 0, maxRunP = -Infinity, fairOpen = fair, fairMs = 0, fairN = 0
       jobListTmp.length = 0; for (const j of jobs.values()) jobListTmp.push(j)
       for (let ji = 0; ji < jobListTmp.length; ji++) {
         const j = jobListTmp[ji]
@@ -23212,10 +23220,12 @@ const background = (() => {
       }
       const urgent = maxRunP >= 0.16
       const cap = hostLoading ? 4 : rush ? 30 : hidden ? 50 : slow ? 10 : (play && !urgent) ? ((lastFr?.js || 0) >= 11 ? 0.7 : Math.min(1.6, Math.max(0.7, (deadline?.timeRemaining() || 2) * 0.5))) : Math.min(4, Math.max(urgent ? 2 : 1, deadline?.timeRemaining() || 4))
-      while (realNow() - start < Math.max(cap, extraCap) || !steps) {
+      while (realNow() - start < Math.max(cap, extraCap) || !steps || fairOpen) {
         if (jobListTmp.length !== jobs.size) { jobListTmp.length = 0; for (const j of jobs.values()) jobListTmp.push(j) }
         jobListTmp.sort((a, b) => (b._p ??= prio(b)) - (a._p ??= prio(a)) || a.order - b.order)
-        let next = fair && !steps ? starved(realNow()) : null
+        fairSkip = fairN > 0; fairLeft = fairN > 0 ? FAIR_BUDGET_MS - fairMs : Infinity
+        let next = fairOpen ? starved(realNow()) : null
+        if (!next && fairOpen) { fairOpen = false; if (steps && realNow() - start >= Math.max(cap, extraCap)) break }
         const fairPick = !!next
         if (!next) for (let ji = 0; ji < jobListTmp.length; ji++) {
           const j = jobListTmp[ji]
@@ -23226,7 +23236,8 @@ const background = (() => {
         if (!next) break
         if (next.cap > extraCap && !hostLoading && !slow) extraCap = next.cap
         const j = next, t = realNow(), progs0 = renderer?.info.programs?.length || 0; current = j; j.n = (j.n || 0) + 1
-        if (fairPick) { stats.fair = (stats.fair || 0) + 1; fairTurn = false; j.fairAt = t } else j.ranAt = t
+        if (fairPick) { stats.fair = (stats.fair || 0) + 1; fairTurn = false }
+        j.ranAt = t
         try {
           j.gen ||= typeof j.steps === 'function' ? j.steps() : j.steps
           const r = j.error ? j.gen.throw(j.error) : j.gen.next(j.value)
@@ -23238,6 +23249,8 @@ const background = (() => {
           } else if (r.value === 'frame' || r.value === 'wait') deferred.add(j)
         } catch (e) { finish(j, false, e) }
         const stepMs = realNow() - t; j.lastMs = stepMs; open.bgMs = (open.bgMs || 0) + stepMs; const linked = (renderer?.info.programs?.length || 0) - progs0; current = null
+        if (j.n === 1) { j.kind ??= j.key.split(/[: ]/, 1)[0]; kindFirst.set(j.kind, Math.max(kindFirst.get(j.kind) || 0, stepMs)) }
+        if (fairPick) { fairMs += stepMs; if (urgent || fairMs >= FAIR_BUDGET_MS || ++fairN >= FAIR_GATE_STEPS) fairOpen = false }
         if (linked > 0 && !soft) { stats.last = j.key; stats.steps++; open.steps.push((fairPick ? '~' : '') + j.key + (j.phase ? '/' + j.phase : '') + ' ' + Math.round(stepMs) + ' +' + linked + 'p'); break }
         if ((stepMs >= 1 || linked > 0) && open.steps.length < 40) open.steps.push((fairPick ? '~' : '') + j.key + (j.phase ? '/' + j.phase : '') + ' ' + Math.round(stepMs) + (linked > 0 ? ' +' + linked + 'p' : ''))
         if (stepMs >= 50) { stats.long.push(j.key + (j.phase ? '/' + j.phase : '') + ' ' + Math.round(stepMs)); if (stats.long.length > 12) stats.long.shift() }
@@ -23251,9 +23264,9 @@ const background = (() => {
     stats,
     get pending() { return [...jobs.keys()] },
     get jobs() { return [...jobs.values()].map(j => j.key + (j.phase ? '/' + j.phase : '') + ':' + (j.n || 0) + (j.waiting ? 'w' : '') + ' ' + Math.round((performance.now() - j.t0) / 1000) + 's') },
-    run(key, steps, { valid, priority = 0, gpu = false, cap = 0, stream = false, calm = null } = {}) {
+    run(key, steps, { valid, priority = 0, gpu = false, cap = 0, stream = false, calm = null, near = null, cell = 0 } = {}) {
       if (jobs.has(key)) return jobs.get(key).promise
-      const j = { key, steps, valid, priority, gpu, cap, stream, calm, order: ++order, t0: performance.now() }
+      const j = { key, steps, valid, priority, gpu, cap, stream, calm, near, cell, order: ++order, t0: performance.now() }
       j.ranAt = j.t0
       j.promise = new Promise((resolve, reject) => Object.assign(j, { resolve, reject }))
       jobs.set(key, j); schedule(); return j.promise
@@ -28388,7 +28401,7 @@ function parkedStandFrame() {
         if (!S.laid.has(key)) {
           if (!S.laying.has(key) && fresh++ < K.cells) {
             S.laying.add(key)
-            background.run('parked rows ' + W + ' ' + key, function* () { parkedCellRows(ci, cj); S.laid.add(key) }, { valid: () => parkedStand === S })
+            background.run('parked rows ' + W + ' ' + key, function* () { parkedCellRows(ci, cj); S.laid.add(key) }, { valid: () => parkedStand === S, near: () => faustChunkNear(F, ci, cj), cell: 96 })
               .catch(err => frameFailed('parked stand-ins', err)).finally(() => S.laying.delete(key))
           }
           continue
