@@ -5091,8 +5091,12 @@ function faustPrisonLot(lot, boxes) {
   const mid = (dims.kz0 + dims.kz1) / 2
   lot.mass = dims.keepTiers
   const [, m1, m2] = lot.mass, y1 = m1.cy - m1.ey, y2 = m2.cy + m2.ey, fw = (lot.w - 3.6) / 2
-  lot.skyMass = [faustBox(lot.x, 5, lot.z - 6, lot.w, 5, lot.d - 8), lot.mass[0], faustBox(m1.cx, (y1 + y2) / 2, m1.cz, m1.ex, (y2 - y1) / 2, m1.ez),
-    faustBox(lot.x - 3.6 - fw, 8, lot.z + lot.d - 1.5, fw, 8, 1.5), faustBox(lot.x + 3.6 + fw, 8, lot.z + lot.d - 1.5, fw, 8, 1.5)]
+  // The stand-in: the court mass, one keep box averaging the base and the upper tiers (the base reads 2.7 m narrower a side, the
+  // upper tiers 2.7 m wider), the gatehouse over the gate, and the two front-wall halves, whose street faces carry the banners.
+  const k0 = lot.mass[0], kx = (k0.ex + m1.ex) / 2, kz = (k0.ez + m1.ez) / 2, zf = lot.z + lot.d
+  lot.skyMass = [faustBox(lot.x, 5, lot.z - 6, lot.w, 5, lot.d - 8), faustBox(k0.cx, y2 / 2, k0.cz, kx, y2 / 2, kz), faustBox(lot.x, 13.3, zf - 1.65, 4.1, 4.9, 1.85),
+    faustBox(lot.x - 3.6 - fw, 8, zf - 1.5, fw, 8, 1.5), faustBox(lot.x + 3.6 + fw, 8, zf - 1.5, fw, 8, 1.5)]
+  lot.skyBanner = [0, 0, 0, 2, 3]
   lot.door = [lot.x, dims.kz1]; lot.skyBlank = true
   lot.keepLot = { ...lot, prison: undefined, keepLot: undefined, district: 'core', gothic: false, stop: false, venue: undefined, landmark: undefined, club: undefined, alley: undefined, backDoors: undefined,
     z: mid, w: dims.kw, d: K.keep[0] / 2, height: 44, mass: lot.mass, skyMass: lot.mass.slice(0, 2), floorTypes: ['lobby', 'mess', 'cells', 'cells', 'cells', 'cells', 'cells', 'cells', 'cells', 'cells', 'cells'], atrium: { k0: 2, k1: 4, hx: dims.kw - K.wallIn - 9.5, hz: K.keep[0] / 2 - K.wallIn - K.cellDepth - K.walk } }
@@ -5879,6 +5883,16 @@ function faustPrisonInfo() {
     inmates: S?.inmates && [...S.inmates].map(([k, id]) => { const c = players.get(id); return { k, id, tier: c?.ai?.riotTier, at: c && [+c.x.toFixed(1), +c.y.toFixed(1), +c.z.toFixed(1)], hp: c && c.hp, tgt: c?.ai?.tgt, dead: c?.dead } }),
     corpses: lot ? botCorpses.filter(e => !e.ck && Math.abs(e.x - lot.x) <= lot.w && Math.abs(e.z - lot.z) <= lot.d).map(e => ({ id: e.id, at: [e.x, e.y, e.z], ry: e.ry })) : [] }
 }
+// A stood-down guard's way back to its post: through the keep door when one of the guard and the post is inside the keep and the
+// other is not; no way when the post is on another floor (the guard holds where it stands, facing the post's way).
+function faustPrisonHome(lot, post, c) {
+  const d = faustPrisonDims(lot), dx = lot.door[0], home = { yaw: post.yaw, way: [], t: 0, d0: -1 }
+  if (Math.abs(post.y - (c.y - c.h - c.r)) > 1.5) return home
+  const inKeep = (x, z) => Math.abs(x - d.x) < d.kw && z > d.kz0 && z < d.kz1, a = inKeep(c.x, c.z)
+  if (a !== inKeep(post.x, post.z)) home.way.push(...(a ? [[dx, d.kz1 - 1.8], [dx, d.kz1 + 1.8]] : [[dx, d.kz1 + 1.8], [dx, d.kz1 - 1.8]]))
+  home.way.push([post.x, post.z])
+  return home
+}
 function faustPrisonSleep(S) {
   for (const id of S.guards.values()) { const c = players.get(id); if (c?.ai?.post !== undefined) enforcerDrop(c) }
   S.guards.clear(); S.fallenG?.clear(); S.inside?.clear()
@@ -5927,7 +5941,10 @@ function faustPrisonTick(dt, all) {
   for (const [n, id] of S.guards) {
     const c = players.get(id)
     if (!c || c.ai?.post !== n) { S.guards.delete(n); S.fallenG.add(n); continue }
-    if (c.ai.hunt === -999 && wanted.length) { c.ai.hunt = wanted.reduce((a, p) => Math.hypot(p.x - c.x, p.z - c.z) < Math.hypot(a.x - c.x, a.z - c.z) ? p : a).id; c.still = undefined; if (!lot.posts[n].tower) c.ai.pin = false }
+    // A guard whose quarry is no longer wanted here (heat cleared, dead, or out of reach) drops the hunt and walks back to its post
+    // (botThink, ai.home); a tower guard stays pinned. A wanted human is picked up again by the rule below.
+    if (c.ai.hunt >= 0 && c.ai.hunt < BOT_ID0 && !wanted.some(p => p.id === c.ai.hunt)) { const p0 = lot.posts[n]; c.ai.hunt = -999; c.ai.home = p0.tower ? null : faustPrisonHome(lot, p0, c) }
+    if (c.ai.hunt === -999 && wanted.length) { c.ai.hunt = wanted.reduce((a, p) => Math.hypot(p.x - c.x, p.z - c.z) < Math.hypot(a.x - c.x, a.z - c.z) ? p : a).id; c.still = undefined; c.ai.home = null; if (!lot.posts[n].tower) c.ai.pin = false }
     if (openTiers.length && !lot.posts[n].tower) c.ai.pin = false
   }
   for (const [k, id] of S.inmates) {
@@ -16966,7 +16983,7 @@ function faustSkyCell(c, visible) {
     else { pose.position.set(0, -100, 0); pose.scale.set(0, 0, 0) }
     pose.updateMatrix(); mesh.setMatrixAt(offset + i, pose.matrix)
     mesh.geometry.attributes.faustSpire.setX(offset + i, b?.spire ? -(1 + by) : by > 0 ? 2 + by : 0)
-    mesh.geometry.attributes.faustBlank.setX(offset + i, lot?.skyBlank ? 1 : 0)
+    mesh.geometry.attributes.faustBlank.setX(offset + i, lot?.skyBlank ? lot.skyBanner?.[i % FAUST_SKY] || 1 : 0)
   }
   if (!n) return
   mesh.geometry.attributes.faustSpire.addUpdateRange(offset, n); mesh.geometry.attributes.faustSpire.needsUpdate = true
@@ -25554,6 +25571,15 @@ function botThink(b, all, dt) {
   ai.wait = false
   const follow = !car?.to && !seat && !(spec.drill && tgt && sd < 36) && crewThink(b, all, tgt, sd)
   if (!tgt && follow) return { f: 1, r: 0, j: false, descend: false, fire: false, yaw: Math.atan2(-(follow.x - b.x), -(follow.z - b.z)), pitch: 0 }
+  // A prison guard that has stood down walks back to its post along ai.home.way, then holds it, turning to face the post's way.
+  // A guard that gains less than 0.5 m on its next point in 1.5 s holds where it stands.
+  if (!tgt && !car?.to && ai.home) { const H = ai.home, turn = y => b.yaw + Math.max(-6 * dt, Math.min(6 * dt, wrapPi(y - b.yaw)))
+    let w = H.way[0], hx = 0, hz = 0, hd = 0
+    while (w) { hx = w[0] - b.x; hz = w[1] - b.z; hd = Math.hypot(hx, hz); if (hd >= (H.way.length > 1 ? 1.2 : 0.8)) break; H.way.shift(); H.t = 0; H.d0 = -1; w = H.way[0] }
+    if (w) { if (H.d0 < 0) H.d0 = hd; if ((H.t += dt) >= 1.5) { if (H.d0 - hd < 0.5) { H.way.length = 0; w = null } H.t = 0; H.d0 = hd } }
+    return w ? { f: H.way.length > 1 || hd > 3 ? 0.7 : 0.4, r: 0, j: false, descend: false, fire: false, yaw: turn(Math.atan2(-hx, -hz)), pitch: 0, use: car?.use }
+      : { f: 0, r: 0, j: false, descend: false, fire: false, yaw: turn(H.yaw), pitch: 0, use: car?.use }
+  }
   if (!tgt && !car?.to) return { f: ai.wait || ai.pin ? 0 : 0.92, r: 0, j: false, descend: false, fire: false, yaw: ai.wander, pitch: 0, use: car?.use }
 
   const H = spec.hurl, held = H && objs.find(o => o.heldBy === b.id)
@@ -34383,6 +34409,15 @@ RealSurf realSurface() {
   s.albedo *= base * 2.4 * (0.75 + 0.5 * lh);
   #ifdef REAL_FAR
     if (vRealBlank > 0.5) s.albedo = tint * ${FAUST_PRISON.farReal.toFixed(3)};
+    if (vRealBlank > 1.5 && N.z > 0.5) {
+      float bs = vRealW.x - (vRealBlank > 2.5 ? vRealBox.x - vRealBox.z + 1.5 : vRealBox.x + vRealBox.z - 1.5), bu = abs(bs), by = vRealW.y - vRealBaseY;
+      if (bu < 1.4 && by > 1.0 && by < 12.4) {
+        float bq = by - 8.19;
+        bool bred = (bs > 0.0 ? bs * bs / 0.9604 + bq * bq / 1.5876 < 1.0 && bs * bs / 0.4356 + bq * bq / 0.8836 > 1.0 : bu < 0.98 && by > 6.93 && by < 9.45 && !(bu < 0.66 && by > 7.25 && by < 9.13))
+          || bs > -0.98 && bs < 0.98 && by > 3.28 && by < 5.8 && (bs < -0.66 || by > 5.48 || by > 4.38 && by < 4.7 && bs < 0.5);
+        s.albedo = bred ? vec3(0.6, 0.02, 0.015) : vec3(0.004); s.emit = bred ? vec3(1.0, 0.03, 0.02) * 1.6 : vec3(0.0); s.rough = 0.7;
+      }
+    }
   #endif
   if (N.y > 0.5) {
     float pud = realPuddle(vRealW.xz * 1.7 + 31.0, -0.3 * (1.0 - realWet)) * smoothstep(0.15, 0.45, realWet);
@@ -60520,10 +60555,23 @@ void dsRoomLook(vec2 q, vec2 size, uint key, vec3 N, float lit, vec3 glow, float
   w = lit > 0.5 ? rc * 0.12 : rc;
   e = lit > 0.5 ? mix(glow, vec3(0.9, 0.93, 1.0), step(0.8, dsRand(key ^ 0x3c6ef372u)) * 0.6) * rc * 1.8 : DS_NIGHT * rc * (0.8 + 0.35 * amb) * (1.0 + dsInk * 1.0);
 }
+// The gate-tower banner on a blank stand-in front half (faustBlank 2: by the box's +x end, 3: by its -x end): a black panel 2.8 m
+// wide from 1 to 12.4 m, its centre 1.5 m from that end, the D and F as glowing red blocks.
+vec3 dsBanner(vec3 wall) {
+  float su = vDsW.x - (vDsBlank > 2.5 ? vDsBox.x - vDsBox.z + 1.5 : vDsBox.x + vDsBox.z - 1.5), u = abs(su), y = vDsW.y - vDsBaseY;
+  if (u > 1.4 || y < 1.0 || y > 12.4) return wall;
+  // The D above (a straight left half, an elliptical bowl to the right), the F as a stem and two bars below, in 0.3 m strokes.
+  float dq = y - 8.19;
+  bool red = (su > 0.0 ? su * su / 0.9604 + dq * dq / 1.5876 < 1.0 && su * su / 0.4356 + dq * dq / 0.8836 > 1.0 : u < 0.98 && y > 6.93 && y < 9.45 && !(u < 0.66 && y > 7.25 && y < 9.13))
+    || su > -0.98 && su < 0.98 && y > 3.28 && y < 5.8 && (su < -0.66 || y > 5.48 || y > 4.38 && y < 4.7 && su < 0.5);
+  dsEmit = red ? ${dsLin(FAUST_PRISON.hot)} * 2.0 : vec3(0.0);
+  return red ? ${dsLin(FAUST_PRISON.hot)} : ${dsLin(FAUST_PRISON.black)};
+}
 vec3 dsFacade() {
   vec3 wall = ${dsLin(0x9b9fa5)}, N = normalize(vDsN);
   float px = max(length(fwidth(vDsW)), 1e-4), lod = smoothstep(0.07, 0.18, px), far = smoothstep(0.4, 1.0, px);
   dsEmit = vec3(0.0);
+  if (vDsBlank > 1.5 && N.z > 0.5) return dsBanner(wall);
   if (abs(N.y) > 0.5 || vDsBoxY.y <= 0.0 || vDsBlank > 0.5) return wall;
   float wyL = vDsW.y - vDsBaseY;
   float fv = fract(wyL / 4.0), band = 1.0 - smoothstep(0.035, 0.035 + px / 4.0, fv);
