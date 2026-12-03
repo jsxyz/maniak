@@ -5563,6 +5563,13 @@ function* faustEyesUploadSteps(seq) {
   if (renderer && typeof initTexturePaced === 'function') for (const t of texs) { if (seq !== faustPosterSeq) return; yield* initTexturePaced(t) }
   if (seq === faustPosterSeq) for (let i = 0; i < mats.length; i++) mats[i][1].map = texs[i]
 }
+function* faustPostersStage(style) {
+  const was = FAUST_FACE_STYLE
+  let texs
+  FAUST_FACE_STYLE = style
+  try { texs = [...FAUST_POSTER_MATS.keys()].map(faustPosterTex) } finally { FAUST_FACE_STYLE = was }
+  if (renderer && typeof initTexturePaced === 'function') for (const t of texs) yield* initTexturePaced(t)
+}
 function faustEyesRefresh(sync = false) {
   const seq = ++faustPosterSeq
   if (sync || !renderer || typeof background === 'undefined') {
@@ -20131,6 +20138,11 @@ function subwayCrowd(cell) {
   }
 }
 let subMatMemo = null
+function inGlass(shiny) {
+  const m = shiny.clone(); m.onBeforeCompile = shiny.onBeforeCompile; m.customProgramCacheKey = shiny.customProgramCacheKey
+  m.transparent = true; m.opacity = 0.3; m.depthWrite = false
+  return m
+}
 function subMats() {
   if (subMatMemo) return subMatMemo
   const base = inMaterials(), sew = faustSewMats()
@@ -20155,7 +20167,7 @@ function subMats() {
   for (const [x, y] of [[32, 32], [224, 32], [32, 224], [224, 224]]) { q.fillStyle = 'rgba(0,0,0,0.18)'; q.beginPath(); q.arc(x, y, 3, 0, 7); q.fill() }
   const conc = tex(cc); conc.wrapS = conc.wrapT = THREE.RepeatWrapping
   const atlas = tex(subAtlasPaint())
-  return subMatMemo = { matte: base[0], shiny: base[1], tile: clone(tile), atlas: clone(atlas), posters: base[2], brick: sew.brick, concrete: clone(conc), glass: (() => { const m = base[1].clone(); m.onBeforeCompile = base[1].onBeforeCompile; m.customProgramCacheKey = base[1].customProgramCacheKey; m.transparent = true; m.opacity = 0.3; m.depthWrite = false; return m })(), owned: [tile, atlas] }
+  return subMatMemo = { matte: base[0], shiny: base[1], tile: clone(tile), atlas: clone(atlas), posters: base[2], brick: sew.brick, concrete: clone(conc), glass: inGlass(base[1]), owned: [tile, atlas] }
 }
 function subAtlasPaint() {
   const K = FAUST_SUBWAY, W = TEXT.world.subway, cv = document.createElement('canvas'); cv.width = 1024; cv.height = 2048
@@ -23097,7 +23109,7 @@ const background = (() => {
     for (let ji = 0; ji < jobListTmp.length; ji++) {
       const j = jobListTmp[ji]
       if (j.stream || j.waiting || jobs.get(j.key) !== j || !(j._p >= 0)) continue
-      if (j.key === 'look' || j.key === rest) { picked ||= j; continue }
+      if (j.key === 'look' || j.key === rest || j.key === 'real-textures' && lookPending?.name === 'realistic') { picked ||= j; continue }
       if (at - j.ranAt < FAIR_MS || !(j.lastMs < FAIR_LONG_MS)) continue
       if (!best || j._p > best._p || j._p === best._p && j.ranAt < best.ranAt) best = j
     }
@@ -26985,7 +26997,7 @@ const levelWire = () => (levelGen || craters.length || lsLeft) && (lsLeft > 0 ? 
 function loadLevel(id, gen) { background.cancel('world'); worldPreparing = false; background.cancel('guest-level'); landingReady = ''; return drain(loadLevelSteps(id, gen)) }
 function* loadLevelSteps(id, gen) {
   for (const key of background.pending) if (/^(look$|warm-rest:|faust solids$|faust fields$|faust-globe\/|roads plan$|rings$|city drops$|traffic highway graph$|map plan$|outskirts drop |(?:road|roadlook|chanlook|waterlook|ring|ringin|ringin-d|city|sewer):)/.test(key)) background.cancel(key)
-  lookPending = null; lookPreparedKey = ''; warmedPrograms.clear(); warmedShadows.clear()
+  lookPending = null; lookPreparedKey = ''; lookBooted = false; warmedPrograms.clear(); warmedShadows.clear()
   clearTimeout(dsPersist.timer); dsPersist = { ...dsPersist, key: '', timer: 0 }
   levelId = clamp(id | 0, 0, LEVELS.length - 1)
   const L = LEVELS[levelId], g = L.gen && { ...L.gen, ...['city', 'faustland'].includes(L.gen.kind) && CITY_SIZES[settings.city] && { size: CITY_SIZES[settings.city] }, ...gen }
@@ -32791,6 +32803,7 @@ function interiorWarmProbe() {
   const g = new THREE.BufferGeometry(); interiorProbe = new THREE.Group(); interiorProbe.name = 'interiors'
   for (const [k, n] of [['position', 3], ['normal', 3], ['color', 3], ['inLight', 3], ['uv', 2]]) g.setAttribute(k, new THREE.Float32BufferAttribute(new Float32Array(3 * n), n))
   for (const m of inMaterials()) interiorProbe.add(new THREE.Mesh(g, m))
+  interiorProbe.add(new THREE.Mesh(g, inGlass(inMaterials()[1])))
   if (typeof faustSewMats === 'function') interiorProbe.add(new THREE.Mesh(g, faustSewMats().brick))
   const plug = new THREE.InstancedMesh(new THREE.PlaneGeometry(1, 1), new THREE.MeshBasicMaterial({ color: 0x07090c }), 1)
   plug.frustumCulled = false; interiorProbe.add(plug)
@@ -32873,7 +32886,7 @@ function warmSetup(name, target, R, normal = false, sky = false) {
     if (!normal && o.userData?.water) {
       const info = o.userData.water, on = !!WATER_LOOKS[name] || name === 'realistic' && !!WATER_WHITE[info.kind]
       const wm = on ? (WATER_WHITE[info.kind] ? (o.userData.waterWhite ||= waterMaterialFor(info.kind, info)) : waterMaterialFor(info.kind || 'lake')) : (o.userData.waterStone || o.material)
-      if (wm && wm !== o.material) { put(o, 'material', wm); if (!sky) inkPrepare({ traverse: fn => fn(o) }) }
+      if (wm && wm !== o.material) { put(o, 'material', wm); inkPrepare({ traverse: fn => fn(o) }, sky) }
     }
     if (normal) { put(o, 'material', o.userData.normalMaterial || inkPost?.normalMaterial || (inkWarmNormal ||= new THREE.MeshNormalMaterial({ toneMapped: false }))); if (o.userData.normalMaterial) put(scene, 'fog', null) }
     else if (name === 'realistic' && R?.env) {
@@ -32887,7 +32900,7 @@ function warmSetup(name, target, R, normal = false, sky = false) {
           if (m === R.mats.ornament && o.userData.feat && o.geometry?.attributes.position && !o.geometry.attributes.faustLayer)
             o.geometry.setAttribute('faustLayer', new THREE.BufferAttribute(new Float32Array(o.geometry.attributes.position.count).fill(-2), 1))
           put(o, 'material', m)
-          if (!sky) inkPrepare({ traverse: fn => fn(o) })
+          inkPrepare({ traverse: fn => fn(o) }, sky)
         }
       }
       put(realFx.night, 'value', 1)
@@ -33048,21 +33061,24 @@ function* warmSceneSteps(name, roots = null) {
   }
 }
 const FIRST_DRAW = { layer: 31, frameMs: 3 }
+const firstDrawn = Object.assign(new Set(), { tags: new Map() })
 function* lookFirstDrawSteps(name) {
   const R = realState, target = name === 'realistic' ? R?.t?.hdr || null : name === 'ink' ? inkPost?.target || null : null
   if (renderHeadless || !renderer || !camera || !rawRender || !target || softGL()) return
   background.mark('first draws ' + name)
   const passes = [[target, false]]
   if (name === 'ink' && inkPost?.separateNormals && inkPost.normalTarget) passes.push([inkPost.normalTarget, true])
-  const seen = new Set(), list = []
+  const seen = new Set(), list = [], R0 = realState, tag = name + '|' + passes.map(p => p[0].texture?.uuid).join(',') + '|' + graphics.lost + '|' + renderer.toneMapping + '|' + (scene.fog ? scene.fog.isFogExp2 ? 'e' : 'f' : '0') + '|' + renderer.shadowMap.enabled + '|' + sceneLights(scene).length + '|'
+  if (firstDrawn.tags.get(name) !== tag) { for (const k of firstDrawn) if (k.startsWith(name + '|')) firstDrawn.delete(k); firstDrawn.tags.set(name, tag) }
   scene.traverseVisible(o => {
     if (!o.isMesh || !o.material || Array.isArray(o.material)) return
     const g = o.geometry, key = o.material.uuid + '/' + [o.type, !!o.isInstancedMesh, !!o.instanceColor, o.receiveShadow, g?.attributes.color?.itemSize, !!g?.attributes.skinIndex, g?.morphAttributes.position?.length || 0, !!g?.attributes.tangent, !!g?.attributes.uv, !!g?.attributes.uv1, !!g?.attributes.normal, o.fxKind || '', o.fxSolid ? 1 : 0].join('/')
-    if (!seen.has(key)) { seen.add(key); list.push(o) }
+    const sw = name === 'realistic' ? R0?.swaps?.get(o.material) : null, vkey = key + '/v' + o.material.version + '/' + (sw && sw !== 'beam' ? sw.uuid + ':' + sw.version : '')
+    if (!seen.has(key) && !firstDrawn.has(tag + vkey)) { seen.add(key); list.push([o, vkey]) }
   })
   const gl = renderer.getContext(), L = FIRST_DRAW.layer, box = new THREE.Vector4()
   let t0 = realNow()
-  for (const o of list) {
+  for (const [o, key] of list) {
     if (!o.parent || !o.visible || !o.material) continue
     while (graphics.state === 'lost' || gl.isContextLost()) yield 'frame'
     const lights = sceneLights(scene).filter(l => l.layers.test(camera.layers))
@@ -33083,6 +33099,7 @@ function* lookFirstDrawSteps(name) {
         tg.scissorTest = cut; tg.scissor.copy(box); undo()
       }
     }
+    firstDrawn.add(tag + key)
     if (realNow() - t0 > FIRST_DRAW.frameMs) { yield 'frame'; t0 = realNow() }
   }
 }
@@ -33213,6 +33230,18 @@ function* compileStep() {
   next('done')
   } finally { clearInterval(ticker) }
 }
+function lookVisibleRoots() {
+  const vis = []
+  scene.traverseVisible(o => { if (o !== scene && o.material) vis.push(o) })
+  const pools = [pickPool, tracerPool, boxPool, orbPool, slashPool, whipPool, ringPool, wordPool, struckPool, effectPool, glowPool].flat().filter(o => o?.isObject3D)
+  return [{ name: 'visible', userData: {}, children: vis }, { name: 'fx pools', userData: {}, children: pools }, fxWarmed, faustState?.skyScene, faustState?.skyOccluder, interiorWarmProbe(), rigWarmProbe(), ...(periodFleet?.warmRoots || []), ...(mcWarmProbes || []), slBabyWarmProbe || slBabyKit?.pool?.[0]?.o, slKit?.root].filter(Boolean)
+}
+function lookRestStart(name) {
+  background.run('look-rest:' + name, function* () {
+    yield* warmSceneSteps(name)
+    yield* lookFirstDrawSteps(name)
+  }, { gpu: true, priority: 0, valid: () => activeLook === name && settings.look === name }).catch(e => frameFailed('look rest', e))
+}
 function requestLook(name) {
   const key = lookKey(name)
   if (lookPending && lookPending.key !== key) { background.cancel('look'); lookPending = null }
@@ -33231,18 +33260,22 @@ function requestLook(name) {
       else if (name === 'ink') yield* inkPrepSteps(w, h)
       if (name === 'ink' && inkPost) yield* inkPostDrawOnce()
       else if (name === 'realistic' && realState?.t) yield* realPostDrawOnce()
-      const faceStyle = name === 'ink' || name === 'realistic' ? name : 'plain'
-      if (faceStyle !== FAUST_FACE_STYLE) { FAUST_FACE_STYLE = faceStyle; yield* faustEyesUploadSteps(++faustPosterSeq) }
-      yield* warmSceneSteps(name)
+      const faceStyle = name === 'ink' || name === 'realistic' ? name : 'plain', boot = !lookBooted
+      if (faceStyle !== FAUST_FACE_STYLE) yield* faustPostersStage(faceStyle)
+      yield* warmSceneSteps(name, boot ? null : lookVisibleRoots())
       if (lookPending !== pending || lookKey(name) !== key) return
+      yield* lookFirstDrawSteps(name)
+      if (lookPending !== pending || lookKey(name) !== key) return
+      yield* warmSceneSteps(name, lookVisibleRoots())
       yield* lookFirstDrawSteps(name)
       if (lookPending !== pending || lookKey(name) !== key) return
       const previous = activeLook
       activeLook = name; inkUniforms.inkEnabled.value = name === 'ink'
-      lookPreparedKey = key; lookPending = null; success = true
+      lookPreparedKey = key; lookPending = null; success = true; lookBooted = true
       if (previous !== name) { if (previous === 'realistic') realTeardown(true); else LOOKS[previous]?.teardown?.(renderer, scene) }
       if (pending.told && phase === 'playing') sysMsg('§7The ' + LOOKS[name].label + ' look is ready.', 'b')
       applySettings()
+      if (!boot) lookRestStart(name)
     } finally {
       if (!success && activeLook !== name) {
         if (name === 'realistic') realTeardown()
@@ -33256,7 +33289,7 @@ function requestLook(name) {
 
 const inkUniforms = { inkScreenLines: { value: false }, inkWriteNormals: { value: false }, inkEnabled: { value: false }, inkExtent: { value: 960 }, inkDark: { value: new THREE.Vector4(0.0003, 0.024, 0.08, 0.26) } }
 const inkPatched = new WeakSet()
-let activeLook = null, inkPost = null
+let activeLook = null, inkPost = null, lookBooted = false
 const lookStats = { look: 'plain', passes: 0, calls: 0, triangles: 0, targetBytes: 0 }
 function applyLook() {
   const name = Object.hasOwn(LOOKS, settings.look) ? settings.look : LOOK_DEFAULT
@@ -35725,8 +35758,44 @@ function realArrays(pairs, size) {
     generateMipmaps: true, minFilter: THREE.LinearMipmapLinearFilter, magFilter: THREE.LinearFilter,
     anisotropy: Math.min(8, renderer.capabilities.getMaxAnisotropy()), needsUpdate: true }))
 }
+const realLayerWorker = { w: null, dead: false, n: 0, wait: new Map(), timeoutMs: 10000 }
+function realLayerWorkerDown() {
+  const W = realLayerWorker
+  W.dead = true
+  try { W.w?.terminate() } catch (e) {}
+  W.w = null
+  for (const settle of W.wait.values()) settle(null)
+  W.wait.clear()
+}
+function realLayerPixels(blob, size) {
+  const W = realLayerWorker
+  if (W.dead) return null
+  if (!W.w) {
+    if (typeof OffscreenCanvas === 'undefined' || typeof Worker === 'undefined') { W.dead = true; return null }
+    try {
+      W.w = new Worker(URL.createObjectURL(new Blob([`onmessage = async e => {
+  const { id, blob, size } = e.data
+  try {
+    const bitmap = await createImageBitmap(blob, { premultiplyAlpha: 'none', colorSpaceConversion: 'none' })
+    const cv = new OffscreenCanvas(size, size), g = cv.getContext('2d', { willReadFrequently: true })
+    g.drawImage(bitmap, 0, 0, size, size); bitmap.close()
+    const d = g.getImageData(0, 0, size, size).data.buffer
+    postMessage({ id, d }, [d])
+  } catch (err) { postMessage({ id, error: String(err) }) }
+}`], { type: 'text/javascript' })))
+      W.w.onmessage = e => { const settle = W.wait.get(e.data?.id); W.wait.delete(e.data?.id); settle?.(e.data.error ? null : e.data.d) }
+      W.w.onerror = W.w.onmessageerror = () => realLayerWorkerDown()
+    } catch (e) { realLayerWorkerDown(); return null }
+  }
+  const id = ++W.n
+  return new Promise(resolve => {
+    const timer = setTimeout(() => { if (W.wait.has(id)) realLayerWorkerDown() }, W.timeoutMs)
+    W.wait.set(id, d => { clearTimeout(timer); resolve(d) })
+    try { W.w.postMessage({ id, blob, size }) } catch (e) { W.wait.delete(id); clearTimeout(timer); resolve(null) }
+  })
+}
 function realLoadTextures(size) {
-  return Promise.all(REAL_LAYERS.map(k => Promise.all(REAL_FILES[k].map(realBitmap)))).then(pairs => new Promise((resolve, reject) => {
+  return Promise.all(REAL_LAYERS.map(k => Promise.all(REAL_FILES[k].map(f => realFetch(f).then(r => r.blob()))))).then(pairs => new Promise((resolve, reject) => {
     background.run('real-textures', function* () {
       const cv = document.createElement('canvas'); cv.width = cv.height = size
       const g = cv.getContext('2d', { willReadFrequently: true }), arrays = []
@@ -35739,9 +35808,12 @@ function realLoadTextures(size) {
             anisotropy: Math.min(8, renderer.capabilities.getMaxAnisotropy()) })
           arrays.push(texture)
           for (let layer = 0; layer < pairs.length; layer++) {
-            const src = pairs[layer][channel]
-            g.clearRect(0, 0, size, size); g.drawImage(src, 0, 0, size, size)
-            data.set(g.getImageData(0, 0, size, size).data, layer * size * size * 4); src.close()
+            const src = pairs[layer][channel], off = realLayerPixels(src, size), px = off ? yield off : null
+            if (px) data.set(new Uint8Array(px), layer * size * size * 4)
+            else {
+              const bm = yield createImageBitmap(src, { premultiplyAlpha: 'none', colorSpaceConversion: 'none' })
+              try { g.clearRect(0, 0, size, size); g.drawImage(bm, 0, 0, size, size); data.set(g.getImageData(0, 0, size, size).data, layer * size * size * 4) } finally { bm.close() }
+            }
             yield 'frame'
 
           }
@@ -35749,7 +35821,6 @@ function realLoadTextures(size) {
         for (const texture of arrays) yield* uploadArray(texture)
         resolve(arrays)
       } catch (e) { arrays.forEach(t => t.dispose()); reject(e) }
-      finally { pairs.flat().forEach(b => b.close()) }
     }, { gpu: true, priority: () => startingGame ? 2 : 0.5 }).catch(reject)
   }))
 }
@@ -36546,7 +36617,12 @@ function compileForContext(root, cam, target) {
       try {
         while (toReflect.length) {
           const prog = toReflect.shift()
-          if (prog?.program) { prog.getUniforms(); prog.getAttributes() }
+          if (prog?.program) {
+            const r0 = realNow()
+            prog.getUniforms(); prog.getAttributes()
+            const ms = realNow() - r0
+            if (ms >= 50) background.noteProgram('reflect ' + (prog.name || String(prog.cacheKey).split(',')[0] || '?') + ' ' + Math.round(ms) + ' ms')
+          }
           if (realNow() - rt0 >= (playing ? 1.5 : 2)) break
         }
       } catch (e) { if (!gl.isContextLost()) { reject(e); return } }
@@ -58220,8 +58296,10 @@ function* slKitSteps([anims, street, ...rest]) {
   kit.acc = slBuildAccMeshes(root)
   still(root); skipStill(root)
   inkPrepare(root)
+  root.traverse(o => { if (o.isInstancedMesh && !o.instanceColor) o.instanceColor = new THREE.InstancedBufferAttribute(new Float32Array(o.instanceMatrix.count * 3).fill(1), 3) })
   yield* uploadTextures(root)
   yield* warmSceneSteps(activeLook || 'plain', [root])
+  if (lookPending?.name && lookPending.name !== (activeLook || 'plain')) yield* warmSceneSteps(lookPending.name, [root])
   scene.add(root); slKit = kit; slBabyLoad()
 }
 const SL_STRIP = { period: 150, at: [0.22, 0.5, 0.78], sets: [[0.2, 1.45, 1.0], [1.5, 1.2, 0.25], [1.5, 1.45, 1.55], [0.25, 0.5, 1.5], [1.5, 0.4, 0.4], [0.2, 1.45, 1.55]] }
