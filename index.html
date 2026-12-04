@@ -23183,13 +23183,22 @@ const background = (() => {
   let scheduled = false, order = 0, current = null, gpuPause = false, fairTurn = false, fairSkip = false, fairLeft = Infinity
   const FAIR_MS = 1500, FAIR_LONG_MS = 8, FAIR_SLOW_MS = 10 * FAIR_MS, FAIR_BUDGET_MS = 1, FAIR_GATE_STEPS = 24, FAIR_CLOSE_MS = 16
   const kindFirst = new Map()
+  let lookTurned = false
+  function lookTurn(skip) {
+    const name = lookPending?.name
+    for (const k of ['look', name === 'realistic' ? 'real-textures' : '']) {
+      const j = k && jobs.get(k)
+      if (j && !j.waiting && !skip?.has(j) && alive(j) && !(j.gpu && (gpuPause || graphics.state === 'lost' || renderer?.getContext().isContextLost()))) return j
+    }
+    return null
+  }
   function starved(at) {
     let best = null, picked = null, bestTier = 0, bestScore = 0
     const rest = lookPending?.name ? 'warm-rest:' + lookPending.name : ''
     for (let ji = 0; ji < jobListTmp.length; ji++) {
       const j = jobListTmp[ji]
       if (j.stream && j._p > 0 || j.waiting || jobs.get(j.key) !== j || !(j._p >= 0)) continue
-      if (j.key === 'look' || j.key === rest || j.key === 'real-textures' && lookPending?.name === 'realistic') { if (!fairSkip) picked ||= j; continue }
+      if (j.key === 'look' || j.key === rest || j.key === 'real-textures' && lookPending?.name === 'realistic') { if (!fairSkip && !(lookTurned && j.key !== rest)) picked ||= j; continue }
       const slow = !(j.lastMs < FAIR_LONG_MS)
       const d = j.near ? j.near() : -1, close = d >= 0 && d <= j.cell
       if (at - j.ranAt < (slow && !(close && fairLeft === Infinity && (j.lastMs ?? kindFirst.get(j.kind ??= j.key.split(/[: ]/, 1)[0])) < FAIR_CLOSE_MS) ? FAIR_SLOW_MS : FAIR_MS)) continue
@@ -23243,6 +23252,8 @@ const background = (() => {
     else if (!rest) gateHeld = 0
     gpuPause = rest || gated
     const fair = !rush && !hostLoading && !hidden && livePlay() && fairTurn && (lastFr?.js || 0) >= 11
+    let lookOpen = !rush && !hostLoading && !hidden && livePlay() && !!lookPending
+    lookTurned = lookOpen
     if (!fair) fairTurn = true
     try {
       let extraCap = 0, maxRunP = -Infinity, fairOpen = fair, fairMs = 0, fairN = 0
@@ -23254,19 +23265,22 @@ const background = (() => {
       }
       const urgent = maxRunP >= 0.16
       const cap = hostLoading ? 4 : rush ? 30 : hidden ? 50 : slow ? 10 : (play && !urgent) ? ((lastFr?.js || 0) >= 11 ? 0.7 : Math.min(1.6, Math.max(0.7, (deadline?.timeRemaining() || 2) * 0.5))) : Math.min(4, Math.max(urgent ? 2 : 1, deadline?.timeRemaining() || 4))
-      while (realNow() - start < Math.max(cap, extraCap) || !steps || fairOpen) {
+      while (realNow() - start < Math.max(cap, extraCap) || !steps || fairOpen || lookOpen) {
         if (jobListTmp.length !== jobs.size) { jobListTmp.length = 0; for (const j of jobs.values()) jobListTmp.push(j) }
         jobListTmp.sort((a, b) => (b._p ??= prio(b)) - (a._p ??= prio(a)) || a.order - b.order)
         fairSkip = fairN > 0; fairLeft = fairN > 0 ? FAIR_BUDGET_MS - fairMs : Infinity
-        let next = fairOpen ? starved(realNow()) : null
-        if (!next && fairOpen) { fairOpen = false; if (steps && realNow() - start >= Math.max(cap, extraCap)) break }
-        const fairPick = !!next
+        let next = null, lookPick = false
+        if (lookOpen && steps && !fairOpen && realNow() - start >= Math.max(cap, extraCap)) { lookOpen = false; next = lookTurn(deferred); if (!next) break; lookPick = true }
+        if (!lookPick) next = fairOpen ? starved(realNow()) : null
+        if (!lookPick && !next && fairOpen) { fairOpen = false; if (steps && realNow() - start >= Math.max(cap, extraCap)) { if (lookOpen) continue; break } }
+        const fairPick = !!next && !lookPick
         if (!next) for (let ji = 0; ji < jobListTmp.length; ji++) {
           const j = jobListTmp[ji]
           if (jobs.get(j.key) !== j) continue
           if (!alive(j)) { finish(j, false); continue }
           if (!j.waiting && !deferred.has(j) && !(j.gpu && (gpuPause || graphics.state === 'lost' || renderer?.getContext().isContextLost()))) { next = j; break }
         }
+        if (!next && lookOpen) { lookOpen = false; next = lookTurn(deferred); lookPick = !!next }
         if (!next) break
         if (next.cap > extraCap && !hostLoading && !slow) extraCap = next.cap
         const j = next, t = realNow(), progs0 = renderer?.info.programs?.length || 0; current = j; j.n = (j.n || 0) + 1
