@@ -39624,7 +39624,8 @@ function rigAnimate(a, want, dt, t) {
   else if (want === 'crouch') { name = K.crouch; fade = 0.12 }
   else if (want === 'crouchRun' && !M.chargeGait) { name = K.crouchRun; rate = clamp(v / (M.pace.crouch * H), 0.6, 1.6) }
   else if (airborne) {
-    name = t - (R.charged ?? -Infinity) < 2500 ? K.leap : K.jump && want === 2 && R.name !== K.fall ? K.jump : K.fall
+    const rising = want === 2 || a.moveState === 2 && a.airVy > 0.6
+    name = t - (R.charged ?? -Infinity) < 2500 ? K.leap : K.jump && rising ? K.jump : K.fall
     once = name === K.jump; fade = name === K.jump ? 0.08 : fade
   }
   else if (M.boxGuard && R.lod < 2 && v < BOX_STEP.max * (R.name === K.idle ? 1 : 0.85)) name = K.idle
@@ -51273,19 +51274,19 @@ function weakenNear(list) {
 }
 
 const RAM_STEP = 2, RAM_GAP = 0.2
-const RAM_THROW = { clear: 0.5, up: 0.45, shove: 0.3, down: 9, hop: [1, 0.15, 4], stagger: 0.45, slow: 6, nose: 1.6, lane: 1.5, fwd: 1.03, lead: 1.12, clearT: 0.15, lateral: 0.5 }
+const RAM_THROW = { clear: 0.5, up: 0.45, shove: 0.3, down: 9, hop: [1, 0.15, 4], stagger: 0.45, slow: 6, nose: 1.6, lane: 1.5, fwd: 1.03, lead: 1.12, clearT: 0.15, lateral: 0.5, stagHold: 0.4 }
 function ramKnock(o, c, v, dx, dz, d, into) {
   const T = RAM_THROW, vs = Math.hypot(v.x(), v.z()), hx = vs > 0.5 ? v.x() / vs : dx / d, hz = vs > 0.5 ? v.z() / vs : dz / d
   const off = dz * hx - dx * hz, sg = off < 0 ? -1 : 1, hw = Math.max(...o.V.wheels.at.map(w => Math.abs(w[0]))) + T.clear + (c.r || 0.4)
-  const need = Math.max(0, hw - Math.abs(off)), f = vs * T.fwd, H = T.hop, hop = Math.min(clamp(H[0] + H[1] * vs, H[0], H[2]), Math.sqrt(Math.max(0, (T.lead * vs) ** 2 - f * f)))
+  const lvl = vs >= T.down || into >= (rowOf(c)?.poise ? 11 : 7) ? 2 : 1
+  const need = Math.max(0, hw - Math.abs(off)), f = vs * T.fwd, H = T.hop, hop = lvl === 1 ? 0 : Math.min(clamp(H[0] + H[1] * vs, H[0], H[2]), Math.sqrt(Math.max(0, (T.lead * vs) ** 2 - f * f)))
   const room = Math.sqrt(Math.max(0, (T.lead * vs) ** 2 - f * f - hop * hop))
   const s = need > 0 ? Math.min(need / T.clearT, Math.max(T.lateral, room)) : 0
   const kx = hx * f - hz * sg * s, kz = hz * f + hx * sg * s, km = Math.hypot(kx, kz) || 1
-  const lvl = vs >= T.down || into >= (rowOf(c)?.poise ? 11 : 7) ? 2 : 1
   knockChar(c, kx / km, lvl === 2 ? T.up : T.shove, kz / km, km, lvl)
   c.knUp = Math.min(Math.max(c.knUp || 0, hop), Math.sqrt(Math.max(0, (T.lead * Math.max(vs, 1)) ** 2 - km * km)))
   if (lvl === 1) c.stagT = Math.max(c.stagT || 0, 2 * c.knUp / -GRAV + T.stagger)
-  c.knHold = s > 0 ? need / s : 0; c.knHoldX = c.knx; c.knHoldZ = c.knz; c.knRam = [hx, hz, f, -hz * sg, hx * sg, s]; c.ramFlung = ramClock
+  c.knHold = s > 0 ? Math.min(need / s, lvl === 1 ? T.stagHold : Infinity) : 0; c.knHoldX = c.knx; c.knHoldZ = c.knz; c.knRam = [hx, hz, f, -hz * sg, hx * sg, s]; c.ramFlung = ramClock
 }
 function ramAhead(o, c) {
   const f = rotq(o.q, [0, 0, -1]), dx = c.x - o.x, dz = c.z - o.z, W = o.V.wheels.at, T = RAM_THROW
@@ -55946,6 +55947,7 @@ function slLotBody(lot) {
   const pier = lot.district !== 'industrial' && lot.district !== 'tenement', s = pier ? 1.13 : 0.25, f = pier ? 1.3 : 0.5
   return [lot.x - lot.w - s, lot.z - lot.d - s, lot.x + lot.w + s, lot.z + lot.d + f]
 }
+const slPierBox = b => !b.slim && !b.rail && b.cy - b.ey < 0.3 && b.cy + b.ey > 6 && Math.max(b.ex, b.ez) <= 1.2
 const slRectGap = (a, b) => { const x = Math.max(0, b[0] - a[2], a[0] - b[2]), z = Math.max(0, b[1] - a[3], a[1] - b[3]); return Math.sqrt(x * x + z * z) }
 const slPointGap = (x, z, b) => { const dx = Math.max(0, b[0] - x, x - b[2]), dz = Math.max(0, b[1] - z, z - b[3]); return Math.sqrt(dx * dx + dz * dz) }
 function slSegBox(ax, az, bx, bz, r, pad) {
@@ -55970,7 +55972,8 @@ function slNear(ci, cj) {
     if (i < 0 || j < 0 || i >= S || j >= S) continue
     const P = slPlan(i, j), X = (i - S / 2) * 96, Z = (j - S / 2) * 96
     for (const l of P.lots) bodies.push(slLotBody(l))
-    for (const b of P.boxes) if ((b.slim || b.rail === 'pylon') && b.cy + b.ey > 0.15 && b.cy - b.ey < 2.2) {
+    for (const b of P.boxes) if (slPierBox(b)) { const r = [b.cx - b.ex, b.cz - b.ez, b.cx + b.ex, b.cz + b.ez]; posts.push(r); solids.push(r) }
+    else if ((b.slim || b.rail === 'pylon') && b.cy + b.ey > 0.15 && b.cy - b.ey < 2.2) {
       if (b.slim && b.ex < 0.3) post(b.cx, b.cz, b.ex)
       else solids.push([b.cx - b.ex, b.cz - b.ez, b.cx + b.ex, b.cz + b.ez])
     }
@@ -56150,8 +56153,11 @@ function slCell(ci, cj) {
   const P = slPlan(ci, cj), S = st.S, gx = ci - S / 2, gz = cj - S / 2, X = gx * 96, Z = gz * 96, seed = st.seed
   const q = 1, rng = genRng(slHash(seed, gx, gz, 26)), q_ = () => q
   cell = { key, ci, cj, X, Z, agents: [], flocks: [], used: performance.now(), rings: [], dist: P.plaza ? 'plaza' : P.diagonal ? 'diag' : P.district }
-  const lots = P.lots, rings = lots.map(l => [slLotRing(l), slLotBody(l), !!l.alley]).filter(([r]) => !P.diagonal || P.net || r[3] - r[0] - 384 < -21.2 || r[1] - r[2] - 384 > 21.2)
+  const lots = P.lots, rings = lots.map(l => [slLotRing(l), slLotBody(l), !!l.alley]).filter(([r]) => slRingKeep(P, r))
   const near = slNear(ci, cj)
+  cell.lots = []
+  for (let i = ci - 1; i <= ci + 1; i++) for (let j = cj - 1; j <= cj + 1; j++) if (i >= 0 && j >= 0 && i < S && j < S)
+    for (const b of slLotBodies(slPlan(i, j))) if (b[2] > X - 16 && b[0] < X + 112 && b[3] > Z - 16 && b[1] < Z + 112) cell.lots.push(b)
   cell.rings = rings.map(([r, body, alley]) => {
     const posts = near.posts.filter(p => p[0] < r[2] + 4 && p[2] > r[0] - 4 && p[1] < r[3] + 4 && p[3] > r[1] - 4)
     const solids = near.solids.filter(p => p[0] < r[2] + 4 && p[2] > r[0] - 4 && p[1] < r[3] + 4 && p[3] > r[1] - 4)
@@ -59382,7 +59388,7 @@ function slSolidsOf(ci, cj) {
     if (ch) for (const r of ch.recs.values()) if (r.kind === 21 && r.p?.f?.k !== 'tree') (goneFeat ||= []).push(...(r.p.s?.boxes || []))
   }
   for (const b of boxes) {
-    if (!(b.slim || b.rail === 'pylon') || b.cy + b.ey <= 0.15 || b.cy - b.ey >= 2.2) continue
+    if (!slPierBox(b) && (!(b.slim || b.rail === 'pylon') || b.cy + b.ey <= 0.15 || b.cy - b.ey >= 2.2)) continue
     if (goneFeat && goneFeat.some(q => Math.abs(b.cx - q.cx) < 1e-4 && Math.abs(b.cz - q.cz) < 1e-4 && Math.abs(b.ex - q.ex) < 1e-4)) continue
     L.push([b.cx - b.ex, b.cz - b.ez, b.cx + b.ex, b.cz + b.ez])
   }
@@ -59588,7 +59594,7 @@ function slColFree(x, z, r0, bx, bz, rects, lo, py = 0, skipId = -1) {
 function slCellFree(cell, x, z, kerbOk, bodyTight, elev) {
   if (elev) return elev.some(r => x >= r[0] && x <= r[2] && z >= r[1] && z <= r[3])
   if (!cell?.rings) return true
-  if (bodyTight ? cell.rings.some(g => slInside(g.body, x, z, 0.05)) : slInBody(cell, x, z)) return false
+  if (bodyTight ? (cell.lots ? cell.lots.some(b => slInside(b, x, z, 0.05)) : cell.rings.some(g => slInside(g.body, x, z, 0.05))) : slInBody(cell, x, z)) return false
   return kerbOk || !slKerbHit(cell, x, z)
 }
 function slColOut(x, z, r0, bx, bz, rects, cell, kerbOk, lo, out, bodyTight, py = 0, skipId = -1, elev = null) {
@@ -59617,9 +59623,16 @@ function slBlockNormal(cell, x, z, out, elev = null) {
     return best < 1e9
   }
   let best = 1e9
-  if (cell?.rings) for (const g of cell.rings) {
-    const b = g.body, pad = SL_CLEAR.r
+  if (cell?.lots) for (const b of cell.lots) {
+    const pad = SL_CLEAR.r
     if (x > b[0] - pad && x < b[2] + pad && z > b[1] - pad && z < b[3] + pad) {
+      const l = x - (b[0] - pad), r = b[2] + pad - x, t = z - (b[1] - pad), u = b[3] + pad - z, m = Math.min(l, r, t, u)
+      if (m < best) { best = m; if (m === l) { out[0] = -1; out[1] = 0 } else if (m === r) { out[0] = 1; out[1] = 0 } else if (m === t) { out[0] = 0; out[1] = -1 } else { out[0] = 0; out[1] = 1 } }
+    }
+  }
+  if (cell?.rings) for (const g of cell.rings) {
+    const b = cell.lots ? null : g.body, pad = SL_CLEAR.r
+    if (b && x > b[0] - pad && x < b[2] + pad && z > b[1] - pad && z < b[3] + pad) {
       const l = x - (b[0] - pad), r = b[2] + pad - x, t = z - (b[1] - pad), u = b[3] + pad - z, m = Math.min(l, r, t, u)
       if (m < best) { best = m; if (m === l) { out[0] = -1; out[1] = 0 } else if (m === r) { out[0] = 1; out[1] = 0 } else if (m === t) { out[0] = 0; out[1] = -1 } else { out[0] = 0; out[1] = 1 } }
     }
@@ -59934,7 +59947,12 @@ function slPushers(obl, dt, near, R) {
   return P
 }
 function slKerbHit(cell, x, z) { for (const g of cell.rings) for (const k of g.kerbs || []) if (x > k[0] && x < k[2] && z > k[1] && z < k[3]) return true; return false }
-function slInBody(cell, x, z) { for (const g of cell.rings) if (slInside(g.body, x, z, SL_CLEAR.r)) return true; return false }
+const slRingKeep = (P, r) => !P.diagonal || P.net || r[3] - r[0] - 384 < -21.2 || r[1] - r[2] - 384 > 21.2
+function slLotBodies(P) { return P._slBodies ||= P.lots.map(l => [slLotRing(l), slLotBody(l)]).filter(([r]) => slRingKeep(P, r)).map(q => q[1]) }
+function slInBody(cell, x, z) {
+  if (cell.lots) { for (const b of cell.lots) if (slInside(b, x, z, SL_CLEAR.r)) return true; return false }
+  for (const g of cell.rings) if (slInside(g.body, x, z, SL_CLEAR.r)) return true; return false
+}
 function slNudgeFade(map, id, n, p, step) {
   if (!n) return null
   const e = Math.hypot(n.x, n.z)
@@ -72555,7 +72573,7 @@ function draw(dt, t) {
   avatars.get(myId).netOx = avatars.get(myId).netOy = avatars.get(myId).netOz = 0
   meMesh.position.set(meD.x, meD.y, meD.z)
   const myHold = holdOf(myId, me) || me.ceil && 'ceiling'
-  avatars.get(myId).moveState = me.winIn ? 5 : me.mantle || me.mantleFall ? 4 : smashDiving(me) ? 3 : me.leap ? 2 : me.springT > SPRING_TAP ? 1 : 0; avatars.get(myId).moveCharge = clamp(((me.springT || 0) - SPRING_TAP) / (1.15 - SPRING_TAP), 0, 1)
+  avatars.get(myId).moveState = me.winIn ? 5 : me.mantle || me.mantleFall ? 4 : smashDiving(me) ? 3 : me.leap ? 2 : me.springT > SPRING_TAP ? 1 : 0; avatars.get(myId).moveCharge = clamp(((me.springT || 0) - SPRING_TAP) / (1.15 - SPRING_TAP), 0, 1); avatars.get(myId).airVy = me.vy || 0
   avatars.get(myId).chainState = isHost ? chainPack(me) : me.chainNet; avatars.get(myId).hayAge = !isHost && me.pAge > 0 ? me.pAge : me.hayAge || 0; avatars.get(myId).kdT = me.kdT || 0; avatars.get(myId).stagT = me.stagT || 0
   const myTicks = tickSamples.get(myId) || []
   meMesh.rotation.y = GAME.view.faceYaw(myId, me, animOf(me), fpView, t, dt, input.fire || input.alt, myTicks)
@@ -72588,7 +72606,7 @@ function draw(dt, t) {
     background.acc('ceil')
     const hold = holdOf(o.id, o) || o.ceil && 'ceiling'
     avatars.get(o.id).netOx = o.ox || 0; avatars.get(o.id).netOy = o.oy || 0; avatars.get(o.id).netOz = o.oz || 0
-    avatars.get(o.id).moveState = o.move; avatars.get(o.id).moveCharge = clamp(((o.springT || 0) - SPRING_TAP) / (1.15 - SPRING_TAP), 0, 1); avatars.get(o.id).chainState = o.chainNet; avatars.get(o.id).hayAge = o.hayAge || 0; avatars.get(o.id).kdT = o.kdT || 0; avatars.get(o.id).stagT = o.stagT || 0
+    avatars.get(o.id).moveState = o.move; avatars.get(o.id).airVy = o.vy || 0; avatars.get(o.id).moveCharge = clamp(((o.springT || 0) - SPRING_TAP) / (1.15 - SPRING_TAP), 0, 1); avatars.get(o.id).chainState = o.chainNet; avatars.get(o.id).hayAge = o.hayAge || 0; avatars.get(o.id).kdT = o.kdT || 0; avatars.get(o.id).stagT = o.stagT || 0
     const ticks = isHost ? tickSamples.get(o.id) || [] : undefined
     m.rotation.y = GAME.view.faceYaw(o.id, o, o.anim || 0, false, t, dt, false, ticks)
     const rpo = rappelYaw(o.chainNet)
