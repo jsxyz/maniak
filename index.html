@@ -14453,6 +14453,7 @@ function faustDrop(c) {
     grown.delete(c.key)
   }
   if (c.visual) { scarChunkDrop(c); worldGroup.remove(c.visual); c.visual.traverse(n => n.geometry?.dispose()); faustSkyCell(c, true) }
+  faustGroundFirstOff(c)
   faustState.chunks.delete(c.key); faustState.stats.dropped++
 }
 function faustDropQueue(F) {
@@ -14475,6 +14476,7 @@ function faustNearPriority(c, viewPoint, spawnPoint) {
 }
 let faustCellAddedAt = -1
 function faustPumpVisuals(F) {
+  faustGroundFirst(F)
   if (!F?.materials || !F.selection?.visuals.length) return
   const jobs = F.cityJobs ||= new Set(), rush = (typeof startingGame !== 'undefined' && startingGame) || landingBusy() || renderHeadless
   const vp = F.viewPoint || [0, 0, 0], sp = F.spawnPoint || null, vis = F.selection.visuals
@@ -14526,6 +14528,7 @@ function faustStream(points, viewPoint) {
       else {
         c.dropQueued = false
         if (c.visual && !drawn.has(c.key)) { scarChunkDrop(c); worldGroup.remove(c.visual); c.visual.traverse(n => n.geometry?.dispose()); c.visual = null; faustSkyCell(c, true) }
+        if (!drawn.has(c.key)) faustGroundFirstOff(c)
       }
     }
     faustDropQueue(F)
@@ -16742,12 +16745,7 @@ function faustStreetDraw(g, P) {
   return out
 }
 
-function* faustVisualSteps(c) {
-  const cones = { p: [], c: [] }
-  let prisonB = null
-  for (let w = 0, t0 = performance.now(); FAUST_FACES.promise && !FAUST_FACES.settled && w < 600 && performance.now() - t0 < 1500; w++) yield 'frame'
-  c.signFace = !!FAUST_FACES.set
-  const decoLots = [], glassLots = [], gothicLots = [], facade = faustBatchY(faustBatch(4096)), ornament = faustBatchY(faustBatch(98304)), { plan: P } = c, X = c.ci * 96 - ARENA, Z = c.cj * 96 - ARENA
+function faustCellGround(ornament, P, X, Z) {
   faustSubwayCellCut(ornament, X, Z)
   if (P.chan) faustChanCellLook(ornament, P.chan.axis, X, Z, P.net ? P.diag : P.diagonal)
   else if (P.elevated) {
@@ -16778,6 +16776,41 @@ function* faustVisualSteps(c) {
     for (let a = 16; a <= 80; a += 12) b(a, offset + side * 0.2, 2.4, 0.06, 0xb4a77d)
     for (let a = 2; a < 10; a += 2) b(a + 10, offset + side * 4.6, 0.55, 3, 0xadb0ad)
   }
+}
+function faustGroundFirstOff(c) { const g = c.groundFirst; if (!g) return; c.groundFirst = null; g.removeFromParent(); g.geometry.dispose() }
+function faustGroundAdopt(c, root, own, P, X, Z) {
+  let g = c.groundFirst; c.groundFirst = null
+  if (own) { if (g) { g.removeFromParent(); g.geometry.dispose() } return }
+  if (!g) { const b = faustBatchY(faustBatch(98304)); faustCellGround(b, P, X, Z); g = new THREE.Mesh(b.geometry(), faustState.materials.stone); g.receiveShadow = true; if (activeLook === 'realistic' || lookPending?.name === 'realistic') realBoxes(g.geometry) }
+  g.name = 'city ground'; g.userData.ground = true; root.add(g)
+}
+function faustGroundFirst(F) {
+  if (F.groundJob || !F.selection?.drawn.size || !worldGroup || renderHeadless) return
+  let want = false
+  for (const key of F.selection.drawn) { const c = F.chunks.get(key); if (c && c.plan && !c.visual && !c.groundFirst) { want = true; break } }
+  if (!want) return
+  F.groundJob = background.run('city ground', function* () {
+    for (;;) {
+      const vp = F.viewPoint || [0, 0, 0], drawn = F.selection?.drawn
+      let best = null, bd = Infinity
+      if (drawn) for (const key of drawn) { const c = F.chunks.get(key); if (!c || c.visual || c.groundFirst || !c.plan) continue; const d = (c.ci * 96 - ARENA + 48 - vp[0]) ** 2 + (c.cj * 96 - ARENA + 48 - vp[1]) ** 2; if (d < bd) { bd = d; best = c } }
+      if (!best) return
+      const g = faustBatchY(faustBatch(98304))
+      faustCellGround(g, best.plan, best.ci * 96 - ARENA, best.cj * 96 - ARENA)
+      const m = new THREE.Mesh(g.geometry(), F.materials.stone); m.receiveShadow = true; m.name = 'city ground first'; if (activeLook === 'realistic' || lookPending?.name === 'realistic') realBoxes(m.geometry)
+      best.groundFirst = m; worldGroup.add(m); still(m)
+      yield
+    }
+  }, { priority: 2.45, valid: () => faustState === F }).catch(e => frameFailed('city ground', e)).finally(() => { F.groundJob = null })
+}
+function* faustVisualSteps(c) {
+  const cones = { p: [], c: [] }
+  let prisonB = null
+  for (let w = 0, t0 = performance.now(); FAUST_FACES.promise && !FAUST_FACES.settled && w < 600 && performance.now() - t0 < 1500; w++) yield 'frame'
+  c.signFace = !!FAUST_FACES.set
+  const decoLots = [], glassLots = [], gothicLots = [], facade = faustBatchY(faustBatch(4096)), ornament = faustBatchY(faustBatch(98304)), { plan: P } = c, X = c.ci * 96 - ARENA, Z = c.cj * 96 - ARENA
+  const groundOwn = !c.groundFirst
+  if (groundOwn) faustCellGround(ornament, P, X, Z)
   yield
   for (const lot of P.lots) {
     ornament.setY(0); facade.setY(0, 0)
@@ -16953,7 +16986,7 @@ function* faustVisualSteps(c) {
   if (phase === 'playing' && !startingGame && !landingBusy() && faustNearPriority(c, faustState.viewPoint, faustState.spawnPoint) < 0.18 && faustCellAddedAt === pageLife.frames) yield 'frame'
   faustCellAddedAt = pageLife.frames
   background.gpu('cell')
-  root.userData.box = cellBox; root.userData.cell = [c.ci, c.cj]; c.visual = root; c.scarOn = false; worldGroup.add(root); placed = true; still(root)
+  root.userData.box = cellBox; root.userData.cell = [c.ci, c.cj]; c.visual = root; c.scarOn = false; faustGroundAdopt(c, root, groundOwn, P, X, Z); worldGroup.add(root); placed = true; still(root)
   if (dsLookV(c) !== lookV) dsLookAgain(c, root)
   faustSkyCell(c, false)
   craterRegrow({ a0: X, a1: X + 96, b0: Z, b1: Z + 96 })
@@ -18299,7 +18332,7 @@ function* faustBuildWorldSteps() {
   yield
   yield* faustOutskirtsSteps()
   yield
-  for (const c of faustState.chunks.values()) c.visual = null
+  for (const c of faustState.chunks.values()) { c.visual = null; c.groundFirst = null }
   const me = isHost ? players.get(0) : predicted, p = me ? [me.x, me.z] : [0, 144]
   for (const key of faustRange([p], 1)) { yield* faustVisualSteps(faustGet(...key.split(' ').map(Number))); yield }
   still(worldGroup)
@@ -36680,7 +36713,7 @@ const gateOk = (m, o) => {
   if (mm?.isMeshDepthMaterial || mm?.isMeshDistanceMaterial) return true
   if (!o || o.isSkinnedMesh) return false
   if (o.isSprite || o.isPoints) return true
-  for (let p = o, i = 0; p && i < 5; p = p.parent, i++) if (p.userData?.cell || /^(interiors|plane:towers|faust_neck|rain|parked stand-ins|destruction-|hydrant-|gore-|street life|monorail)/.test(p.name)) return true
+  for (let p = o, i = 0; p && i < 5; p = p.parent, i++) if (p.userData?.cell || /^(city ground first|interiors|plane:towers|faust_neck|rain|parked stand-ins|destruction-|hydrant-|gore-|street life|monorail)/.test(p.name)) return true
   return false
 }
 const gateName = (m, o) => [(Array.isArray(m) ? m[0] : m)?.type, (Array.isArray(m) ? m[0] : m)?.name, o?.type, o?.name, o?.parent?.name, o?.isInstancedMesh ? 'inst' : '', o?.isSkinnedMesh ? 'skin' : ''].join(':')
@@ -60379,7 +60412,7 @@ function dsLookAgain(c, root) {
   for (const m of root.children) {
     if (!m.isMesh) continue
     if (m.userData.feat) dsFeatsLook(c, m.geometry)
-    else if (m.material === stone) { dsLampLook(c, m.geometry); dsPropsLook(c, m.geometry) }
+    else if (m.material === stone && !m.userData.ground) { dsLampLook(c, m.geometry); dsPropsLook(c, m.geometry) }
     else if (m.userData.site !== undefined) dsFencesLook(c, m)
   }
 }
