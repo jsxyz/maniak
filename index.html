@@ -37008,10 +37008,9 @@ function buildWorld() {
       if (graphics.rebuild && s === scene) rebuildGraphics()
       const programsBefore = renderer.info.programs.length
       background.sec(s === scene ? 'pre-render' : null)
+      if (govApply && s === scene) { govApply = false; try { applySettings() } catch (e) { failN[32]++ } }
       if (s === scene) gpuTimerBegin()
-      const renderT0 = performance.now()
       lookRender(render, s, cam)
-      govRenderMs += performance.now() - renderT0
       if (s === scene) gpuTimerEnd(pageLife.frames + 1)
       background.sec(s === scene ? 'render' : 'render ' + (s.name || s.type))
       if (motionJob && s === scene) try { motionFrame() } catch (e) { motionJob.done('motion failed: ' + (e?.message || e)) }
@@ -37148,9 +37147,10 @@ function placeChunk(cell, g) {
   screensTake(g)
 }
 const VIEW = { short: 0.6, normal: 1, far: 1.6 }
-const GOV_LEVELS = [{ s: 1, d: 1, v: 1 }, { s: 0.7, d: 1, v: 1 }, { s: 0.5, d: 1, v: 1 }, { s: 0.5, d: 0.8, v: 1 }, { s: 0.35, d: 0.67, v: 1 }, { s: 0.35, d: 0.67, v: 0.6 }, { s: 0.25, d: 0.5, v: 0.6 }]
-let govLevel = 0, govAt = 0, govPixD = 1, govRenderMs = 0
-const govGpu = ([, m, g]) => g >= m * 0.4
+const GOV_LEVELS = [{ s: 1, v: 1 }, { s: 0.7, v: 1 }, { s: 0.5, v: 1 }, { s: 0.5, v: 1 }, { s: 0.35, v: 1 }, { s: 0.35, v: 0.6 }, { s: 0.25, v: 0.6 }]
+const GOV_PIX = [1, 0.8, 0.67, 0.5]
+let govLevel = 0, govAt = 0, govPixD = 1, govApply = false
+const govPix = { at: 0, cut: 0, up: 0, slow: 0, shift: 0, gpu: false, probe: null, done: new Map() }
 function memReport() {
   const pm = performance.memory, im = renderer?.info.memory || {}, ir = renderer?.info.render || {}
   const tex = new Set(), geo = new Set(), bufs = new Set()
@@ -37231,30 +37231,82 @@ function botDue(c, dt) {
   return true
 }
 const govAwake = () => { let n = 0; for (const o of objs) if (o.body?.isActive?.()) n++; return n }
-function govSet(level, why, ms, gpu = true) {
-  govPixD = level < govLevel ? Math.max(govPixD, GOV_LEVELS[level].d) : gpu ? GOV_LEVELS[level].d : govPixD
+function govNote(level, pixels, why, ms) {
+  govLog.push({ i: pageLife.frames, t: Math.round(performance.now()), level, pixels, why, ms, awake: govAwake() }); if (govLog.length > 40) govLog.shift()
+}
+function govSet(level, why, ms) {
   govLevel = level; govAt = realNow()
-  govLog.push({ i: pageLife.frames, t: Math.round(performance.now()), level, pixels: govPixD, why, ms, awake: govAwake() }); if (govLog.length > 40) govLog.shift()
+  govNote(level, govPixD, why, ms)
   govWin.length = 0
-  try { applySettings() } catch (e) { failN[32]++ }
+  govApply = true
   viewScale = VIEW[settings.distance] * GOV_LEVELS[level].v; applyView()
 }
+function govPixSet(d, why, ms) {
+  govPixD = d; govPix.at = realNow(); govPix.cut = govPix.up = govPix.slow = 0
+  govNote(govLevel, d, why, ms)
+  govApply = true
+}
+const govMean = (rows, k) => rows.reduce((n, r) => n + r[k], 0) / rows.length
+const govMedian = (rows, f = r => r.ms) => { const v = rows.map(f).sort((a, b) => a - b); return v[v.length >> 1] }
+const govRest = r => r.ms - (r.js || 0)
+function govPixels(t, f) {
+  const P = govPix, k = Math.max(0, GOV_PIX.indexOf(govPixD)), last = GOV_PIX.length - 1, fr = background.frames(240), t1 = f.t
+  const sec = fr.filter(r => t1 - r.t <= 1000), timed = sec.filter(r => r.gpuMs != null), fresh = t - P.at > 1000
+  const slow = sec.length >= 5 && sec.filter(r => r.ms > 40).length >= sec.length * 0.7
+  if (!P.probe && fr.some(r => r.gpuMs != null)) {
+    if (timed.length < 5) return false
+    const g = govMean(timed, 'gpuMs'), js = govMean(sec, 'js'), up = k > 0 ? g * (GOV_PIX[k - 1] / govPixD) ** 2 : Infinity
+    P.gpu = g >= 30 && g >= js * 0.9
+    P.cut = fresh && slow && P.gpu && k < last ? P.cut || t : 0
+    P.up = fresh && k > 0 && (up < 27 || up <= js * 0.75) ? P.up || t : 0
+    if (P.cut && t - P.cut >= 3000 && t - P.at >= 3000) { govPixSet(GOV_PIX[k + 1], 'GPU ' + g.toFixed(1) + ' ms, script ' + js.toFixed(1) + ' ms, frames over 40 ms: pixels cut', f.ms); return true }
+    if (P.up && t - P.up >= 3000 && t - P.at >= 3000) { govPixSet(GOV_PIX[k - 1], 'GPU ' + up.toFixed(1) + ' ms expected at x' + GOV_PIX[k - 1] + ', script ' + js.toFixed(1) + ' ms: pixels raised', f.ms); return true }
+    return false
+  }
+  const key = activeLook + '/' + settings.quality, R = P.probe
+  if (R) {
+    if (R.key !== key) { P.probe = null; govPixSet(R.from, 'probe stopped: look or quality changed', f.ms); return true }
+    if (t1 - R.t0 < 3500) return true
+    const after = fr.filter(r => r.t >= R.t0 + 500), m = after.length >= 5 ? govMedian(after) : R.base
+    const keep = R.down ? m <= R.base * 0.85 : m <= R.base * 1.05
+    P.probe = null; P.gpu = R.down === keep
+    P.done.set(key, { ms: keep ? m : R.base, rest: R.rest, down: R.down, keep })
+    const why = 'probe x' + govPixD + ': ' + m.toFixed(1) + ' ms against ' + R.base.toFixed(1) + ' ms at x' + R.from
+    if (keep) govNote(govLevel, govPixD, why + ', kept', f.ms)
+    else govPixSet(R.from, why + ', pixels back', f.ms)
+    return true
+  }
+  const two = fr.filter(r => t1 - r.t <= 2000), median = two.length >= 10 ? govMedian(two) : 0, rest = median ? govMedian(two, govRest) : 0, D = P.done.get(key)
+  P.slow = fresh && slow ? P.slow || t : 0
+  const moved = D && median && (D.keep ? Math.abs(median / D.ms - 1) > 0.4 : D.down ? rest >= Math.max(D.rest * 1.5, D.rest + 15) : rest <= Math.min(D.rest / 1.5, D.rest - 15))
+  if (moved) { P.shift ||= t; if (t - P.shift > 20000) { P.done.delete(key); P.shift = 0 } } else P.shift = 0
+  P.gpu = !!D && D.down === D.keep
+  if (!median || t - P.at < 3000) return false
+  const slowLong = P.slow && t - P.slow >= 3000
+  const up = k > 0 && (!D || !D.down && D.keep), down = !up && k < last && slowLong && (!D || D.down && D.keep)
+  if (!down && !up) return false
+  const to = GOV_PIX[down ? k + 1 : k - 1]
+  P.probe = { key, down, from: govPixD, base: median, rest, t0: t1 }
+  govPixSet(to, 'probe x' + to + ' from x' + GOV_PIX[k] + ' at ' + median.toFixed(1) + ' ms', f.ms)
+  return true
+}
 function govern() {
-  const rendered = govRenderMs
-  govRenderMs = 0
-  if (phase !== 'playing' || startingGame || document.hidden || softGL()) { govWin.length = 0; return }
+  if (phase !== 'playing' || startingGame || document.hidden || softGL()) {
+    govWin.length = 0
+    if (govPix.probe) { govPixSet(govPix.probe.from, 'probe stopped', 0); govPix.probe = null }
+    return
+  }
   const f = background.frames(1)[0]
   if (!f) return
   const t = realNow()
-  govWin.push([t, f.ms, f.gap + rendered]); while (govWin.length && t - govWin[0][0] > 5000) govWin.shift()
+  govWin.push([t, f.ms]); while (govWin.length && t - govWin[0][0] > 5000) govWin.shift()
+  if (govPixels(t, f)) return
   if (t - govAt < 1500) return
   const second = govWin.filter(([s]) => t - s <= 1000), slow = second.filter(([, m]) => m > 40).length
-  const gpuSlow = second.filter(r => r[1] > 40 && govGpu(r)).length >= slow * 0.5
   const govNext = govLevel === 2 || govLevel === 3 ? 4 : govLevel === 4 || govLevel === 5 ? 6 : govLevel + 1
-  if (second.length >= 5 && slow >= second.length * 0.7 && govLevel < GOV_LEVELS.length - 1 && (GOV_LEVELS[govNext].d === GOV_LEVELS[govLevel].d || t - govAt > 10000)) return govSet(govNext, slow + ' of ' + second.length + ' frames over 40 ms' + (gpuSlow ? '' : ', script-bound: pixels kept'), f.ms, gpuSlow)
-  if (second.length >= 5 && slow >= second.length * 0.7 && gpuSlow && govPixD > GOV_LEVELS[govLevel].d && t - govAt > 10000) return govSet(govLevel, slow + ' of ' + second.length + ' frames over 40 ms, GPU-bound: pixels cut', f.ms, true)
+  if (second.length >= 5 && slow >= second.length * 0.7 && govLevel < GOV_LEVELS.length - 1 && (govNext <= 2 || t - govAt > 10000)) return govSet(govNext, slow + ' of ' + second.length + ' frames over 40 ms', f.ms)
   if (govLevel === GOV_LEVELS.length - 1 && settings.quality === 'high' && !settings.qualityChosen && t - govAt > 4000 && govWin.length >= 40 && govWin.filter(([, m]) => m > 33).length >= govWin.length * 0.5 &&
-    govWin.filter(r => r[1] > 33 && govGpu(r)).length >= govWin.filter(([, m]) => m > 33).length * 0.5) {
+    govPixD === GOV_PIX[GOV_PIX.length - 1] && govPix.gpu) {
     govTierLog.push({ i: pageLife.frames, t: Math.round(performance.now()), from: settings.quality, to: 'medium', why: govWin.filter(([, m]) => m > 33).length + ' of ' + govWin.length + ' frames over 33 ms at the lowest level', ms: f.ms })
     settings.quality = 'medium'
     return govSet(4, 'quality high>medium', f.ms)
