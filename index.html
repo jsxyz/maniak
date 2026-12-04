@@ -27793,10 +27793,13 @@ function hijackOf(c, o, i) {
   return !i && o.riders[0] === undefined && !o.crew ? 1 : 0
 }
 function sit(c, o, i) {
+  if (!isHost && c === predicted && seatSeq) return
   if (!c.bot && !i && o.K?.boat && boatContested(o)) { if (isHost && o.crew) boatCrewWake(o, c); return }
   const jack = isHost ? hijackOf(c, o, i) : 0
   if (isHost && o.traffic) trafficDetach(o)
   o.riders[i] = c.id; c.seat = [o, i]
+  if (!isHost && c === predicted && seatClaim?.o !== o.id && !(seatLeft?.o === o.id && now() - seatLeft.at < SEAT_CLAIM_MS))
+    seatClaim = { o: o.id, i, seq: outSeq + 1, at: now() }
   if (!c.out) world.removeRigidBody(c.body)
   c.out = false
   setParked(o, false)
@@ -27810,6 +27813,7 @@ function sit(c, o, i) {
   if (jack) { o.jackedBy = c.id; heatCrime(c, 'hijack', o.x, o.z, 1, jack === 2) }
 }
 function leave(c, o, i) {
+  if (!isHost && c === predicted && !seatSeq) { seatClaim = null; seatLeft = { o: o.id, seq: outSeq + 1, at: now() } }
   const [x, y, z] = o.V.exit[i] || o.V.exit[0], [ex, ey, ez] = seatAt(o, [x, y + 1.5, z]), d = Math.min(staticRay(ex, ey, ez, 0, -1, 0, 3), 1.5)
   const p = [ex, ey - d + c.h + c.r + 0.02, ez], v = o.body.getLinearVelocity()
   o.riders[i] = undefined
@@ -49374,7 +49378,8 @@ function hostIn() {
 }
 let roomCodeStr = '', roomOpen = false
 const OPENING = 'opening…', codeText = () => isHost && !roomOpen ? OPENING : roomCodeStr
-let outSeq = 0, lastChatSeq = new Map()
+let outSeq = 0, lastChatSeq = new Map(), seatClaim = null, seatLeft = null, seatSeq = 0
+const SEAT_CLAIM_MS = 2500
 const lastChatAt = new Map()
 const CHAT_MIN_MS = 250, CHAT_BURST = 5
 let chatTickAt = 0, chatSlack = 0, chatSlackAt = 0
@@ -49551,6 +49556,9 @@ function takeVel(v) {
 function seatFrom(o) {
   const was = o.riders.includes(predicted.id)
   o.riders = o.V.seats.map((_, i) => { const p = objSeats.get(o.id * 8 + i); return p === myId ? predicted.id : p })
+  const k = seatClaim
+  if (k && (predicted.dead > 0 || [...objSeats.values()].includes(myId) || k.o === o.id && (o.riders[k.i] !== undefined || now() - k.at > SEAT_CLAIM_MS))) seatClaim = null
+  else if (k?.o === o.id && predicted.ack >= k.seq) o.riders[k.i] = predicted.id
   if (was !== o.riders.includes(predicted.id)) was ? world.addRigidBody(predicted.body, ...COLLIDE.capsule) : world.removeRigidBody(predicted.body)
   if (o.riders.some(id => id !== undefined)) setParked(o, false)
   const i = o.riders.indexOf(predicted.id)
@@ -50455,15 +50463,21 @@ function reconcile(a) {
   if (predicted.knNetT > 0) { predicted.knT = predicted.knNetT; predicted.knHold = predicted.knHoldNet || 0 }
   if (predicted.kdNetT > 0) predicted.kdT = predicted.kdNetT
   if (Number.isFinite(carrierSnapT)) predicted.cT = carrierSnapT + TICK * 1000
-  const n = Math.min(pending.length, MAX_PENDING)
+  const n = Math.min(pending.length, MAX_PENDING), partsKeep = predicted.parts ? Object.fromEntries(Object.entries(predicted.parts).map(([k, v]) => [k, k === 'jack' && v ? { ...v } : Array.isArray(v) ? v.slice() : v])) : null
   for (let i = 0; i < n; i++) {
     const e = pending[i]
+    seatSeq = e.seq
+    if (seatClaim && e.seq === seatClaim.seq) { const o = objs.find(q => q.id === seatClaim.o)
+      if (o?.V && o.riders[seatClaim.i] === undefined && !seatOf(predicted)) { seatSeq = 0; predicted.useT = USE_S; sit(predicted, o, seatClaim.i); seatSeq = e.seq } }
+    if (seatLeft && e.seq === seatLeft.seq) { const s = seatOf(predicted); if (s && s[0].id === seatLeft.o) { predicted.useT = USE_S; leave(predicted, ...s) } }
     carrierT = e.ct ?? carrierT
     if (i === 0 && Number.isFinite(carrierSnapT)) predicted.cT = carrierSnapT + TICK * 1000
     tickChars([predicted], c => lockInput(c, e.inp), TICK)
     if (e.st) predicted.mstep = [...e.st]
     OWN_PREDICTION.take(predicted, e); e.ob = objs.map(o => [o.id, ...objState(o)]); e.sh = objs.filter(o => o.V).map(o => [o.id, o.steer || 0, o.hand || 0])
   }
+  seatSeq = 0
+  if (partsKeep) { for (const k of Object.keys(predicted.parts)) if (!(k in partsKeep)) delete predicted.parts[k]; Object.assign(predicted.parts, partsKeep) }
   blend()
   replaySteps = n; predJump = true
 }
@@ -50497,7 +50511,7 @@ function clearSession() {
   setRoomTag(false)
   clearHistory()
   for (const id of [...avatars.keys()]) dropAvatar(id)
-  predicted = null; haveT = false; renderT = 0; predLost = false; carrierOff = null
+  predicted = null; haveT = false; renderT = 0; predLost = false; carrierOff = null; seatClaim = seatLeft = null
   snapArr = []; snapLastT = 0; snapGap = 1000 / 30; offBase = 0; interpD = INTERP_MS
   connected = false; isHost = false; myId = 0; nextId = 1
   spawnObjects()
@@ -70957,6 +70971,7 @@ function stepSim(t) {
       predictObjects(predicted, (Math.max(rtt, 0) + 100) / 1000)
       easeOffsets()
       const from = [predicted.x, predicted.y, predicted.z], masked = strikeMasked(predicted)
+      seatSeq = 0
       tickChars(predicted.ride || predicted.grabBy !== undefined ? [] : [predicted], c => lockInput(c, inp), TICK)
       const st = predicted.ride || predicted.grabBy !== undefined ? null : strikePredict(predicted, lockInput(predicted, inp), from, masked)
       lookStep(predicted, input)
