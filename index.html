@@ -2818,6 +2818,7 @@ const VEHICLE_LOOKS = {
     panes: [[[[0.513, 0.56], [0.513, 0.83]], 0.94], [[[-1, 0.575], [-1, 0.8]], 0.875]] },
 }
 const CRASH = { acc: 60 }
+const CRASH_HIT = { free: 8, per: 3, arms: 0.25 }
 const CAR_DMG = {
   rec: 8, max: 16,
   blows: { jab: 0.11, rise: 0.24 }, R0: 0.25, Rk: 1.54, D0: 0.057, Dk: 0.846, grow: 0.03, rMax: 0.4,
@@ -23455,7 +23456,7 @@ const background = (() => {
   const frameLog = [], BG_EMPTY = Object.freeze([])
   let open = { steps: [], programs: [], parts: [], bgMs: 0 }, lastFrameT = 0, secT = 0
   const gpuLog = [], gpuNone = { links: 0, shaders: 0, upKB: 0, sync: 0 }, gpuObjs = new Map(), gpuObjPool = []
-  let gpuOpen = { ...gpuNone }, gpuLast = { ...gpuNone }, frameNo = 0, gpuObjN = 0
+  let gpuOpen = { ...gpuNone }, gpuLast = { ...gpuNone }, frameNo = 0, gpuObjN = 0, bigAt = -1e9
   const secLog = [], accMap = new Map(), secBy = new Map(), simMap = new Map(), simTmp = [], jobListTmp = []
   let simTicks = 0
   let secOpen = null, planKB = 0, accT = 0
@@ -23624,7 +23625,7 @@ const background = (() => {
       const ms = lastFrameT ? Math.round(t - lastFrameT) : 0
       gpuOpen.upKB = Math.round(gpuOpen.upKB)
       if (gpuObjs.size) {
-        if (gpuOpen.upKB > 4096 || gpuOpen.uploads > 200) gpuEvent({ kind: 'bigframe', i, upKB: gpuOpen.upKB, uploads: gpuOpen.uploads, who: [...gpuObjs].sort((x, y) => y[1][1] - x[1][1]).slice(0, 12).map(([o, [n, kb]]) => [gpuLabel(o), n, Math.round(kb)]) })
+        if (gpuOpen.upKB > 4096 || gpuOpen.uploads > 200 || gpuOpen.upKB > 256 && i - bigAt >= 30 && (bigAt = i)) gpuEvent({ kind: 'bigframe', i, upKB: gpuOpen.upKB, uploads: gpuOpen.uploads, who: [...gpuObjs].sort((x, y) => y[1][1] - x[1][1]).slice(0, 12).map(([o, [n, kb]]) => [gpuLabel(o), n, Math.round(kb)]) })
         gpuObjs.clear(); gpuObjN = 0
       }
       let sim = BG_EMPTY
@@ -28328,7 +28329,7 @@ function carSweep(L) {
     if (moved) teleportBody(o.body, x, y, z)
   }
 }
-const UNSTACK = { normal: 0.6, push: 3 }, unstackBy = new Map(), unstackHeld = new Map(), unstackNow = new Set()
+const UNSTACK = { normal: 0.6, push: 3, hit: 1.5, calm: 1 }, unstackBy = new Map(), unstackHeld = new Map(), unstackNow = new Set()
 const SHOVE = { j: 0.5, jc: 8, v: 0.5, toward: 0.2, hold: 50, axis: 0.7, rest: 0.3 }, shoveBy = new Map()
 const carShovable = o => o.car && (o.parked || o.shoveT !== undefined) && !o.kin && o.heldBy === undefined && o.riders.every(id => id === undefined)
 function carShove(m, k, P, Q, other) {
@@ -28364,17 +28365,20 @@ function carUnstack() {
       if (up < UNSTACK.normal) continue
       const [hi, lo] = a.y >= b.y ? [a, b] : [b, a]
       if (unstackNow.has(hi)) continue
+      const hv = hi.body.getLinearVelocity(), was = hi.unstackV
+      if (was && Math.hypot(hv.x() - was[0], hv.z() - was[1]) > UNSTACK.hit) hi.unstackFree = true
+      if (hi.unstackFree) { if (Math.hypot(hv.x(), hv.z()) > UNSTACK.calm) { hi.unstackV = null; continue } hi.unstackFree = false }
       unstackNow.add(hi)
       if (!unstackHeld.has(hi)) { unstackHeld.set(hi, hi.body.getFriction()); hi.body.setFriction(0) }
       let dx = hi.x - lo.x, dz = hi.z - lo.z, d = Math.hypot(dx, dz)
       if (d < 0.05) { const r = rotq(hi.q, [1, 0, 0]); dx = r[0]; dz = r[2]; d = Math.hypot(dx, dz) || 1 }
       dx /= d; dz /= d
       const v = hi.body.getLinearVelocity(), along = v.x() * dx + v.z() * dz, add = Math.max(0, UNSTACK.push - along)
-      velVec.setValue(v.x() + dx * add, Math.min(v.y(), 0), v.z() + dz * add); hi.body.setLinearVelocity(velVec)
+      velVec.setValue(v.x() + dx * add, Math.min(v.y(), 0), v.z() + dz * add); hi.body.setLinearVelocity(velVec); hi.unstackV = [v.x() + dx * add, v.z() + dz * add]
       velVec.setValue(0, hi.body.getAngularVelocity().y(), 0); hi.body.setAngularVelocity(velVec); hi.body.activate()
     }
   }
-  for (const [o, f] of unstackHeld) if (!unstackNow.has(o)) { if (o.body && objs.includes(o)) o.body.setFriction(f); unstackHeld.delete(o) }
+  for (const [o, f] of unstackHeld) if (!unstackNow.has(o)) { if (o.body && objs.includes(o)) o.body.setFriction(f); unstackHeld.delete(o); o.unstackV = null }
 }
 const SPEED_CAP = { run: 80, up: 45, fall: 70, obj: 85 }
 const speedSeen = new Map(), speedLog = []
@@ -30224,7 +30228,7 @@ function strikeObject(c, o, G, ux, uy, uz, px = o.x, py = o.y, pz = o.z) {
   inWorld(o)
   if (isHost && !c.bot && players.get(c.id) === c) { if (c.id === 0) rumbleHit(); else propHits.set(c.id, (propHits.get(c.id) || 0) + 1) }
   if (o.V && isHost) {
-    o.hp -= G.dmg * profDmg(c, G.name) * rageMul(c, 'give'); o.by = c.id
+    o.hp -= G.dmg * profDmg(c, G.name) * rageMul(c, 'give') * ((c.bot ? G.melee || G.special || G.held === false : false) || !G.melee && !G.special && G.punch !== 'throw' && G.held !== false && G.kind !== 'radius' ? CRASH_HIT.arms : 1); o.by = c.id
     const sq = squadIds.has(o.id), C = o.crew, crewed = o.K?.boat && !sq && C && !C.dead && !C.hot && !C.spawned
     const tk = Math.round(tickAt || now()), key = c.id + ':' + (sq ? 'h' : 'p')
     if (!c.bot && !o.riders.includes(c.id) && !(sq && o.hp <= 0) && !crewed && heatStrikeAt.get(c.id + ':o:' + o.id) !== tk && heatStrikeAt.get(key) !== tk) {
@@ -49815,6 +49819,7 @@ Object.defineProperty(globalThis, 'gameHooks', { value: Object.freeze({
   perf: () => ({ tier: settings.quality, tierAuto: qualityAuto || null, tierChosen: settings.qualityChosen, tierLog: govTierLog.slice(), ratio: renderer?.getPixelRatio(), pixels: govPixD, gpu: gpuName(), drops: slDrops, dropsFrame: slDropFrame, lying: slLie.length, frozen: slFrozen.size, level: govLevel, ...GOV_LEVELS[govLevel], awake: govAwake(), bodies: objs.filter(o => o.body).length, who: simWho(), log: govLog.slice() }),
   perfSet: n => govSet(clamp(n | 0, 0, GOV_LEVELS.length - 1), 'hook', 0),
   fps(n) { if (n !== undefined) fpsCap = +n >= 5 && +n <= 240 ? +n : 0; return fpsCap },
+  idleCap(on) { if (on !== undefined) idleOn = !!on; return idleOn },
   faustEyes: on => { FAUST_EYES_FORCE = on === undefined ? null : !!on; faustEyesPoll() },
   faustPose: () => FAUSTLAND_API.pose(),
   faustHeadLod: n => { FAUST_HEAD_LOD.force = n ?? null; return FAUST_HEAD_LOD },
@@ -49847,10 +49852,10 @@ let tracers = []
 const LINK_DEAD_MS = 8000
 let fpsCap = (n => n >= 5 && n <= 240 ? n : 0)(+new URLSearchParams(location.search).get('fps') || 0), fpsDrawnAt = 0
 const IDLE_FPS = { menu: 20, menuAway: 10, away: 30, quietMs: 2000 }
-let idleSkipped = false, idleDrawnAt = 0, idleInputAt = 0
+let idleSkipped = false, idleDrawnAt = 0, idleInputAt = 0, idleOn = true
 for (const k of ['keydown', 'keyup', 'pointerdown', 'pointermove', 'wheel', 'touchstart']) addEventListener(k, () => { idleInputAt = performance.now() }, { capture: true, passive: true })
 function idleFps() {
-  if (startingGame || landingBusy() || serving || document.hidden) return 0
+  if (!idleOn || startingGame || landingBusy() || serving || document.hidden) return 0
   const away = !document.hasFocus()
   if (phase === 'menu') return away ? IDLE_FPS.menuAway : IDLE_FPS.menu
   if (autoRun) idleInputAt = performance.now()
@@ -51483,8 +51488,11 @@ function vehicleTick(list, credit, touch, dt) {
       const H = o.crash
       if (H) {
         const wheels = !!o.car && !o.V.fly && o.V.wheels?.at?.some((_, k) => o.car.getWheelInfo(k).get_m_raycastInfo().get_m_isInContact())
-        const dv = Math.hypot(vx - H.v[0], wheels ? 0 : vy - H.v[1], vz - H.v[2]), lim = o.V.fly && o.inWater ? PLANE.wetDv : 8
-        const owe = dv > lim && !o.kin ? (dv - lim) * (o.V.fly && !o.inWater ? PLANE.hit : 4) - H.paid : 0
+        const ex = vx - H.v[0], ey = wheels ? 0 : vy - H.v[1], ez = vz - H.v[2], dv = Math.hypot(ex, ey, ez)
+        const into = dv > 1e-6 ? -(H.v[0] * ex + (wheels ? 0 : H.v[1]) * ey + H.v[2] * ez) / dv : 0, back = dv - into
+        const hit = o.V.fly ? dv : dv - Math.max(0, Math.min(into, back))
+        const lim = o.V.fly ? (o.inWater ? PLANE.wetDv : 8) : CRASH_HIT.free
+        const owe = hit > lim && !o.kin ? (hit - lim) * (o.V.fly ? (o.inWater ? 4 : PLANE.hit) : CRASH_HIT.per) - H.paid : 0
         if (owe > 0) { o.hp -= owe; H.paid += owe }
       }
       o.v0 = null
