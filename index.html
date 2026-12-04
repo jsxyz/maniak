@@ -27396,6 +27396,7 @@ function dropObject(o) {
   inWorld(o)
   if (o.car) dropCar(o)
   dropBody({ body: o.body, ms: o.body.getMotionState(), shape: o.shape })
+  if (o.parkComp) { A.destroy(o.parkComp); o.parkComp = null }
   if (isHost) for (const sent of objSent.values()) sent.delete(o.id)
 }
 const objLiveBits = new Uint8Array(OBJ_MAX >> 3)
@@ -27583,8 +27584,15 @@ function release(c, o, speed) {
 const whoIs = id => isHost ? players.get(id) : predicted && id === predicted.id && predicted
 function holdObjects() {
   for (const o of objs) {
-    if (o.car && !o.parked && !o.traffic && o.riders.every(id => id === undefined) && o.body.getAngularVelocity().length() < 0.1 &&
-        Math.hypot(o.body.getLinearVelocity().x(), o.body.getLinearVelocity().z()) < 0.1) setParked(o, true)
+    const shoved = o.shoveT !== undefined && mcClock() - o.shoveT < SHOVE.hold
+    if (o.shoveBrake && o.riders.some(id => id !== undefined)) o.shoveBrake = false
+    if ((o.shoveT !== undefined || o.car && !o.traffic && speedOf(o) < SHOVE.rest) && !shoved && !o.shoveBrake && o.car && !o.parked && o.riders.every(id => id === undefined)) {
+      const B = [].concat(o.V.brake); o.shoveBrake = true; o.V.wheels.at.forEach((w, k) => o.car.setBrake(w[3] ? B[0] : B[1] ?? B[0], k))
+    }
+    if (o.car && !o.parked && !o.traffic && !shoved && o.riders.every(id => id === undefined)) {
+      const lv = o.body.getLinearVelocity(), h = Math.hypot(lv.x(), lv.z()), dh = Math.abs(h - (o.parkH ?? h)); o.parkH = h
+      if (o.body.getAngularVelocity().length() < PARK_LIFT.spin && h < (o.shoveBrake ? SHOVE.rest : 0.1) && dh < PARK_LIFT.acc * TICK && Math.abs(lv.y()) < PARK_LIFT.vy && carGrounded(o)) { setParked(o, true); delete o.shoveT; o.shoveBrake = false; delete o.parkH }
+    }
     if (o.V && o.riders.some(id => id !== undefined)) {
       o.body.getMotionState().getWorldTransform(tmpTrans)
       const p = tmpTrans.getOrigin(), q = tmpTrans.getRotation()
@@ -27702,20 +27710,50 @@ function makeCar(o, V, at0) {
     w.set_m_suspensionStiffness(W.stiff); w.set_m_wheelsDampingRelaxation(W.damp[0])
     w.set_m_wheelsDampingCompression(W.damp[1]); w.set_m_frictionSlip(slipOf(W, front)); w.set_m_rollInfluence(W.roll)
   }
-  const pts = carPts(o.K, W, at0), s = carHull.get(o.K.name) || carHull.set(o.K.name, hullShape(pts)).get(o.K.name)
+  const pts = carPts(o.K, W, at0), s = carHull.get(o.K.name) || carHull.set(o.K.name, hullShape(pts.map(p => [p[0], p[1] + PARK_LIFT.margin, p[2]]))).get(o.K.name)
   o.low = Math.min(...pts.map(p => p[1]))
   Object.assign(o, { V, at0, hp: V.hp, riders: V.seats.map(() => undefined), radio: RADIO_START, car: v, carRay: r, parkShape: s, parked: false })
-  world.addAction(v); setParked(o, true)
+  world.addAction(v); setParked(o, true, true)
 }
-function setParked(o, parked) {
+const PARK_LIFT = { min: 0.003, max: 1.5, gap: 0.1, margin: 0.01, spin: 0.02, acc: 0.5, over: 0.15, vy: 0.2, touch: 0.02 }
+function carGrounded(o) {
+  if (o.V.wheels.at.filter((w, k) => o.car.getWheelInfo(k).get_m_raycastInfo().get_m_isInContact()).length >= 2) return true
+  const D = world.getDispatcher(), me = A.getPointer(o.body)
+  for (let i = D.getNumManifolds(); i--;) {
+    const m = D.getManifoldByIndexInternal(i)
+    if (A.getPointer(m.getBody0()) !== me && A.getPointer(m.getBody1()) !== me) continue
+    for (let k = m.getNumContacts(); k--;) if (m.getContactPoint(k).getDistance() < PARK_LIFT.touch) return true
+  }
+  return false
+}
+function parkLift(o) {
+  const tr = o.body.getWorldTransform(), p = tr.getOrigin(), r = tr.getRotation(), q = [r.x(), r.y(), r.z(), r.w()], hit = []
+  const pts = carPts(o.K, o.V.wheels, o.at0), n = o.V.wheels.at.length, base = pts.length - 16 * n, lift = []
+  for (let k = 0; k < n; k++) {
+    let pen = -Infinity
+    for (const d of [4, 12]) {
+      const u = rotq(q, pts[base + k * 16 + d]), x = u[0] + p.x(), y = u[1] + p.y(), z = u[2] + p.z()
+      staticRay(x, y + 1, z, 0, -1, 0, 2, hit); if (hit.length) pen = Math.max(pen, hit[1] - y)
+      if (castRay(x, y + PARK_LIFT.over, z, 0, -1, 0, PARK_LIFT.over + PARK_LIFT.gap, RAY_GROUP | G_OBJ) < 1 && A.getPointer(rayCb.get_m_collisionObject()) !== A.getPointer(o.body)) pen = Math.max(pen, rayCb.get_m_hitPointWorld().y() - y)
+    }
+    if (pen < -PARK_LIFT.gap) return null
+    lift.push(Math.min(pen, PARK_LIFT.max))
+  }
+  return lift.some(l => Math.abs(l) > PARK_LIFT.min) ? lift : null
+}
+function setParked(o, parked, still) {
   if (!o.car || o.parked === parked || !o.parkShape) return
   inWorld(o)
-  const s = parked ? o.parkShape : o.shape, inertia = new A.btVector3(0, 0, 0)
+  const old = o.parkComp, lift = parked && !still ? parkLift(o) : null, inertia = new A.btVector3(0, 0, 0)
+  let s = parked ? o.parkShape : o.shape
+  o.parkComp = null
+  if (lift) { const pts = carPts(o.K, o.V.wheels, o.at0), base = pts.length - 16 * lift.length; s = o.parkComp = hullShape(pts.map((p, i) => [p[0], p[1] + PARK_LIFT.margin + (i < base ? 0 : lift[(i - base) >> 4]), p[2]])) }
   world.removeRigidBody(o.body)
   o.body.setCollisionShape(s); if (!parked && o.V.inertia) inertia.setValue(...o.V.inertia); else s.calculateLocalInertia(o.K.mass, inertia)
   o.body.setMassProps(o.K.mass, inertia); o.body.updateInertiaTensor()
   world.addRigidBody(o.body, ...collideFor(o.K))
   if (parked) world.removeAction(o.car); else { world.addAction(o.car); o.body.activate() }
+  if (old) A.destroy(old)
   A.destroy(inertia); o.parked = parked
 }
 function padLaunch() {
@@ -27729,7 +27767,7 @@ function padLaunch() {
   }
 }
 function dropCar(o) {
-  setParked(o, true)
+  setParked(o, true, true)
   A.destroy(o.car); A.destroy(o.carRay); if (o.padQ) A.destroy(o.padQ); o.padQ = null
   o.car = null
 }
@@ -27976,17 +28014,36 @@ function carSweep(L) {
   }
 }
 const UNSTACK = { normal: 0.6, push: 3 }, unstackBy = new Map(), unstackHeld = new Map(), unstackNow = new Set()
+const SHOVE = { j: 0.5, jc: 8, v: 0.5, toward: 0.2, hold: 50, axis: 0.7, rest: 0.3 }, shoveBy = new Map()
+const carShovable = o => o.car && (o.parked || o.shoveT !== undefined) && !o.kin && o.heldBy === undefined && o.riders.every(id => id === undefined)
+function carShove(m, k, P, Q, other) {
+  if (Q ? Q.parked || !(Q.traffic || Q.riders?.some(id => id !== undefined) || speedOf(Q) > SHOVE.v) : !shoveBy.has(other)) return
+  let J = 0, nx = 0, nz = 0
+  for (let j = 0; j < k; j++) { const p = m.getContactPoint(j), n = p.get_m_normalWorldOnB(); J += p.getAppliedImpulse(); nx += n.x(); nz += n.z() }
+  const w = Q || shoveBy.get(other), wv = w.body.getLinearVelocity(), dx = P.x - w.x, dz = P.z - w.z, dl = Math.hypot(dx, dz) || 1
+  const toward = (wv.x() * dx + wv.z() * dz) / dl
+  if (toward < SHOVE.toward) return
+  if (!P.parked) { P.shoveT = mcClock(); if (P.shoveBrake) { P.shoveBrake = false; P.V.wheels.at.forEach((w, i) => P.car.setBrake(0, i)) } return }
+  if (toward < SHOVE.v || J < (w.K ? SHOVE.j : SHOVE.jc)) return
+  const f = rotq(P.q, [0, 0, -1]), nl = Math.hypot(nx, nz)
+  if (!nl || Math.abs(nx * f[0] + nz * f[2]) / nl < SHOVE.axis) return
+  if (P.parked) setParked(P, false)
+  P.shoveT = mcClock(); P.shoveBrake = false
+  P.V.wheels.at.forEach((w, i) => { P.car.applyEngineForce(0, i); P.car.setBrake(0, i) })
+}
 function carUnstack() {
   const D = world.getDispatcher(), n = D.getNumManifolds()
   unstackNow.clear()
   if (n) {
-    unstackBy.clear()
-    for (const o of objs) if (o.body && (o.V || vehicleBody(o.K))) unstackBy.set(A.getPointer(o.body), o)
+    unstackBy.clear(); shoveBy.clear()
+    for (const o of objs) if (o.body) (o.V || vehicleBody(o.K) ? unstackBy : shoveBy).set(A.getPointer(o.body), o)
+    if (isHost) for (const c of players.values()) if (c.body) shoveBy.set(A.getPointer(c.body), c)
     for (let i = 0; i < n; i++) {
       const m = D.getManifoldByIndexInternal(i), k = m.getNumContacts()
       if (!k) continue
-      const a = unstackBy.get(A.getPointer(m.getBody0())), b = a && unstackBy.get(A.getPointer(m.getBody1()))
-      if (!b) continue
+      const p0 = A.getPointer(m.getBody0()), p1 = A.getPointer(m.getBody1()), a = unstackBy.get(p0), b = unstackBy.get(p1)
+      if (isHost) { if (a && carShovable(a)) carShove(m, k, a, b, p1); else if (b && carShovable(b)) carShove(m, k, b, a, p0) }
+      if (!a || !b) continue
       let up = 0
       for (let j = 0; j < k; j++) { const p = m.getContactPoint(j); if (p.getDistance() < 0.03) up = Math.max(up, Math.abs(p.get_m_normalWorldOnB().y())) }
       if (up < UNSTACK.normal) continue
@@ -29193,7 +29250,7 @@ const kinMaskSolid = G_STATIC | RAY_GROUP
 function kinOn(o, a) {
   const v = o.body.getLinearVelocity(), fw = rotq(o.q, [0, 0, -1])
   a.kv = Math.hypot(v.x(), v.z()); a.kd = a.kv; a.ky = o.y - faustGroundAt(o.x, o.z); a.kYaw = Math.atan2(-fw[0], -fw[2]); a.kLat = a.hw ? 0 : trafficLaneLat(a.edge, o.x, o.z)
-  setParked(o, true)
+  setParked(o, true, true)
   world.removeRigidBody(o.body)
   o.body.setCollisionFlags(o.body.getCollisionFlags() | 2)
   o.body.setMassProps(0, zeroVec); o.body.updateInertiaTensor()
