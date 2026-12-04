@@ -25085,14 +25085,15 @@ function applyIntent(c, inp, dt) {
     if (along < HEAD_SLIDE) { mx += (HEAD_SLIDE - along) * ux; mz += (HEAD_SLIDE - along) * uz }
   }
   if (c.knT > 0) {
-    const k = c.knT / KNOCK_S
+    const held = c.knHold > 0 && c.knx === c.knHoldX && c.knz === c.knHoldZ, k = held ? 1 : c.knT / KNOCK_S
     const kx = c.knx * k, kz = c.knz * k, km = Math.hypot(kx, kz)
-    if (km > 1e-6) {
+    if (c.knRam && c.knx === c.knHoldX && c.knz === c.knHoldZ) { const [hx, hz, f, lx, lz, s] = c.knRam, a = Math.max(mx * hx + mz * hz, f * k); mx = hx * a + lx * s * k; mz = hz * a + lz * s * k }
+    else if (km > 1e-6) {
       const ux = kx / km, uz = kz / km
       const along = mx * ux + mz * uz
       if (along < km) { const d = Math.min(km, 2 * km + along) - along; mx += d * ux; mz += d * uz }
     }
-    c.knT = Math.max(0, c.knT - dt)
+    if (held) c.knHold -= dt; else { c.knHold = 0; c.knT = Math.max(0, c.knT - dt) }
   }
   if (c.mstep) {
     if (c.knT > 0 || c.kdT > 0 || !c.grounded || inp.j) c.mstep = null
@@ -25161,7 +25162,7 @@ function knockChar(c, dx, dy, dz, mag, hit = 0) {
   c.knx = dx * mag
   c.knz = dz * mag
   c.knUp = hit === 2 ? Math.max(dy, 0.2) * Math.min(mag, 18) * 0.35 : hit === 1 ? (dy > 0.35 ? dy * mag * 0.35 : 0) : Math.max(dy, 0.25) * mag * 0.5
-  c.knT = KNOCK_S
+  c.knT = KNOCK_S; c.knHold = 0; c.knRam = null
   if (hit === 2) {
     c.kdT = KNOCKDOWN.total; c.kdAir = 0; c.stagT = 0
     c.hayT = c.hayReady = c.hayAge = c.springT = c.leap = c.leapAir = 0; c.mantle = null; c.mantleFall = false
@@ -50393,6 +50394,8 @@ function reconcile(a) {
   if (predAt?.sp !== undefined) OWN_PREDICTION.carry(predAt, predicted)
   restore()
   OWN_PREDICTION.restore(predicted, a, web)
+  if (predicted.knNetT > 0) { predicted.knT = predicted.knNetT; predicted.knHold = predicted.knHoldNet || 0 }
+  if (predicted.kdNetT > 0) predicted.kdT = predicted.kdNetT
   if (Number.isFinite(carrierSnapT)) predicted.cT = carrierSnapT + TICK * 1000
   const n = Math.min(pending.length, MAX_PENDING)
   for (let i = 0; i < n; i++) {
@@ -50805,11 +50808,45 @@ function weakenNear(list) {
 }
 
 const RAM_STEP = 2, RAM_GAP = 0.2
+const RAM_THROW = { margin: 3, clear: 0.5, up: 0.45, shove: 0.3, down: 9, cap: 40, hop: [2, 0.3, 7], stagger: 0.45, slow: 6, nudge: [1, 3], pace: 0.5, nose: 1.6, lane: 1.5 }
+function ramKnock(o, c, v, dx, dz, d, into) {
+  const vs = Math.hypot(v.x(), v.z()), hx = vs > 0.5 ? v.x() / vs : dx / d, hz = vs > 0.5 ? v.z() / vs : dz / d
+  const off = dz * hx - dx * hz, sg = off < 0 ? -1 : 1, hw = Math.max(...o.V.wheels.at.map(w => Math.abs(w[0]))) + RAM_THROW.clear + (c.r || 0.4)
+  const need = Math.max(0, hw - Math.abs(off))
+  if (vs < RAM_THROW.slow) {
+    const s = Math.min(vs + RAM_THROW.nudge[0], RAM_THROW.nudge[1]), f = vs + RAM_THROW.pace
+    const kx = hx * f - hz * sg * s, kz = hz * f + hx * sg * s, km = Math.hypot(kx, kz) || 1
+    knockChar(c, kx / km, RAM_THROW.shove, kz / km, km, 1)
+    c.knHold = Math.max(0, need / s - KNOCK_S / 2); c.knHoldX = c.knx; c.knHoldZ = c.knz; c.knRam = [hx, hz, f, -hz * sg, hx * sg, s]
+    return
+  }
+  const fwd = Math.min(2 * (vs + RAM_THROW.margin), RAM_THROW.cap), tc = Math.max(0.1, 2 * KNOCK_S * (fwd - vs) / fwd)
+  const lat = tc < KNOCK_S ? need / (tc - tc * tc / (2 * KNOCK_S)) : 2 * need / KNOCK_S, H = RAM_THROW.hop, hop = clamp(H[0] + H[1] * vs, H[0], H[2])
+  const kx = hx * fwd - hz * sg * lat, kz = hz * fwd + hx * sg * lat, km = Math.hypot(kx, kz) || 1
+  const lvl = vs >= RAM_THROW.down || into >= (rowOf(c)?.poise ? 11 : 7) ? 2 : 1
+  knockChar(c, kx / km, lvl === 2 ? RAM_THROW.up : RAM_THROW.shove, kz / km, Math.max(km, into * 0.5), lvl)
+  c.knUp = Math.max(c.knUp || 0, hop)
+  if (lvl === 1) c.stagT = Math.max(c.stagT || 0, 2 * hop / -GRAV + RAM_THROW.stagger)
+}
+function ramAhead(o, c) {
+  const f = rotq(o.q, [0, 0, -1]), dx = c.x - o.x, dz = c.z - o.z, W = o.V.wheels.at, T = RAM_THROW
+  const hw = Math.max(...W.map(w => Math.abs(w[0]))) + T.clear + (c.r || 0.4), hl = Math.max(...W.map(w => Math.abs(w[2]))) + T.nose + T.lane, along = dx * f[0] + dz * f[2]
+  return along > 0 && along < hl && Math.abs(dx * f[2] - dz * f[0]) < hw
+}
+function ramPrune() {
+  for (const o of objs) if (o.rams?.size) for (const [c, r] of o.rams) {
+    if (o.V && ramAhead(o, c)) r.lane = ramClock
+    if (ramClock - Math.max(r.t, r.lane ?? -Infinity, r.hold ?? -Infinity) > RAM_GAP) o.rams.delete(c)
+  }
+}
+function ramBlock(o, v, ux, uz, into) {
+  const x = v.x(), y = v.y(), z = v.z()
+  velVec.setValue(x - ux * into, y, z - uz * into); o.body.setLinearVelocity(velVec)
+}
 let ramClock = 0
 function rammed(o, c) {
   const m = o.rams ??= new Map(), r = m.get(c)
-  if (r && ramClock - r.t <= RAM_GAP) { r.t = ramClock; return r }
-  if (m.size > 8) for (const [k, v] of m) if (ramClock - v.t > RAM_GAP) m.delete(k)
+  if (r && (ramClock - r.t <= RAM_GAP || ramClock < r.hold || ramClock - r.lane <= RAM_GAP)) { r.t = ramClock; return r }
   const n = { t: ramClock, into: 0 }
   m.set(c, n)
   return n
@@ -50817,6 +50854,7 @@ function rammed(o, c) {
 
 function vehicleTick(list, credit, touch, dt) {
   ramClock += dt
+  ramPrune()
   for (const o of objs) if (o.launchBy !== undefined && ((o.launchT -= dt) <= 0 || !o.body.isActive())) o.launchBy = undefined
   holdOff(list, touch)
   for (const [o, c, m] of touch) {
@@ -50833,10 +50871,11 @@ function vehicleTick(list, credit, touch, dt) {
       }
       continue
     }
+    if (R.into > 0 && into > 0 && ramClock - R.at > RAM_GAP / 2 && o.thrownBy === undefined && Math.hypot(v.x(), v.z()) < RAM_THROW.slow) ramBlock(o, v, dx / d, dz / d, into)
     if (into < R.into + RAM_STEP || o.thrownBy !== undefined) continue
     const was = hookHitOn && [c.hp, c.mark, c.markT]
     c.hp -= stat(c, 'take', o.V.ram * (into - R.into))
-    R.into = into
+    R.into = into; R.at = ramClock
     const L = o.launchBy !== undefined, by = L ? o.launchBy !== c.id && players.get(o.launchBy) : players.get(o.riders[0])
     if (c.bot?.prison && c.ai && by && !by.bot && by.id < BOT_ID0) { c.ai.hitHuman = by.id; c.ai.hitHumanAt = tickAt || now() }
     if (was && !hookHit(by, c, L ? GUNS[o.launchG].name : o.K.name, was)) continue
@@ -50844,7 +50883,7 @@ function vehicleTick(list, credit, touch, dt) {
       const rt = rotq(o.q, [1, 0, 0]), sgn = (dx * rt[0] + dz * rt[2]) < 0 ? -1 : 1
       const kx = dx / d * 0.45 + rt[0] * sgn * 0.9, kz = dz / d * 0.45 + rt[2] * sgn * 0.9, kn = Math.hypot(kx, kz) || 1
       knockChar(c, kx / kn, -0.1, kz / kn, Math.max(7, into * 0.55), into >= (rowOf(c)?.poise ? 11 : 7) ? 2 : 1)
-    } else knockChar(c, dx / d, 0.3, dz / d, into * 0.5, into >= (rowOf(c)?.poise ? 11 : 7) ? 2 : 1)
+    } else { ramKnock(o, c, v, dx, dz, d, into); R.hold = ramClock + c.knHold + KNOCK_S }
     if (downed(c)) { by ? credit(by.id, by)(c, L ? GUNS[o.launchG] : { name: o.K.name }) : fell(c, gameText('runOver', { vehicle: o.K.name }), o.K.name); goreRam(o, c, dx / d, dz / d, into) }
   }
   for (const o of objs) if (o.V) {
@@ -51182,7 +51221,15 @@ const PLAYER_STATE = stateSchema([
   ['chainCar', c => c.chain?.phase === 3 && c.chain.carrier ? [carrierIndex(c.chain.carrier.id), ...(c.chain.carrier.sill || c.chain.carrier.local).map(r2)] : 0, (c, v) => { c.chainCarNet = Array.isArray(v) && v.length === 4 && v.every(Number.isFinite) && v[0] >= 0 ? v : null }],
   ['win', c => c.winIn ? [c.winIn[0], r4(c.winIn[1]), ...c.winIn.slice(2).map(r2)] : 0, (c, v) => { c.winNet = Array.isArray(v) && v.length === 11 && v.every(Number.isFinite) && v[0] >= 0 && v[1] >= 0 && v[1] <= 1 ? v : null }],
   ['step', c => c.mstep ? c.mstep.map(r2) : 0, (c, v) => { c.stepNet = Array.isArray(v) && v.length === 3 && v.every(Number.isFinite) && Number.isInteger(v[0]) && v[0] > 0 && v[0] <= 60 && Math.hypot(v[1], v[2]) < 20 ? v : null }],
-  ['kd', c => c.kdT > 0 ? r2(c.kdT) : c.stagT > 0 ? -r2(c.stagT) : 0, (c, v) => { c.kdT = v > 0 ? clamp(v, 0, 4) : 0; c.stagT = v < 0 ? clamp(-v, 0, 2) : 0 }],
+  ['kd', c => c.kdT > 0 ? r2(c.kdT) : c.stagT > 0 ? -r2(c.stagT) : 0, (c, v) => {
+    const k = v > 0 ? clamp(v, 0, 4) : 0
+    c.kdT = k > 0 && !(k > (c.kdNetT || 0) + 0.02) ? Math.min(c.kdT || 0, k) : k; c.kdNetT = k; c.stagT = v < 0 ? clamp(-v, 0, 2) : 0 }],
+  ['kn', c => c.knT >= 0.01 ? [r2(c.knT), r2(c.knx || 0), r2(c.knz || 0), r2(c.knUp || 0), r2(Math.max(0, c.knHold || 0)), ...(c.knRam || []).map(r2)] : 0, (c, v) => {
+    if (Array.isArray(v) && (v.length === 5 || v.length === 11) && v.every(Number.isFinite) && v[0] > 0 && v[0] <= 2 && Math.hypot(v[1], v[2]) < 80 && Math.abs(v[3]) < 40 && v[4] >= 0 && v[4] <= 3) {
+      const same = c.knx === v[1] && c.knz === v[2] && !(v[0] > (c.knNetT || 0) + 0.02)
+      if (same) { c.knT = Math.min(c.knT || 0, v[0]); c.knHold = Math.min(c.knHold || 0, v[4]) } else { [c.knT, c.knx, c.knz, c.knUp, c.knHold] = v; c.knHoldX = c.knx; c.knHoldZ = c.knz }
+      c.knRam = v.length === 11 ? v.slice(5) : null; c.knNetT = v[0]; c.knHoldNet = v[4]
+    } else { c.knT = 0; c.knHold = 0; c.knRam = null; c.knNetT = 0; c.knHoldNet = 0 } }],
   ['post', c => c.postHold ? 1 : 0],
 ])
 GAME.schema = PLAYER_STATE
@@ -70693,7 +70740,6 @@ const OWN_PREDICTION = (F => {
       ;[c.leap, c.leapAir, c.leapVX, c.leapVZ, c.dove, c.leapPace, c.leapG = 0, c.leapT = 0] = e.leap
       ;[c.hop, c.hopAir] = e.hop
       c.mantle = e.ml ? [...e.ml] : null; c.mantleFall = !!e.mf; c.flyTurn = e.ft
-      ;[c.knT, c.knx, c.knz, c.knUp, c.kdT = 0, c.stagT = 0] = e.kn
       c.wallHeld = e.wh; c.slide = e.sl; c.rope = e.rope; c.mstep = e.ms || null
       const o = e.vh && objs.find(o => o.id === e.vh[1])
       c.vehT = o ? e.vh[0] : 0; if (o) { c.vehO = o; c.vehN = e.vh.slice(2) }
