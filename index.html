@@ -34027,23 +34027,38 @@ function inkTarget(width, height, outlines, displayWidth = width, displayHeight 
       vertexShader: material.vertexShader,
       fragmentShader: `uniform sampler2D colour; uniform vec2 texel; varying vec2 vUv;
         float luma(vec3 c) { return dot(sqrt(max(c, vec3(0.0))), vec3(0.299, 0.587, 0.114)); }
+        float lumaAt(vec2 p) { return luma(texture2D(colour, p).rgb); }
         void main() {
-          vec3 centre = texture2D(colour, vUv).rgb;
-          float nw = luma(texture2D(colour, vUv + texel * vec2(-1.0, 1.0)).rgb);
-          float ne = luma(texture2D(colour, vUv + texel * vec2(1.0, 1.0)).rgb);
-          float sw = luma(texture2D(colour, vUv + texel * vec2(-1.0, -1.0)).rgb);
-          float se = luma(texture2D(colour, vUv + texel * vec2(1.0, -1.0)).rgb);
-          float m = luma(centre), low = min(m, min(min(nw, ne), min(sw, se))), high = max(m, max(max(nw, ne), max(sw, se)));
-          vec3 result = centre;
-          if (high - low > max(0.035, high * 0.10)) {
-            vec2 direction = vec2(-((nw + ne) - (sw + se)), (nw + sw) - (ne + se));
-            float reduce = max((nw + ne + sw + se) * 0.03125, 0.0078125);
-            direction = clamp(direction / (min(abs(direction.x), abs(direction.y)) + reduce), vec2(-8.0), vec2(8.0)) * texel;
-            vec3 inner = 0.5 * (texture2D(colour, vUv - direction / 6.0).rgb + texture2D(colour, vUv + direction / 6.0).rgb);
-            vec3 outer = inner * 0.5 + 0.25 * (texture2D(colour, vUv - direction * 0.5).rgb + texture2D(colour, vUv + direction * 0.5).rgb);
-            float test = luma(outer); result = test < low || test > high ? inner : outer;
+          vec4 centre = texture2D(colour, vUv);
+          float m = luma(centre.rgb), n = lumaAt(vUv + vec2(0.0, texel.y)), s = lumaAt(vUv - vec2(0.0, texel.y));
+          float e = lumaAt(vUv + vec2(texel.x, 0.0)), w = lumaAt(vUv - vec2(texel.x, 0.0));
+          float high = max(m, max(max(n, s), max(e, w))), low = min(m, min(min(n, s), min(e, w))), range = high - low;
+          vec3 result = centre.rgb;
+          if (range > max(0.035, high * 0.10)) {
+            float nw = lumaAt(vUv + vec2(-texel.x, texel.y)), ne = lumaAt(vUv + texel), sw = lumaAt(vUv - texel), se = lumaAt(vUv + vec2(texel.x, -texel.y));
+            float sub = clamp(abs((2.0 * (n + s + e + w) + nw + ne + sw + se) / 12.0 - m) / range, 0.0, 1.0);
+            sub = smoothstep(0.0, 1.0, sub); sub = sub * sub * 0.25;
+            float across = abs(nw - 2.0 * n + ne) + 2.0 * abs(w - 2.0 * m + e) + abs(sw - 2.0 * s + se);
+            float down = abs(nw - 2.0 * w + sw) + 2.0 * abs(n - 2.0 * m + s) + abs(ne - 2.0 * e + se);
+            bool horiz = across >= down;
+            float a = horiz ? n : e, b = horiz ? s : w, ga = abs(a - m), gb = abs(b - m);
+            float side = ga >= gb ? 1.0 : -1.0, other = ga >= gb ? a : b, gradient = max(ga, gb) * 0.25, edge = 0.5 * (m + other);
+            vec2 normalStep = horiz ? vec2(0.0, texel.y * side) : vec2(texel.x * side, 0.0), along = horiz ? vec2(texel.x, 0.0) : vec2(0.0, texel.y);
+            vec2 base = vUv + normalStep * 0.5, pn = base - along, pp = base + along;
+            float en = lumaAt(pn) - edge, ep = lumaAt(pp) - edge;
+            bool dn = abs(en) >= gradient, dp = abs(ep) >= gradient;
+            float steps[5]; steps[0] = 1.5; steps[1] = 2.0; steps[2] = 2.0; steps[3] = 4.0; steps[4] = 8.0;
+            for (int i = 0; i < 5; i++) {
+              if (dn && dp) break;
+              if (!dn) { pn -= along * steps[i]; en = lumaAt(pn) - edge; dn = abs(en) >= gradient; }
+              if (!dp) { pp += along * steps[i]; ep = lumaAt(pp) - edge; dp = abs(ep) >= gradient; }
+            }
+            float distN = horiz ? vUv.x - pn.x : vUv.y - pn.y, distP = horiz ? pp.x - vUv.x : pp.y - vUv.y;
+            bool nearN = distN < distP, below = m - edge < 0.0, good = ((nearN ? en : ep) < 0.0) != below;
+            float offset = good ? 0.5 - min(distN, distP) / (distN + distP) : 0.0;
+            result = texture2D(colour, vUv + normalStep * max(offset, sub)).rgb;
           }
-          gl_FragColor = vec4(result, texture2D(colour, vUv).a);
+          gl_FragColor = vec4(result, centre.a);
           #include <colorspace_fragment>
         }` })
     const aaMesh = new THREE.Mesh(mesh.geometry, aaMaterial), aaScene = new THREE.Scene()
@@ -37421,8 +37436,26 @@ function govPixSet(d, why, ms) {
 const govMean = (rows, k) => rows.reduce((n, r) => n + r[k], 0) / rows.length
 const govMedian = (rows, f = r => r.ms) => { const v = rows.map(f).sort((a, b) => a - b); return v[v.length >> 1] }
 const govRest = r => r.ms - (r.js || 0)
+const GOV_REJECT_DAYS = 7
+function govRejectSave(key, from, to) {
+  if (!settings.govRejects || typeof settings.govRejects !== 'object') settings.govRejects = {}
+  settings.govRejects[key] = { b: buildId(), at: Date.now(), from, to }
+  saveSettings()
+}
+function govRejectSeed(P, key, median, rest) {
+  const S = settings.govRejects, r = S && typeof S === 'object' ? S[key] : null
+  if (r && median && !P.done.has(key) && !(P.seeded ||= new Set()).has(key)) {
+    if (r.b !== buildId() || !(Date.now() - r.at < GOV_REJECT_DAYS * 86400000)) { delete S[key]; saveSettings(); P.seeded.add(key) }
+    else if (r.from === govPixD) {
+      P.seeded.add(key); P.done.set(key, { ms: median, rest, down: true, keep: false })
+      govNote(govLevel, govPixD, 'probe x' + r.to + ' skipped: rejected on this build ' + Math.round((Date.now() - r.at) / 3600000) + ' h ago', 0)
+    }
+  }
+  return P.done.get(key)
+}
 function govPixels(t, f) {
   const P = govPix, k = Math.max(0, GOV_PIX.indexOf(govPixD)), last = GOV_PIX.length - 1, fr = background.frames(240), t1 = f.t
+  P.play ||= t
   const sec = fr.filter(r => t1 - r.t <= 1000), timed = sec.filter(r => r.gpuMs != null), fresh = t - P.at > 1000
   const slow = sec.length >= 5 && sec.filter(r => r.ms > 40).length >= sec.length * 0.7
   if (!P.probe && fr.some(r => r.gpuMs != null)) {
@@ -37437,35 +37470,43 @@ function govPixels(t, f) {
   }
   const key = activeLook + '/' + settings.quality, R = P.probe
   if (R) {
-    if (R.key !== key) { P.probe = null; govPixSet(R.from, 'probe stopped: look or quality changed', f.ms); return true }
-    if (t1 - R.t0 < 3500) return true
-    const after = fr.filter(r => r.t >= R.t0 + 500), m = after.length >= 5 ? govMedian(after) : R.base
-    const keep = R.down ? m <= R.base * 0.85 : m <= R.base * 1.05
+    if (R.key !== key) { P.probe = null; if (govPixD !== R.from) govPixSet(R.from, 'probe stopped: look or quality changed', f.ms); return true }
+    if (R.phase === 'cut') {
+      if (t1 - R.t0 < 3500) return true
+      const during = fr.filter(r => r.t >= R.t0 + 500)
+      R.m = during.length >= 5 ? govMedian(during) : R.base; R.phase = 'check'; R.t2 = t1
+      govPixSet(R.from, 'probe x' + R.to + ': ' + R.m.toFixed(1) + ' ms against ' + R.base.toFixed(1) + ' ms before, checking x' + R.from, f.ms)
+      return true
+    }
+    if (t1 - R.t2 < 2500) return true
+    const back = fr.filter(r => r.t >= R.t2 + 500), a = back.length >= 5 ? govMedian(back) : R.base
+    const keep = R.down ? R.m <= Math.min(R.base, a) * 0.85 : R.m <= Math.max(R.base, a) * 1.05
     P.probe = null; P.gpu = R.down === keep
-    P.done.set(key, { ms: keep ? m : R.base, rest: R.rest, down: R.down, keep })
-    const why = 'probe x' + govPixD + ': ' + m.toFixed(1) + ' ms against ' + R.base.toFixed(1) + ' ms at x' + R.from
-    if (keep) govNote(govLevel, govPixD, why + ', kept', f.ms)
-    else govPixSet(R.from, why + ', pixels back', f.ms)
+    P.done.set(key, { ms: keep ? R.m : a, rest: R.rest, down: R.down, keep })
+    const why = 'probe x' + R.to + ': ' + R.m.toFixed(1) + ' ms against ' + R.base.toFixed(1) + ' ms before and ' + a.toFixed(1) + ' ms after at x' + R.from
+    if (keep) govPixSet(R.to, why + ', kept', f.ms)
+    else govNote(govLevel, govPixD, why + ', pixels stay', f.ms)
+    if (R.down && !keep) govRejectSave(key, R.from, R.to)
     return true
   }
-  const two = fr.filter(r => t1 - r.t <= 2000), median = two.length >= 10 ? govMedian(two) : 0, rest = median ? govMedian(two, govRest) : 0, D = P.done.get(key)
+  const two = fr.filter(r => t1 - r.t <= 2000), median = two.length >= 10 ? govMedian(two) : 0, rest = median ? govMedian(two, govRest) : 0, D = govRejectSeed(P, key, median, rest)
   P.slow = fresh && slow ? P.slow || t : 0
   const moved = D && median && (D.keep ? Math.abs(median / D.ms - 1) > 0.4 : D.down ? rest >= Math.max(D.rest * 1.5, D.rest + 15) : rest <= Math.min(D.rest / 1.5, D.rest - 15))
   if (moved) { P.shift ||= t; if (t - P.shift > 20000) { P.done.delete(key); P.shift = 0 } } else P.shift = 0
   P.gpu = !!D && D.down === D.keep
-  if (!median || t - P.at < 3000) return false
+  if (!median || t - P.at < 3000 || t - P.play < 30000) return false
   const slowLong = P.slow && t - P.slow >= 3000
   const up = k > 0 && (!D || !D.down && D.keep), down = !up && k < last && slowLong && (!D || D.down && D.keep)
   if (!down && !up) return false
   const to = GOV_PIX[down ? k + 1 : k - 1]
-  P.probe = { key, down, from: govPixD, base: median, rest, t0: t1 }
+  P.probe = { key, down, from: govPixD, to, base: median, rest, t0: t1, phase: 'cut' }
   govPixSet(to, 'probe x' + to + ' from x' + GOV_PIX[k] + ' at ' + median.toFixed(1) + ' ms', f.ms)
   return true
 }
 function govern() {
   if (phase !== 'playing' || startingGame || document.hidden || softGL()) {
-    govWin.length = 0
-    if (govPix.probe) { govPixSet(govPix.probe.from, 'probe stopped', 0); govPix.probe = null }
+    govWin.length = 0; govPix.play = 0
+    if (govPix.probe) { if (govPixD !== govPix.probe.from) govPixSet(govPix.probe.from, 'probe stopped', 0); govPix.probe = null }
     return
   }
   const f = background.frames(1)[0]
