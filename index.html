@@ -56268,6 +56268,8 @@ function slLotBody(lot) {
   const pier = lot.district !== 'industrial' && lot.district !== 'tenement', s = pier ? 1.13 : 0.25, f = pier ? 1.3 : 0.5
   return [lot.x - lot.w - s, lot.z - lot.d - s, lot.x + lot.w + s, lot.z + lot.d + f]
 }
+const SL_RAIL_SOLID = new Set(['stair', 'wall', 'booth', 'landing', 'bench', 'post'])
+const slRailSolid = b => SL_RAIL_SOLID.has(b.rail) && !b.slim && b.cy - b.ey < 0.3 && b.cy + b.ey > 0.35
 const slPierBox = b => !b.slim && !b.rail && b.cy - b.ey < 0.3 && b.cy + b.ey > 6 && Math.max(b.ex, b.ez) <= 1.2
 const slRectGap = (a, b) => { const x = Math.max(0, b[0] - a[2], a[0] - b[2]), z = Math.max(0, b[1] - a[3], a[1] - b[3]); return Math.sqrt(x * x + z * z) }
 const slPointGap = (x, z, b) => { const dx = Math.max(0, b[0] - x, x - b[2]), dz = Math.max(0, b[1] - z, z - b[3]); return Math.sqrt(dx * dx + dz * dz) }
@@ -56287,13 +56289,15 @@ function slStreetSolids(P) {
   return s
 }
 function slNear(ci, cj) {
-  const S = slState.S, L = FAUST_NIGHT.lamps, reach = L.post - L.head, bodies = [], posts = [], solids = []
+  const S = slState.S, L = FAUST_NIGHT.lamps, reach = L.post - L.head, bodies = [], posts = [], solids = [], halls = []
   const post = (x, z, e) => { const r = [x - e, z - e, x + e, z + e]; posts.push(r); solids.push(r) }
   for (let i = ci - 1; i <= ci + 1; i++) for (let j = cj - 1; j <= cj + 1; j++) {
     if (i < 0 || j < 0 || i >= S || j >= S) continue
     const P = slPlan(i, j), X = (i - S / 2) * 96, Z = (j - S / 2) * 96
     for (const l of P.lots) bodies.push(slLotBody(l))
     for (const b of P.boxes) if (slPierBox(b)) { const r = [b.cx - b.ex, b.cz - b.ez, b.cx + b.ex, b.cz + b.ez]; posts.push(r); solids.push(r) }
+    else if (slRailSolid(b)) solids.push([b.cx - b.ex, b.cz - b.ez, b.cx + b.ex, b.cz + b.ez])
+    else if (b.rail === 'floor' && b.cy + b.ey < 0.35 && Math.max(b.ex, b.ez) > 4) halls.push([b.cx - b.ex, b.cz - b.ez, b.cx + b.ex, b.cz + b.ez])
     else if ((b.slim || b.rail === 'pylon') && b.cy + b.ey > 0.15 && b.cy - b.ey < 2.2) {
       if (b.slim && b.ex < 0.3) post(b.cx, b.cz, b.ex)
       else solids.push([b.cx - b.ex, b.cz - b.ez, b.cx + b.ex, b.cz + b.ez])
@@ -56302,7 +56306,7 @@ function slNear(ci, cj) {
     for (const s of faustLampSites(P)) if (!s.own) { if (s.nx || s.nz) post(s.x + s.nx * reach, s.z + s.nz * reach, 0.12); else post(s.x, s.z, 0.14) }
     if ((slAvenue('z', X, Z, 1) || slAvenue('z', X, Z, -1)) && (slAvenue('x', X, Z, 1) || slAvenue('x', X, Z, -1))) { post(X + 9, Z + 9, 0.08); post(X - 9, Z - 9, 0.08) }
   }
-  return { bodies, posts, solids, kerbs: slNearKerbs(ci, cj) }
+  return { bodies, posts, solids, halls, kerbs: slNearKerbs(ci, cj) }
 }
 function slNearKerbs(ci, cj) {
   const S = slState.S, k = SL_CLEAR.kerb, out = []
@@ -56508,7 +56512,7 @@ function slCell(ci, cj) {
         cell.agents.push({ id: id(k++), kind: SL_K.idle, body: body(), tint: tint(), x: bx, z: bz, yaw: by, clip: 'sit', ph: rng(), home: slLoop([[bx, bz], [cx + (bx - cx) * 0.8, cz + (bz - cz) * 0.8]], STREET.walk[0], 0) })
       }
     }
-    const pBoxes = near.solids.filter(b => b[2] > X - 2 && b[0] < X + 98 && b[3] > Z - 2 && b[1] < Z + 98)
+    const pBoxes = near.solids.concat(near.halls).filter(b => b[2] > X - 2 && b[0] < X + 98 && b[3] > Z - 2 && b[1] < Z + 98)
     const pFree = (px, pz, pad = 0.95) => {
       for (let g = 0; g < 6; g++) {
         const hit = pBoxes.find(b => slPointGap(px, pz, b) < pad); if (!hit) break
@@ -56523,10 +56527,10 @@ function slCell(ci, cj) {
       const out = []
       for (let j = 0; j < raw.length; j++) {
         const a = raw[j], b = raw[(j + 1) % raw.length]; out.push(a)
-        for (let g = 0, cur = a; g < 3; g++) {
+        for (let g = 0, cur = a; g < 5; g++) {
           const hit = pBoxes.find(q => slSegBox(cur[0], cur[1], b[0], b[1], q, 0.85)); if (!hit) break
           const pad = 1.05, cs = [[hit[0] - pad, hit[1] - pad], [hit[2] + pad, hit[1] - pad], [hit[2] + pad, hit[3] + pad], [hit[0] - pad, hit[3] + pad]]
-            .filter(c => c[0] > X + 3 && c[0] < X + 93 && c[1] > Z + 3 && c[1] < Z + 93 && pBoxes.every(q => slPointGap(c[0], c[1], q) >= 0.85))
+            .filter(c => c[0] > X + 3 && c[0] < X + 93 && c[1] > Z + 3 && c[1] < Z + 93 && pBoxes.every(q => slPointGap(c[0], c[1], q) >= 0.85) && Math.hypot(c[0] - cur[0], c[1] - cur[1]) > 0.1 && !pBoxes.some(q => slSegBox(cur[0], cur[1], c[0], c[1], q, 0.3)))
           if (!cs.length) break
           cs.sort((p, q) => Math.hypot(p[0] - cur[0], p[1] - cur[1]) + Math.hypot(p[0] - b[0], p[1] - b[1]) - (Math.hypot(q[0] - cur[0], q[1] - cur[1]) + Math.hypot(q[0] - b[0], q[1] - b[1])))
           cur = cs[0]; out.push(cur)
@@ -59734,7 +59738,7 @@ function slSolidsOf(ci, cj) {
     if (ch) for (const r of ch.recs.values()) if (r.kind === 21 && r.p?.f?.k !== 'tree') (goneFeat ||= []).push(...(r.p.s?.boxes || []))
   }
   for (const b of boxes) {
-    if (!slPierBox(b) && (!(b.slim || b.rail === 'pylon') || b.cy + b.ey <= 0.15 || b.cy - b.ey >= 2.2)) continue
+    if (!slPierBox(b) && !slRailSolid(b) && (!(b.slim || b.rail === 'pylon') || b.cy + b.ey <= 0.15 || b.cy - b.ey >= 2.2)) continue
     if (goneFeat && goneFeat.some(q => Math.abs(b.cx - q.cx) < 1e-4 && Math.abs(b.cz - q.cz) < 1e-4 && Math.abs(b.ex - q.ex) < 1e-4)) continue
     L.push([b.cx - b.ex, b.cz - b.ez, b.cx + b.ex, b.cz + b.ez])
   }
