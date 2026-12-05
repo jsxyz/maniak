@@ -45426,6 +45426,63 @@ function moveSound(kind, p, level = 1, charge = 0) {
 
 let chainDecalLib = null, chainDecalClass = null
 const chainCrackMiss = new Map()
+const crackGrids = new WeakMap(), crackLocal = new THREE.Ray(), crackInv = new THREE.Matrix4(), crackEnd = new THREE.Vector3(), crackHit = new THREE.Vector3(), crackTri = [new THREE.Vector3(), new THREE.Vector3(), new THREE.Vector3()]
+function crackGrid(g, until) {
+  const P = g.attributes.position, I = g.index, iv = I ? I.version : -1
+  let G = crackGrids.get(g)
+  if (G && (G.dynamic || G.pv !== P.version || G.iv !== iv)) { if (!G.dynamic) crackGrids.set(g, { dynamic: true }); return false }
+  if (!G) {
+    if (!g.boundingBox) g.computeBoundingBox()
+    const b = g.boundingBox, C = 4, n = (I ? I.count : P.count) / 3 | 0
+    G = { pv: P.version, iv, C, nz: Math.max(1, Math.ceil((b.max.z - b.min.z) / C) + 1), min: b.min.clone(), n, t: 0, cells: new Map(), big: [], seen: new Uint32Array(n), stamp: 0, ready: false }
+    crackGrids.set(g, G)
+  }
+  if (G.ready) return G
+  if (realNow() > until) return null
+  const { C, nz, min, cells, big, n } = G
+  for (let t = G.t; t < n; t++) {
+    if ((t & 511) === 511 && realNow() > until) { G.t = t; return null }
+    let x0 = Infinity, x1 = -Infinity, z0 = Infinity, z1 = -Infinity
+    for (let k = 0; k < 3; k++) { const v = I ? I.getX(t * 3 + k) : t * 3 + k, x = P.getX(v), z = P.getZ(v); if (x < x0) x0 = x; if (x > x1) x1 = x; if (z < z0) z0 = z; if (z > z1) z1 = z }
+    const i0 = Math.floor((x0 - min.x) / C), i1 = Math.floor((x1 - min.x) / C), j0 = Math.floor((z0 - min.z) / C), j1 = Math.floor((z1 - min.z) / C)
+    if ((i1 - i0 + 1) * (j1 - j0 + 1) > 64) { big.push(t); continue }
+    for (let i = i0; i <= i1; i++) for (let j = j0; j <= j1; j++) { const key = i * nz + j, c = cells.get(key); if (c) c.push(t); else cells.set(key, [t]) }
+  }
+  G.t = n; G.ready = true; return G
+}
+function crackCast(targets, rc) {
+  const meshes = new Set(), hits = [], until = realNow() + 0.8, grids = new Map()
+  for (const t of targets) t.traverse(o => { if (o.isMesh) meshes.add(o) })
+  let pending = false
+  for (const o of meshes) {
+    const g = o.geometry, m = o.material, P = g?.attributes.position
+    if (!o.layers.test(rc.layers) || o.isInstancedMesh || o.isSkinnedMesh || Array.isArray(m) || !m || !P || g.morphAttributes.position || g.drawRange.start !== 0 || g.drawRange.count !== Infinity || (g.index ? g.index.count : P.count) < 18000) continue
+    const G = crackGrid(g, until)
+    if (G === null) pending = true; else if (G) grids.set(o, G)
+  }
+  if (pending) return null
+  for (const o of meshes) {
+    if (!o.layers.test(rc.layers)) continue
+    const G = grids.get(o)
+    if (!G) { o.raycast(rc, hits); continue }
+    const g = o.geometry, m = o.material, P = g.attributes.position, I = g.index, st = ++G.stamp, C = G.C
+    crackInv.copy(o.matrixWorld).invert(); crackLocal.copy(rc.ray).applyMatrix4(crackInv)
+    crackEnd.copy(rc.ray.direction).multiplyScalar(rc.far).add(rc.ray.origin).applyMatrix4(crackInv)
+    const i0 = Math.floor((Math.min(crackLocal.origin.x, crackEnd.x) - G.min.x) / C), i1 = Math.floor((Math.max(crackLocal.origin.x, crackEnd.x) - G.min.x) / C)
+    const j0 = Math.floor((Math.min(crackLocal.origin.z, crackEnd.z) - G.min.z) / C), j1 = Math.floor((Math.max(crackLocal.origin.z, crackEnd.z) - G.min.z) / C)
+    const test = t => {
+      if (G.seen[t] === st) return; G.seen[t] = st
+      for (let k = 0; k < 3; k++) crackTri[k].fromBufferAttribute(P, I ? I.getX(t * 3 + k) : t * 3 + k)
+      const r = m.side === THREE.BackSide ? crackLocal.intersectTriangle(crackTri[2], crackTri[1], crackTri[0], true, crackHit) : crackLocal.intersectTriangle(crackTri[0], crackTri[1], crackTri[2], m.side === THREE.FrontSide, crackHit)
+      if (!r) return
+      const w = crackHit.clone().applyMatrix4(o.matrixWorld), d = rc.ray.origin.distanceTo(w)
+      if (d >= rc.near && d <= rc.far) hits.push({ distance: d, point: w, object: o, faceIndex: t })
+    }
+    for (const t of G.big) test(t)
+    for (let i = i0; i <= i1; i++) for (let j = j0; j <= j1; j++) { const c = G.cells.get(i * G.nz + j); if (c) for (const t of c) test(t) }
+  }
+  return hits.sort((x, y) => x.distance - y.distance)
+}
 const chainCrackViews = new Map(), chainCrackRay = new THREE.Raycaster(), chainCrackN = new THREE.Vector3(), chainCrackP = new THREE.Vector3()
 const chainCrackQ = new THREE.Quaternion(), chainCrackUp = new THREE.Vector3(0,0,1)
 function chainDecalEnsure() {
@@ -45467,8 +45524,8 @@ function drawChainCracks(t,objects) {
     if(!v&&chainDecalClass){
       chainCrackN.set(...pose.normal).normalize();chainCrackP.set(...pose.point)
       chainCrackRay.set(chainCrackP.clone().addScaledVector(chainCrackN,.5),chainCrackN.clone().negate());chainCrackRay.near=0;chainCrackRay.far=1.1
-      const targets=owner?[owner]:[...scarSurfaces.filter(o=>o.parent),...[...faustState?.chunks.values()||[]].map(c=>c.visual).filter(Boolean),...[...faustIn.drawn.values()].flatMap(D=>[...D.storeys.values()])],miss=chainCrackMiss.get(m[0]),missed=!!miss&&miss[0]===targets.length&&miss[1]===owner,hit=missed?null:chainCrackRay.intersectObjects(targets,true).find(h=>h.object.isMesh&&!h.object.userData.blockCrack)
-      if(!hit){if(!missed)chainCrackMiss.set(m[0],[targets.length,owner]);continue}
+      const targets=owner?[owner]:[...scarSurfaces.filter(o=>o.parent),...[...faustState?.chunks.values()||[]].map(c=>c.visual).filter(Boolean),...[...faustIn.drawn.values()].flatMap(D=>[...D.storeys.values()])],miss=chainCrackMiss.get(m[0]),missed=!!miss&&miss[0]===targets.length&&miss[1]===owner,cast=missed?null:crackCast(targets,chainCrackRay),hit=cast&&cast.find(h=>h.object.isMesh&&!h.object.userData.blockCrack)
+      if(!hit){if(!missed&&cast)chainCrackMiss.set(m[0],[targets.length,owner]);continue}
       chainCrackMiss.delete(m[0])
       const radius=0.42+0.45*clamp(m[11]/blockAttack().refSpeed,0,3.2)
       chainCrackQ.setFromUnitVectors(chainCrackUp,chainCrackN)
