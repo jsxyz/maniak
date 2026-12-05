@@ -23481,7 +23481,7 @@ const background = (() => {
   const UPLOAD_KB = 4096, LOAD_AWAY_MS = 8, UPLOAD_AWAY_KB = 256, GPU_PHASE = /warm|compile|upload|shadow|menu hold/, YIELD_EVERY_MS = 250
   let yielding = false, yieldStepAt = -Infinity
   const gpuNow = j => j.gpu || yielding && GPU_PHASE.test(j.phase || '')
-  let scheduled = false, order = 0, current = null, gpuPause = false, fairTurn = false, fairSkip = false, fairLeft = Infinity
+  let lookPumpSet = false, slicedAt = -1, scheduled = false, order = 0, current = null, gpuPause = false, fairTurn = false, fairSkip = false, fairLeft = Infinity
   const FAIR_MS = 1500, FAIR_LONG_MS = 8, FAIR_SLOW_MS = 10 * FAIR_MS, FAIR_BUDGET_MS = 1, FAIR_GATE_STEPS = 24, FAIR_CLOSE_MS = 16
   const kindFirst = new Map()
   let lookTurned = false
@@ -23532,18 +23532,31 @@ const background = (() => {
       else setTimeout(() => pump(null), 0)
     }
     if (document.hidden) setTimeout(after, 32); else requestAnimationFrame(() => setTimeout(after, 0))
+    lookPumpSoon()
+  }
+  function lookPumpSoon() {
+    if (lookPumpSet || document.hidden || typeof lookPending === 'undefined' || !lookPending || !livePlay() || !jobs.has('look')) return
+    lookPumpSet = true
+    requestAnimationFrame(() => setTimeout(() => {
+      lookPumpSet = false
+      if (!lookPending || !livePlay()) return
+      if (slicedAt !== frameNo) slice(null, true)
+      lookPumpSoon()
+    }, 0))
   }
   function pump(deadline) {
     scheduled = false
     try { slice(deadline) } finally { if ([...jobs.values()].some(j => !j.waiting)) schedule() }
   }
-  function slice(deadline) {
+  function slice(deadline, onlyLook = false) {
     const rush = typeof startingGame !== 'undefined' && startingGame
     const hidden = typeof document !== 'undefined' && document.hidden, lastFr = frameLog.at(-1)
     let slow = false
     if ((lastFr?.ms || 0) >= 40) for (const k of jobs.keys()) if (k.startsWith('rig:') || k === 'street-kit') { slow = true; break }
     const play = livePlay() && !hostLoading && !hidden && !slow
     const start = realNow(), deferred = new Set()
+    slicedAt = frameNo
+    if (onlyLook) for (const j of jobs.values()) if (j.key !== 'look' && j.key !== 'real-textures') deferred.add(j)
     let steps = 0
     const soft = paceOff(), upCap = uploadCapKB()
     const rest = !rush && !soft && (gpuLast.links || gpuLast.upKB > upCap)
@@ -23555,7 +23568,7 @@ const background = (() => {
     yielding = yieldGpu
     if (yieldGpu) heldAt = realNow()
     gpuPause = rest || gated || yieldGpu && realNow() - yieldStepAt < YIELD_EVERY_MS
-    const fair = !rush && !hostLoading && !hidden && livePlay() && fairTurn && (lastFr?.js || 0) >= 11
+    const fair = !onlyLook && !rush && !hostLoading && !hidden && livePlay() && fairTurn && (lastFr?.js || 0) >= 11
     let lookOpen = !rush && !hostLoading && !hidden && livePlay() && !!lookPending
     lookTurned = lookOpen
     if (!fair) fairTurn = true
@@ -23778,7 +23791,7 @@ function warmMatSig(m) {
   const flags = (+!!m.vertexColors) | (+!!m.flatShading << 1) | (+!!m.transparent << 2) | (+(m.alphaTest > 0) << 3) | (+!!m.alphaHash << 4) | (+!!m.fog << 5) | (+!!m.toneMapped << 6) | (+!!m.depthWrite << 7) | (+!!m.dithering << 8) | (+!!m.premultipliedAlpha << 9) | (+!!m.wireframe << 10) | (+!!m.sizeAttenuation << 11) | (+!!m.map?.isDataArrayTexture << 12)
   return m.type + ':' + m.side + ':' + (m.normalMapType || 0) + ':' + (m.depthPacking || 0) + ':' + m.blending + ':' + maps + ':' + flags + ':' + custom + ':' + unkeyed + ':' + defs
 }
-function* compileObjects(root, cam = camera, target = scene, setup = null, lit = null, preNodes = null) {
+function* compileObjects(root, cam = camera, target = scene, setup = null, lit = null, preNodes = null, pend = null) {
   if (!root || renderHeadless) return
   const objects = (preNodes || (yield* sceneNodes(root))).filter(o => o.material)
   const seen = new Set(), epoch = graphics.lost
@@ -23787,7 +23800,7 @@ function* compileObjects(root, cam = camera, target = scene, setup = null, lit =
   const sliceMs = phase === 'playing' && !startingGame ? 2.5 : 3
   let batch = [], t0 = realNow(), made = 0, heavy = false
   for (const o of objects) {
-    if (realNow() - t0 > sliceMs) { if (batch.length) yield Promise.all(batch); else yield; batch = []; made = 0; heavy = false; t0 = realNow() }
+    if (realNow() - t0 > sliceMs) { if (batch.length && !pend) yield Promise.all(batch); else { if (pend) pend.push(...batch); yield } batch = []; made = 0; heavy = false; t0 = realNow() }
     const g = o.geometry
     const kind = [o.type, !!o.isInstancedMesh, !!o.instanceColor, o.receiveShadow, g?.attributes.color?.itemSize, !!g?.attributes.skinIndex, g?.morphAttributes.position?.length || 0, !!g?.attributes.tangent, !!g?.attributes.uv, !!g?.attributes.uv1, !!g?.attributes.normal].join('/')
     const key = (Array.isArray(o.material) ? o.material : [o.material]).map(m => m?.uuid + ':' + m?.version).join(',') + '/' + kind + '/' + (g?.type || '') + '/' + (o.fxKind || '') + '/' + (o.fxSolid ? 1 : 0) + '/' + (o.userData?.normalMaterial?.uuid || '')
@@ -23816,13 +23829,13 @@ function* compileObjects(root, cam = camera, target = scene, setup = null, lit =
     }
     const maxBatch = startingGame ? 4 : 3
     if (made && !softGL() && made >= maxBatch || realNow() - t0 > 2.5) {
-      if (batch.length) yield Promise.all(batch)
+      if (pend) { pend.push(...batch); yield } else if (batch.length) yield Promise.all(batch)
       if (made && !startingGame && (background.frames(1)[0]?.ms || 0) >= QUIET_FRAME_MS) yield* quietFrames()
       batch = []; made = 0; heavy = false; t0 = realNow()
     }
   }
-  if (batch.length) yield Promise.all(batch)
-  if (epoch !== graphics.lost) yield* compileObjects(root, cam, target, setup, lit)
+  if (pend) pend.push(...batch); else if (batch.length) yield Promise.all(batch)
+  if (epoch !== graphics.lost) yield* compileObjects(root, cam, target, setup, lit, null, pend)
 }
 let landingSeed = null, landingTimer = 0, landingReady = ''
 const landingSize = () => { const L = LEVELS[0], g = L.gen && { ...L.gen, ...['city', 'faustland'].includes(L.gen.kind) && CITY_SIZES[settings.city] && { size: CITY_SIZES[settings.city] } }; return g ? clamp(g.size | 0, 1, 32) : 0 }
@@ -33652,6 +33665,7 @@ function* warmSceneSteps(name, roots = null) {
   if (renderHeadless || !renderer || !camera || !scene.fog) return
   const all = roots || [interiorWarmProbe(), dsWarmProbe(), ringWarmProbe(), scene, faustState?.skyScene, faustState?.skyOccluder, fxWarmed, rigWarmProbe(), ...(periodFleet?.warmRoots || []), ...(boatFleet?.warmRoots || []), chainAssets().warm, ...(mcWarmProbes || []), slBabyWarmProbe || slBabyKit?.pool?.[0]?.o].filter(Boolean), R = realState
   const target = name === 'realistic' ? R?.t?.hdr || null : name === 'ink' ? inkPost?.target || null : null
+  const pend = lookPending?.name === name && !compileSignal.broken && renderer.extensions.has('KHR_parallel_shader_compile') ? [] : null
   for (const root of all) {
     const part = 'warm ' + name + ' ' + (root === scene ? 'scene' : root === faustState?.skyScene ? 'sky' : root.name || 'part')
     const sky = root === faustState?.skyScene || !!root.userData?.skyWarm
@@ -33662,7 +33676,7 @@ function* warmSceneSteps(name, roots = null) {
     yield* uploadTextures(root, nodes)
     background.mark(part + ' compile')
     const cam = sky && faustState?.skyCamera ? faustState.skyCamera : camera, targetScene = root === faustState?.skyOccluder ? root : sky && faustState?.skyScene ? faustState.skyScene : scene
-    yield* compileObjects(root, cam, targetScene, warmSetup(name, target, R, false, sky), null, nodes)
+    yield* compileObjects(root, cam, targetScene, warmSetup(name, target, R, false, sky), null, nodes, pend)
     if (name === 'ink' && inkPost?.separateNormals)
       yield* compileObjects(root, cam, targetScene, warmSetup(name, inkPost.normalTarget, R, true, sky), null, nodes)
     if (renderer.shadowMap.enabled) {
@@ -33694,6 +33708,7 @@ function* warmSceneSteps(name, roots = null) {
       }
     }
   }
+  if (pend?.length) yield Promise.all(pend)
 }
 const FIRST_DRAW = { layer: 31, frameMs: 3 }
 const firstDrawn = Object.assign(new Set(), { tags: new Map() })
