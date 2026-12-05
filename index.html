@@ -42408,7 +42408,7 @@ const lensView = { r: null, me: null, mine: undefined, ease: new Map(), cap: { p
 function lensFade(o) {
   const r = lensView.r, me = lensView.me
   let want = 1
-  if (me && o.id === (seatOf(me)?.[0]?.id ?? me.ride?.[0])) { lensView.ease.delete(o.id); return 1 }
+  if (me && (o.id === (seatOf(me)?.[0]?.id ?? me.ride?.[0]) || me.parts?.jack?.phase >= 2 && o.id === me.parts.jack.car.id)) { lensView.ease.delete(o.id); return 1 }
   if (r && me && o.id !== lensView.mine && o.heldBy === undefined) {
     const R = objR(o.K), d = Math.hypot(r.x - o.x, r.y - o.y, r.z - o.z)
     if (d <= 2.5 * R + 3) {
@@ -51006,7 +51006,7 @@ function reconcile(a) {
   }
   predicted.spawnPick = null
 
-  if (predicted.ride || predicted.grabBy !== undefined) {
+  if (predicted.ride || predicted.grabBy !== undefined || predicted.parts?.jack && !seatOf(predicted)) {
     reconcileErr = replaySteps = 0
     if (objErr <= REWIND_EPS) return
     restore()
@@ -52299,7 +52299,8 @@ function partsStep(c, inp, dt) {
     const tapped = S.press < GRAB.pull && !S.pulled
     S.press = -1; S.pulled = false
     if (tapped && !S.car && typeof faustSewTap === 'function' && faustSewTap(c)) { c.useT = USE_S; return true }
-    if (S.car && objs.includes(S.car) && seat(S.car) && jackable(c, S.car) && jackStart(c, S, S.car, inp)) return true
+    if (S.car && objs.includes(S.car) && seat(S.car) && jackable(c, S.car)) { jackStart(c, S, S.car, inp); return true }
+    if (S.car && objs.includes(S.car) && seat(S.car) && boardable(c, S.car)) { jackStart(c, S, S.car, inp, S.car.riders.findIndex((r, i) => r === undefined && fits(c, S.car, i))); return true }
     if (S.car && objs.includes(S.car) && seat(S.car)) { c.useT = USE_S; sit(c, S.car, S.car.riders.findIndex((r, i) => r === undefined && fits(c, S.car, i))) }
     return true
   }
@@ -52320,10 +52321,66 @@ function partsPullDone(c, S) {
   partsEmit('rip', o, p, c)
   if (canLift(c, o)) liftUp(o, c)
 }
-const JACK = { flank: 1.5, ripAt: 0.45, flingAt: 0.40, slamAt: 0.25, speed: 8.5, lift: 4.5, stand: 0.65, near: 0.3, hand: 0.35, walk: 6, len: [0.65, 0.70, 0.50, 0.45], clips: ['jack_rip', 'jack_fling', 'jack_enter', 'jack_slam'] }
+const JACK = { flank: 1.5, ripAt: 0.45, flingAt: 0.40, slamAt: 0.25, speed: 8.5, lift: 4.5, stand: 0.65, hand: 0.35, glide: 6.5, glideT: [0.15, 1], reach: 6.5, corner: 0.45, side: 0.5, graze: 0.5, touch: 0.1, squeeze: 0.3, slip: 1, ease: 0.25, hug: [0.55, 0.42], dip: 0.5, seatAt: 0.85, len: [0.65, 0.70, 0.50, 0.45], clips: ['jack_rip', 'jack_fling', 'jack_enter', 'jack_slam'] }
 const partsBoneHand = new Map(), jackV = new THREE.Vector3()
 const jackKeys = inp => ({ f: Math.sign(inp.f || 0), r: Math.sign(inp.r || 0), j: !!inp.j, fire: !!(inp.pf ?? inp.fire), alt: !!(inp.pa ?? inp.alt), sprint: !!inp.sprint })
-const jackDoors = (c, o) => carDoorsOf(o).filter(d => d.on && d.seat === 0).sort((a, b) => Math.hypot(a.at[0] - c.x, a.at[2] - c.z) - Math.hypot(b.at[0] - c.x, b.at[2] - c.z))
+const jackDoors = (c, o) => carDoorsOf(o).filter(d => d.seat === 0 || d.seat === 1 && o.riders[1] === undefined).sort((a, b) => Math.hypot(a.at[0] - c.x, a.at[2] - c.z) - Math.hypot(b.at[0] - c.x, b.at[2] - c.z))
+function jackAt(c, x, z) {
+  const y0 = c.y + 1, d = staticRay(x, y0, z, 0, -1, 0, 3)
+  return [x, d < 3 ? y0 - d + c.h + c.r + 0.02 : c.y, z]
+}
+let jackCb = null, jackCap = null, jackFrom = null, jackTo = null
+function jackSweep(a, b) {
+  if (!jackCb) { jackCb = new A.AllHitsConvexResultCallback(rayFrom, rayTo); jackCb.set_m_collisionFilterGroup(RAY_CAST); jackFrom = new A.btTransform(); jackTo = new A.btTransform(); jackCap = new A.btCapsuleShape(JACK.squeeze, 1) }
+  jackFrom.setIdentity(); rayFrom.setValue(a[0], a[1] + WALL_STEP, a[2]); jackFrom.setOrigin(rayFrom)
+  jackTo.setIdentity(); rayTo.setValue(b[0], b[1] + WALL_STEP, b[2]); jackTo.setOrigin(rayTo)
+  jackCb.set_m_collisionFilterMask(G_STATIC | G_OBJ); jackCb.get_m_hitCollisionObjects().clear(); jackCb.get_m_hitFractions().clear(); jackCb.set_m_closestHitFraction(1)
+  jackCb.get_m_hitNormalWorld().clear(); jackCb.get_m_hitPointWorld().clear()
+  world.convexSweepTest(jackCap, jackFrom, jackTo, jackCb, 0)
+  return jackCb
+}
+function jackFree(c, o, a, b) {
+  const dx = b[0] - a[0], dz = b[2] - a[2], l = Math.hypot(dx, dz), me = A.getPointer(o.body)
+  if (l < 1e-3) return 1
+  const H = jackSweep(a, b), F = H.get_m_hitFractions(), N = H.get_m_hitNormalWorld(), B = H.get_m_hitCollisionObjects()
+  let f = 1
+  for (let k = 0; k < F.size(); k++) {
+    const n = N.at(k), into = (n.x() * dx + n.z() * dz) / l
+    if (Math.abs(n.y()) >= WALL_NY) continue
+    if (A.getPointer(B.at(k)) === me ? into < -JACK.graze && (1 - F.at(k)) * l > JACK.touch : into < -0.1) f = Math.min(f, F.at(k))
+  }
+  return f
+}
+const jackClear = (c, o, a, b) => jackFree(c, o, a, b) >= 1
+function jackStand(c, o, d) {
+  const far = JACK.stand + 1, a = jackAt(c, d.at[0] + d.out[0] * far, d.at[2] + d.out[2] * far), b = jackAt(c, d.at[0] + d.out[0] * JACK.stand, d.at[2] + d.out[2] * JACK.stand), me = A.getPointer(o.body)
+  const H = sweepHits(c, a[0], a[1] + WALL_STEP, a[2], b[0], b[1] + WALL_STEP, b[2], G_OBJ), F = H.get_m_hitFractions(), B = H.get_m_hitCollisionObjects()
+  let f = 1
+  for (let k = 0; k < F.size(); k++) if (A.getPointer(B.at(k)) === me) f = Math.min(f, F.at(k))
+  return far - (far - JACK.stand) * f + JACK.touch / 2
+}
+function jackPlan(c, o) {
+  const shape = VEHICLE_SHAPES[vehicleOf(o.K)?.name], hw = (shape?.w ?? 2) / 2, hl = (shape?.l ?? 5) / 2, Fw = rotq(o.q, [0, 0, -1]), me = [c.x, c.y, c.z]
+  let best = null
+  for (const d of jackDoors(c, o)) {
+    const st = jackStand(c, o, d), P = jackAt(c, d.at[0] + d.out[0] * st, d.at[2] + d.out[2] * st)
+    const ways = [[P], ...[hw + st, ...JACK.hug.map(h => hw + h)].flatMap(side => [1, -1].map(e => [jackAt(c, o.x + d.out[0] * side + Fw[0] * e * (hl + JACK.corner), o.z + d.out[2] * side + Fw[2] * e * (hl + JACK.corner)), P]))]
+    for (const w of ways) {
+      let L = 0, a = me
+      for (const b of w) { L += Math.hypot(b[0] - a[0], b[2] - a[2]); a = b }
+      const cost = L + (d.seat ? JACK.side : 0)
+      if (L > JACK.reach || best && cost >= best.cost) continue
+      a = me
+      if (w.every(b => { const ok = jackClear(c, o, a, b); a = b; return ok })) best = { d, w, L, cost, st }
+    }
+  }
+  if (best) return best
+  for (const d of jackDoors(c, o)) {
+    const st = jackStand(c, o, d), P = jackAt(c, d.at[0] + d.out[0] * st, d.at[2] + d.out[2] * st), l = Math.hypot(P[0] - me[0], P[2] - me[2]), k = l > 0 ? Math.max(0, jackFree(c, o, me, P) - JACK.touch / l) : 1
+    if ((1 - k) * l <= JACK.slip && (!best || (1 - k) * l < best.gap)) best = { d, w: [me.map((v, i) => v + (P[i] - v) * k)], L: k * l, st, part: true, gap: (1 - k) * l }
+  }
+  return best
+}
 const jackBoneAt = o => { if (o.heldBy === undefined && !objHeld.has(o.id) || !carDoorRow(o.K)) return null; const b = partsBoneHand.get(o.heldBy ?? objHeld.get(o.id)); return b && performance.now() - b[3] < 120 ? b : null }
 function partsJackRig(a, R, M, t, code, age) {
   const clip = rigClip(M, JACK.clips[code - 8])
@@ -52342,10 +52399,19 @@ function jackable(c, o) {
   const driven = isHost ? !!o.traffic?.driver : trafficRemote.get(o.id)?.[1] === 1
   return driven && jackDoors(c, o).length > 0
 }
-function jackStart(c, S, o, inp) {
-  const d = jackDoors(c, o)[0]
+const boardable = (c, o) => !c.bot && !!o?.V && !o.V.fly && !o.K.boat && o.heldBy === undefined && !(c.dead > 0) && [0, 1].includes(o.riders.findIndex((r, i) => r === undefined && fits(c, o, i))) && jackDoors(c, o).length > 0
+function jackGhost(c, J, on) {
+  const bh = c.body?.getBroadphaseHandle()
+  if (!bh || !A.getPointer(bh)) return
+  const g = bh.get_m_collisionFilterGroup(), m = bh.get_m_collisionFilterMask(), nm = on ? m & ~(G_OBJ | G_STATIC) : m | G_OBJ | G_STATIC
+  if (nm !== m) { world.removeRigidBody(c.body); world.addRigidBody(c.body, g, nm) }
+  J.ghost = on
+}
+function jackStart(c, S, o, inp, seat) {
+  const plan = jackPlan(c, o), d = plan?.d
   if (!d) return false
-  S.jack = { car: o, bit: d.bit, phase: -1, t: 0, ripped: false, thrown: false, fit: false, door: null, k0: jackKeys(inp), use: false, go: false, yaw: undefined, from: null, way: null, wi: 0 }
+  S.jack = { car: o, bit: d.bit, phase: -1, t: 0, ripped: false, thrown: false, fit: false, door: null, k0: jackKeys(inp), use: false, go: false, yaw: undefined, from: null,
+    way: plan.w, seat: seat ?? 0, empty: seat !== undefined, full: !plan.part, st: plan.st, p0: [c.x, c.y, c.z], T: clamp(plan.L / JACK.glide, JACK.glideT[0], JACK.glideT[1]) }
   c.useT = USE_S
   if (isHost) o.jackHold = true
   return true
@@ -52357,6 +52423,7 @@ function jackRip(c, J) {
 }
 function jackEnd(c, S, J, flee) {
   S.jack = null; S.act = 0; S.age = 0; S.pull = null; S.done = true
+  jackGhost(c, J, false)
   c.useT = USE_S
   const o = J.car
   if (!isHost || !o) return
@@ -52366,6 +52433,7 @@ function jackEnd(c, S, J, flee) {
 function jackTick(c, inp, dt) {
   const S = c.parts, J = S.jack, o = J.car
   if (!objs.includes(o) || c.dead > 0 || J.fail) return jackEnd(c, S, J, true)
+  if (o.car) { const n = o.V.wheels.at.length; for (let k = 0; k < n; k++) { o.car.applyEngineForce(0, k); o.car.setBrake(o.K.mass * -GRAV * TICK / n, k) } }
   if (J.phase < 3 && !J.thrown) {
     const k = jackKeys(inp), n = J.k0
     const fresh = (k.f && k.f !== n.f) || (k.r && k.r !== n.r) || (k.j && !n.j) || (k.fire && !n.fire) || (k.alt && !n.alt) || (k.sprint && !n.sprint) || (inp.use && !J.use)
@@ -52377,17 +52445,32 @@ function jackTick(c, inp, dt) {
   if (J.phase === -1) {
     const d = carDoorsOf(o).find(d => d.bit === J.bit)
     if (!d) return jackEnd(c, S, J, true)
-    const shape = VEHICLE_SHAPES[vehicleOf(o.K)?.name], hw = (shape?.w ?? 2) / 2, hl = (shape?.l ?? 5) / 2, R = rotq(o.q, [1, 0, 0]), Fw = rotq(o.q, [0, 0, -1])
-    if (!J.way) {
-      const rx = (c.x - o.x) * R[0] + (c.z - o.z) * R[2], zf = (c.x - o.x) * Fw[0] + (c.z - o.z) * Fw[2], end = zf >= 0 ? 1 : -1
-      J.way = rx > 0 ? [1, -1].map(sd => [o.x + R[0] * sd * (hw + 1) + Fw[0] * end * (hl + 1.2), o.z + R[2] * sd * (hw + 1) + Fw[2] * end * (hl + 1.2)]) : []
-    }
-    const last = J.wi >= J.way.length, tx = last ? d.at[0] + d.out[0] * JACK.stand : J.way[J.wi][0], tz = last ? d.at[2] + d.out[2] * JACK.stand : J.way[J.wi][1], gx = tx - c.x, gz = tz - c.z, far = Math.hypot(gx, gz)
     J.t += dt
-    if (!last && far < 0.7) J.wi++
-    J.go = (last ? far > JACK.near : true) && J.t < JACK.walk
-    J.yaw = J.go ? Math.atan2(-gx, -gz) : Math.atan2(c.x - d.at[0], c.z - d.at[2])
-    if (!J.go) { J.phase = 0; Object.assign(S, { act: 8, age: 0, done: true, grip: 'side', R: 0.5, pull: null }) }
+    if (J.way) {
+      const w = J.way, pts = [J.p0, ...w], u = Math.min(1, J.t / J.T)
+      if (J.full) w[w.length - 1] = jackAt(c, d.at[0] + d.out[0] * J.st, d.at[2] + d.out[2] * J.st)
+      let L = 0
+      for (let i = 1; i < pts.length; i++) L += Math.hypot(pts[i][0] - pts[i - 1][0], pts[i][2] - pts[i - 1][2])
+      const e = JACK.ease, q = 2 * e * (1 - e), su = u < e ? u * u / q : u > 1 - e ? 1 - (1 - u) * (1 - u) / q : (u - e / 2) / (1 - e), du = u < e ? 2 * u / q : u > 1 - e ? 2 * (1 - u) / q : 1 / (1 - e)
+      let left = L * su, i = 1
+      for (; i < pts.length - 1; i++) { const l = Math.hypot(pts[i][0] - pts[i - 1][0], pts[i][2] - pts[i - 1][2]); if (left <= l) break; left -= l }
+      const a = pts[i - 1], b = pts[i], l = Math.hypot(b[0] - a[0], b[2] - a[2]) || 1, k = Math.min(1, left / l), ux = (b[0] - a[0]) / l, uz = (b[2] - a[2]) / l, sp = u < 1 ? L * du / J.T : 0
+      const x = a[0] + (b[0] - a[0]) * k, y = a[1] + (b[1] - a[1]) * k, z = a[2] + (b[2] - a[2]) * k, end = w[w.length - 1]
+      if (jackFree(c, o, [c.x, c.y, c.z], [x, y, z]) < 1) {
+        if (Math.hypot(end[0] - c.x, end[2] - c.z) > JACK.slip) return jackEnd(c, S, J, true)
+        J.full = false
+      } else {
+        teleportBody(c.body, x, y, z, null, [ux * sp, 0, uz * sp])
+        Object.assign(c, { x, y, z, vx: ux * sp, vy: 0, vz: uz * sp }); J.yaw = Math.atan2(-ux, -uz)
+        if (u < 1) return
+      }
+    }
+    J.yaw = Math.atan2(c.x - d.at[0], c.z - d.at[2])
+    J.rip = J.full && d.on && !J.empty
+    if (!J.rip && !J.empty) J.tbit = jackDoors(c, o).map(q => [q.bit, castRay(q.at[0] + q.out[0] * 0.3, q.at[1], q.at[2] + q.out[2] * 0.3, q.out[0], 0, q.out[2], 3, RAY_GROUP | G_OBJ)]).sort((p, q) => q[1] - p[1])[0]?.[0]
+    if (J.empty) { J.phase = 2; J.from = [c.x, c.y, c.z]; jackGhost(c, J, true); Object.assign(S, { act: 10, age: 0, done: true, grip: 'side', R: 0.5, pull: null }) }
+    else if (J.rip) { J.phase = 0; Object.assign(S, { act: 8, age: 0, done: true, grip: 'side', R: 0.5, pull: null }) }
+    else { J.ripped = true; J.phase = 1; Object.assign(S, { act: 9, age: 0, done: true, grip: 'scruff', R: 0.4, pull: null }) }
   }
   else if (J.phase === 0) {
     if (S.act === 8 && !J.ripped && S.age >= JACK.ripAt) { J.ripped = true; jackRip(c, J) }
@@ -52395,14 +52478,17 @@ function jackTick(c, inp, dt) {
   }
   else if (J.phase === 1) {
     if (S.act === 9 && !J.thrown && S.age >= JACK.flingAt) { J.thrown = true; if (isHost) jackThrow(c, o, J) }
-    else if (!S.act) { J.phase = 2; J.from = [c.x, c.y, c.z]; if (isHost) o.jackDriver = true; Object.assign(S, { act: 10, age: 0, done: true, grip: 'side', R: 0.5, pull: null }) }
+    else if (!S.act) { J.phase = 2; J.from = [c.x, c.y, c.z]; jackGhost(c, J, true); if (isHost) o.jackDriver = true; Object.assign(S, { act: 10, age: 0, done: true, grip: 'side', R: 0.5, pull: null }) }
   }
   else if (J.phase === 2) {
-    const p = seatAt(o, onSeat(o.V.seats[0], c)), u = clamp(S.age / JACK.len[2], 0, 1), e = u * u * (3 - 2 * u), f = rotq(o.q, [0, 0, -1])
-    const x = J.from[0] + (p[0] - J.from[0]) * e, y = J.from[1] + (p[1] - J.from[1]) * e, z = J.from[2] + (p[2] - J.from[2]) * e
+    const p = seatAt(o, onSeat(o.V.seats[J.seat], c)), u = clamp(S.age / JACK.len[2], 0, 1), e = u * u * (3 - 2 * u), f = rotq(o.q, [0, 0, -1])
+    J.cross ??= carDoorsOf(o).find(d => d.bit === J.bit)?.seat !== J.seat
+    const x = J.from[0] + (p[0] - J.from[0]) * e, y = J.from[1] + (p[1] - J.from[1]) * e - (J.cross ? JACK.dip * Math.sin(Math.PI * e) : 0), z = J.from[2] + (p[2] - J.from[2]) * e
     teleportBody(c.body, x, y, z, null, [0, 0, 0])
-    Object.assign(c, { x, y, z, vx: 0, vy: 0, vz: 0, yaw: Math.atan2(-f[0], -f[2]) }); J.yaw = c.yaw
-    if (!S.act) { sit(c, o, 0); J.phase = 3; J.yaw = undefined; Object.assign(S, { act: 11, age: 0, done: true, grip: 'side', R: 0.5, pull: null }) }
+    Object.assign(c, { x, y, z, vx: 0, vy: 0, vz: 0, grounded: true, air: false, yaw: Math.atan2(-f[0], -f[2]) }); J.yaw = c.yaw
+    const done = !S.act || J.cross && u >= JACK.seatAt
+    if (done && o.riders[J.seat] !== undefined) return jackEnd(c, S, J, false)
+    if (done) { sit(c, o, J.seat); if (!J.rip || J.cross) { if (isHost) jackFit(c, o, J); return jackEnd(c, S, J, false) } J.phase = 3; J.yaw = undefined; Object.assign(S, { act: 11, age: 0, done: true, grip: 'side', R: 0.5, pull: null }) }
   }
   else if (J.phase === 3) {
     if (S.act === 11) { S.age += dt; if (S.age >= JACK.len[3]) { S.act = 0; S.age = 0 } }
@@ -52411,7 +52497,7 @@ function jackTick(c, inp, dt) {
   }
 }
 function jackThrow(c, o, J) {
-  const d = carDoorsOf(o).find(d => d.bit === J.bit)
+  const d = carDoorsOf(o).find(d => d.bit === (J.tbit ?? J.bit))
   if (!d || !slState) return
   const T = Math.round(tickAt || now()), ux = d.out[0], uz = d.out[2], n = Math.hypot(ux, uz) || 1, dx = ux / n, dz = uz / n
   const at = [d.at[0] + dx * 0.3, d.at[1] + 0.3, d.at[2] + dz * 0.3], id = 0x200000 + (++slState.exitN % 4096), [x2, z2] = slRunTo(at[0], at[2], dx, dz, 24)
@@ -52483,7 +52569,7 @@ function jackFit(c, o, J) {
     trafficState?.departures.push({ id: door.id, until: trafficClock() + 12 }); delete objSeeds[door.id]
   }
   const was = carPartOf(o)
-  carPartSet(o, (was?.m || 0) & ~J.bit, was ? was.l : [])
+  if (J.rip) carPartSet(o, (was?.m || 0) & ~J.bit, was ? was.l : [])
 }
 function partsFreeId() {
   if (objs.length >= OBJ_MAX) return -1
