@@ -14459,9 +14459,12 @@ function faustChunkNear(F, ci, cj) {
   const p = camera?.position, A = F.S * 48, x0 = ci * 96 - A, z0 = cj * 96 - A
   return p ? Math.hypot(Math.max(x0 - p.x, 0, p.x - x0 - 96), Math.max(z0 - p.z, 0, p.z - z0 - 96)) : Infinity
 }
+const FAUST_SPARE = 96
+let faustSeenN = 0
+const faustPlanOnly = (F, c) => !c.touched && !c.physics && !c.visual && !c.groundFirst && !F.cityJobs?.has(c.key) && F.visualJob?.chunk !== c && ![...faustIn.open.values()].some(O => O.c === c)
 function faustGet(ci, cj) {
   const F = faustState, key = faustKey(ci, cj)
-  if (F.chunks.has(key)) return F.chunks.get(key)
+  { const c = F.chunks.get(key); if (c) { c.seen = ++faustSeenN; return c } }
   const t = performance.now(), plan = faustPlan(F.seed, ci, cj, F.S), c = { key, plan, ci, cj, physics: null, visual: null }
   F.chunks.set(key, c); F.stats.plans++; F.stats.maxPlanMs = Math.max(F.stats.maxPlanMs, performance.now() - t)
   return c
@@ -14495,7 +14498,7 @@ function faustPhysics(c) {
   if (c.physics || !world) return
   const t = performance.now()
   const boxes = [...faustSubwayGround(faustState.seed, faustState.S, dsStanding(c.plan)).map(faustWorldBox), ...(c.plan.plinths || [])], tris = faustChunkTris(c.plan), solid = tris.length > 0
-  c.physics = addChunk(boxes, [c.ci, c.cj], tris, new Set(boxes.filter(b => b.slim)), solid)
+  c.touched = true; c.physics = addChunk(boxes, [c.ci, c.cj], tris, new Set(boxes.filter(b => b.slim)), solid)
   c.physics.tris = tris; c.physics.solid = solid; c.physics.boxList = boxes
   BOXES.push(...boxes); grown.add(c.key)
   craterRegrow({ a0: c.ci * 96 - ARENA, a1: (c.ci + 1) * 96 - ARENA, b0: c.cj * 96 - ARENA, b1: (c.cj + 1) * 96 - ARENA })
@@ -14580,7 +14583,7 @@ function faustPumpVisuals(F) {
     const c = best ? vis.splice(best, 1)[0] : vis.shift()
     if (!c || c.visual || jobs.has(c.key) || !F.selection.drawn.has(c.key)) continue
     if (bestP > maxActP) maxActP = bestP
-    jobs.add(c.key)
+    jobs.add(c.key); c.touched = true
     background.run('city:' + c.key, function* () {
       yield* faustVisualSteps(c)
     }, { priority: () => faustNearPriority(c, F.viewPoint, F.spawnPoint), near: () => faustChunkNear(F, c.ci, c.cj), cell: 96, stream: true, valid: () => faustState === F && F.chunks.get(c.key) === c && !!F.selection?.drawn.has(c.key) })
@@ -14607,19 +14610,24 @@ function faustStream(points, viewPoint) {
       return distance(a) - distance(b)
     })
     for (const c of wanted) if (core.has(c.key)) faustPhysics(c)
+    const spare = []
     for (const c of [...F.chunks.values()]) {
-      if (!keep.has(c.key) && !drawn.has(c.key)) { if (!c.dropQueued) { c.dropQueued = true; (F.dropQueue ||= []).push(c) } }
+      if (!keep.has(c.key) && !drawn.has(c.key)) { if (faustPlanOnly(F, c)) { c.dropQueued = false; spare.push(c) } else if (!c.dropQueued) { c.dropQueued = true; (F.dropQueue ||= []).push(c) } }
       else {
         c.dropQueued = false
         if (c.visual && !drawn.has(c.key)) { scarChunkDrop(c); worldGroup.remove(c.visual); c.visual.traverse(n => n.geometry?.dispose()); c.visual = null; faustSkyCell(c, true) }
         if (!drawn.has(c.key)) faustGroundFirstOff(c)
       }
     }
+    if (spare.length > FAUST_SPARE) { spare.sort((a, b) => (b.seen || 0) - (a.seen || 0)); for (const c of spare.slice(FAUST_SPARE)) { c.dropQueued = true; (F.dropQueue ||= []).push(c) } }
     faustDropQueue(F)
     F.selection = { signature, drawn, physics: wanted.filter(c => nearby.has(c.key) && !c.physics),
-      visuals: wanted.filter(c => drawn.has(c.key) && !c.visual && !F.cityJobs?.has(c.key) && F.visualJob?.chunk !== c) }
+      visuals: wanted.filter(c => drawn.has(c.key) && !c.visual && !F.cityJobs?.has(c.key) && F.visualJob?.chunk !== c),
+      ahead: [...new Set([...faustRange([viewPoint], detail + 1), ...faustRange(points, 3)])].filter(k => !F.chunks.has(k)).map(k => k.split(' ').map(Number))
+        .sort((a, b) => ((a[0] * 96 - ARENA + 48 - viewPoint[0]) ** 2 + (a[1] * 96 - ARENA + 48 - viewPoint[1]) ** 2) - ((b[0] * 96 - ARENA + 48 - viewPoint[0]) ** 2 + (b[1] * 96 - ARENA + 48 - viewPoint[1]) ** 2)) }
   }
   const next = budget() && F.selection.physics.shift(); if (next) faustPhysics(next)
+  else if (F.selection.ahead.length && budget()) { const k = F.selection.ahead.shift(); faustGet(k[0], k[1]) }
   if (F.materials) faustPumpVisuals(F)
   const work = realNow() - t
   F.frameWork += work; F.stats.maxFrameMs = Math.max(F.stats.maxFrameMs, F.frameWork)
@@ -16995,7 +17003,7 @@ function faustGroundFirst(F) {
       }
       if (cut) continue
       const m = new THREE.Mesh(g.geometry(), F.materials.stone); m.receiveShadow = true; m.name = 'city ground first'; if (activeLook === 'realistic' || lookPending?.name === 'realistic') realBoxes(m.geometry)
-      best.groundFirst = m; worldGroup.add(m); still(m)
+      best.touched = true; best.groundFirst = m; worldGroup.add(m); still(m)
       yield
     }
   }, { priority: () => faustGroundHot(F) ? 3.6 : 2.45, valid: () => faustState === F }).catch(e => frameFailed('city ground', e)).finally(() => { F.groundJob = null })
