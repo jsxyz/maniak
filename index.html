@@ -6719,9 +6719,90 @@ function faustNetTiles(pads) {
   for (const p of pads || []) { const hw = (p[2] - p[0]) / 2, hd = (p[3] - p[1]) / 2; if (Math.min(hw, hd) >= 3) out.push([p[0] + hw, p[1] + hd, Math.min(hw, hd, 14.3)]) }
   return out.sort((a, b) => b[2] - a[2]).slice(0, 12)
 }
+const WALK_LEG = { every: 400, arrive: 1.5, close: 6, inside: 12, keep: 12, same: 8, gain: 3, stall: 6000, far: 200, foot: 0.45, ring: 1.5, step: 5, probe: [0.5, -0.5, 1, -1, 1.5, -1.5, 2.2, -2.2], round: [90, 1.6, 10], giveUp: 3, body: 2.5, carry: 30000, front: [15, 6, 3] }
+function faustWalkRings(ci, cj) {
+  const st = slState
+  if (!st || ci < 0 || cj < 0 || ci >= st.S || cj >= st.S) return []
+  const key = ci + ' ' + cj, m = faustWalkMemo.get(key)
+  if (m && m.seed === st.seed) return m.rects
+  const c = st.cells.get(key), P = !c && (faustState?.chunks.get(faustKey(ci, cj))?.plan || st.plans?.get(faustKey(ci, cj)))
+  if (!c && !P) return []
+  const rs = c ? c.rings.map(g => g.r) : P.lots.map(slLotRing).filter(r => !P.diagonal || P.net || r[3] - r[0] - 384 < -21.2 || r[1] - r[2] - 384 > 21.2)
+  const rects = rs.filter(Boolean).map(r => [Math.min(r[0], r[2]), Math.min(r[1], r[3]), Math.max(r[0], r[2]), Math.max(r[1], r[3])])
+  faustWalkMemo.set(key, { seed: st.seed, rects })
+  if (faustWalkMemo.size > 64) faustWalkMemo.delete(faustWalkMemo.keys().next().value)
+  return rects
+}
+function faustWalkRingAt(x, z) {
+  const st = slState
+  if (!st) return null
+  const A = st.S * 48, ci = Math.floor((x + A) / 96), cj = Math.floor((z + A) / 96), m = WALK_LEG.ring
+  for (let i = ci - 1; i <= ci + 1; i++) for (let j = cj - 1; j <= cj + 1; j++) for (const r of faustWalkRings(i, j)) if (x > r[0] - m && x < r[2] + m && z > r[1] - m && z < r[3] + m) return r
+  return null
+}
+function faustWalkLeg(at, target, clear, direct) {
+  const K = WALK_LEG, clock = performance.now(), d = Math.hypot(target.x - at.x, target.z - at.z)
+  let F = at.navFin
+  if (!F || Math.hypot(F.tx - target.x, F.tz - target.z) > K.same) F = faustWalkNew(at, target, d, clock)
+  if (d < F.best - K.gain) { F.best = d; F.bt = clock }
+  else if (clock - F.bt > K.stall) { F.side = -F.side || 1; F.prev = null; if (F.wp) F.bad = { x: F.wp.x, z: F.wp.z }; F.wp = null; F.at = -1e9; F.best = d; F.bt = clock; F.flips = (F.flips | 0) + 1 }
+  if (clock - F.at < K.every && (F.wp ? Math.hypot(F.wp.x - at.x, F.wp.z - at.z) > K.arrive : F.open)) return F.wp ? { corner: F.wp, there: direct.there, pad: null } : direct
+  F.at = clock; F.open = false
+  const fy = at.y - (at.h || 0) - (at.r || 0) + K.foot, ux = (target.x - at.x) / d, uz = (target.z - at.z) / d, h = [], o = (at.r || 0.4) + 0.05, m = d - K.body
+  const e = Math.max(0.5, d - 0.3), s1 = staticRay(at.x - uz * o, fy, at.z + ux * o, ux, 0, uz, e), s2 = staticRay(at.x + uz * o, fy, at.z - ux * o, ux, 0, uz, e)
+  const ranged = !!at.bot?.far && at.gun === gunNamed([at.bot.far].flat()[0]) && d <= (at.bot.range || 0), wide = ranged || m < 0.5 || s1 >= m && s2 >= m, mouth = !ranged && wide && d < K.front[0] && Math.min(s1, s2) < e
+  if (mouth && clear(target.x, target.z, d)) {
+    if (!F.front || Math.hypot(F.front.tx - target.x, F.front.tz - target.z) > 0.5) {
+      const ty = target.y - (target.h || 0) - (target.r || 0) + K.foot
+      let bx = 0, bz = 0, bl = 0
+      for (let a = 0; a < 16; a++) { const vx = Math.sin(a * Math.PI / 8), vz = Math.cos(a * Math.PI / 8), L = staticRay(target.x, ty, target.z, vx, 0, vz, K.front[1]); if (L > bl + 0.01) { bl = L; bx = vx; bz = vz } }
+      const r = Math.max(0, Math.min(bl - 0.6, K.front[2]))
+      F.front = { tx: target.x, tz: target.z, x: target.x + bx * r, z: target.z + bz * r }
+    }
+    const q = F.front, dq = Math.hypot(q.x - at.x, q.z - at.z)
+    if (dq > K.arrive && clear(q.x, q.z, dq)) { F.wp = { x: q.x, y: target.y, z: q.z }; F.prev = null; return { corner: F.wp, there: direct.there, pad: null } }
+  }
+  if (d < K.arrive || wide && clear(target.x, target.z, d)) { F.wp = null; F.prev = null; F.open = true; return direct }
+  const t = staticRay(at.x, fy, at.z, ux, 0, uz, d, h), hx = h.length ? h[0] : at.x + ux * t, hz = h.length ? h[2] : at.z + uz * t
+  const R = faustWalkRingAt(hx, hz)
+  const tin = !!R && target.x > R[0] - K.ring && target.x < R[2] + K.ring && target.z > R[1] - K.ring && target.z < R[3] + K.ring
+  if (d < K.close && !R || tin && d < K.inside) { F.wp = null; F.prev = null; F.open = true; return direct }
+  if (R) {
+    const c = [[R[0], R[1]], [R[2], R[1]], [R[2], R[3]], [R[0], R[3]]].map(([x, z]) => ({ x: x + Math.sign(x - (R[0] + R[2]) / 2) * 0.6, y: target.y, z: z + Math.sign(z - (R[1] + R[3]) / 2) * 0.6 }))
+    let best = null, bc = Infinity
+    for (const q of c) {
+      const dq = Math.hypot(q.x - at.x, q.z - at.z)
+      if (dq < K.arrive || F.prev && Math.hypot(F.prev.x - q.x, F.prev.z - q.z) < 1 || F.bad && Math.hypot(F.bad.x - q.x, F.bad.z - q.z) < 1) continue
+      const cost = dq + Math.hypot(target.x - q.x, target.z - q.z)
+      if (cost < bc && clear(q.x, q.z, dq)) { bc = cost; best = q }
+    }
+    if (best) { const cur = c.find(q => Math.hypot(q.x - at.x, q.z - at.z) < K.arrive * 2); if (cur) F.prev = cur; F.wp = best; return { corner: best, there: direct.there, pad: null } }
+  }
+  if (d < K.close) { F.wp = null; return direct }
+  const order = F.side ? [...K.probe.map(a => Math.abs(a) * F.side), ...K.probe.map(a => -Math.abs(a) * F.side)] : K.probe
+  for (const a of order) {
+    const ca = Math.cos(a), sa = Math.sin(a), dx = ux * ca - uz * sa, dz = ux * sa + uz * ca
+    if (staticRay(at.x, fy, at.z, dx, 0, dz, K.step + 1) >= K.step + 1) { F.side = Math.sign(a); F.wp = { x: at.x + dx * K.step, y: target.y, z: at.z + dz * K.step }; return { corner: F.wp, there: direct.there, pad: null } }
+  }
+  F.wp = null
+  return direct
+}
+const faustWalkMemo = new Map()
+function faustWalkNew(at, target, d, clock) {
+  const O = at.navFin, keep = O && clock - O.t0 < WALK_LEG.carry
+  return at.navFin = { tx: target.x, tz: target.z, r: d + WALK_LEG.keep, wp: null, at: -1e9, prev: null, side: keep ? O.side : 0, best: d, bt: clock, flips: keep ? O.flips | 0 : 0, t0: keep ? O.t0 : clock }
+}
+const faustWalkSpent = (at, target) => { const F = at.navFin; return !!F && F.flips >= WALK_LEG.giveUp && Math.hypot(F.tx - target.x, F.tz - target.z) < WALK_LEG.same }
 function faustNetNav(net, at, target, clear) {
   const direct = { corner: null, there: target.y - faustCityY(net.seed, target.x, target.z, net.S) < 5, pad: null }
-  if (Math.hypot(at.x - target.x, at.z - target.z) < 24) return direct
+  if (clear && at.navFin && !faustWalkSpent(at, target) && Math.hypot(at.navFin.tx - target.x, at.navFin.tz - target.z) < WALK_LEG.same && Math.hypot(at.x - target.x, at.z - target.z) < at.navFin.r) return faustWalkLeg(at, target, clear, direct)
+  if (clear) {
+    const K = WALK_LEG, now = performance.now(), dT = Math.hypot(at.x - target.x, at.z - target.z), P = at.navProg
+    if (!P || Math.hypot(P.tx - target.x, P.tz - target.z) > K.same) at.navProg = { tx: target.x, tz: target.z, best: dT, t: now }
+    else if (dT < P.best - K.gain) { P.best = dT; P.t = now }
+    else if (now - P.t > K.stall && dT < K.far && !faustWalkSpent(at, target)) { P.best = dT; P.t = now; const F = at.navFin; if (F && Math.hypot(F.tx - target.x, F.tz - target.z) < K.same) F.r = Math.max(F.r, dT + K.keep); else faustWalkNew(at, target, dT, now); return faustWalkLeg(at, target, clear, direct) }
+  }
+  if (Math.hypot(at.x - target.x, at.z - target.z) < 24) return clear ? faustWalkLeg(at, target, clear, direct) : direct
   if (!net.nav) {
     const adj = new Map(), idx = new Map(), cellK = (x, z) => Math.floor(x / 96) + ' ' + Math.floor(z / 96)
     const link = (a, b) => { const k = faustNetKey(a[0], a[1]); if (!adj.has(k)) adj.set(k, []); adj.get(k).push(faustNetKey(b[0], b[1])) }
@@ -6746,11 +6827,14 @@ function faustNetNav(net, at, target, clear) {
       if (d < 90) cands.push([d, k, n])
     }
     cands.sort((p, q) => p[0] - q[0])
-    for (const [d, k, n] of cands.slice(0, 6)) if (d < 3 || clear(n.x, n.z, d)) { s = k; break }
+    const dT = Math.hypot(at.x - target.x, at.z - target.z)
+    let bc = Infinity
+    for (const [d, k, n] of cands.slice(0, 6)) { const c = d + Math.hypot(n.x - target.x, n.z - target.z); if (c < bc && (d < 3 || clear(n.x, n.z, d))) { bc = c; s = k } }
+    if (dT < WALK_LEG.round[0] && !faustWalkSpent(at, target) && bc > dT * WALK_LEG.round[1] + WALK_LEG.round[2]) { const F = at.navFin; if (F && Math.hypot(F.tx - target.x, F.tz - target.z) < WALK_LEG.same) F.r = Math.max(F.r, dT + WALK_LEG.keep); else faustWalkNew(at, target, dT, clock); return faustWalkLeg(at, target, clear, direct) }
     at.navS = [s, clock]
   }
   const t = nearest(target.x, target.z)
-  if (!s || !t || s === t) return direct
+  if (!s || !t || s === t) return clear ? faustWalkLeg(at, target, clear, direct) : direct
   const key = s + '>' + t
   let path = N.memo.get(key)
   if (!path) {
@@ -6773,7 +6857,17 @@ function faustNetNav(net, at, target, clear) {
     if (N.memo.size > 256) N.memo.delete(N.memo.keys().next().value)
     N.memo.set(key, path)
   }
-  const n0 = path.length ? net.nodes.get(path[0]) : null, passed = n0 && at.navLast && at.navLast[0] === path[0] && clock - at.navLast[1] < 4000 && Math.hypot(n0.x - at.x, n0.z - at.z) < 40
+  if (clear && path.length && !faustWalkSpent(at, target)) {
+    const dT = Math.hypot(at.x - target.x, at.z - target.z), K = WALK_LEG.round
+    if (dT < K[0]) {
+      let p = net.nodes.get(path[0]), L = Math.hypot(p.x - at.x, p.z - at.z)
+      for (let i = 1; i < path.length && L <= dT * K[1] + K[2]; i++) { const q = net.nodes.get(path[i]); L += Math.hypot(q.x - p.x, q.z - p.z); p = q }
+      L += Math.hypot(target.x - p.x, target.z - p.z)
+      if (L > dT * K[1] + K[2]) { const F = at.navFin; if (F && Math.hypot(F.tx - target.x, F.tz - target.z) < WALK_LEG.same) F.r = Math.max(F.r, dT + WALK_LEG.keep); else faustWalkNew(at, target, dT, clock); return faustWalkLeg(at, target, clear, direct) }
+    }
+  }
+  const n0 = path.length ? net.nodes.get(path[0]) : null, n1 = path.length > 1 ? net.nodes.get(path[1]) : null, held = clear && n1 ? Math.max(40, Math.hypot(n1.x - n0.x, n1.z - n0.z) + 5) : 40
+  const passed = n0 && at.navLast && at.navLast[0] === path[0] && clock - at.navLast[1] < 4000 && Math.hypot(n0.x - at.x, n0.z - at.z) < held
   const tGy = faustCityY(net.seed, target.x, target.z, net.S), onGround = target.y - tGy < 5
   for (let i = passed ? 1 : 0; i < path.length; i++) {
     const n = net.nodes.get(path[i])
@@ -6781,7 +6875,7 @@ function faustNetNav(net, at, target, clear) {
     if (i === 0) at.navLast = [path[0], clock]
   }
   direct.there = onGround
-  return direct
+  return clear ? faustWalkLeg(at, target, clear, direct) : direct
 }
 const NET_Y = { pad: 0.006, band: 0.016 }
 function faustNetKerbs(g, P, X, Z) { for (const _ of faustNetKerbsGen(g, P, X, Z)) {} }
@@ -15531,7 +15625,7 @@ function faustHeroHook(shader) {
   float faustFacing = saturate(dot(geometryNormal, geometryViewDir));
   reflectedLight.indirectDiffuse += faustHeroFill.rgb * BRDF_Lambert(material.diffuseColor) * mix(faustHeroFill.w, 1.0, faustFacing);
   reflectedLight.indirectSpecular += faustHeroRim.rgb * pow(1.0 - faustFacing, faustHeroRim.w)${cape};
-}
+${cape ? '  reflectedLight.indirectDiffuse += vCapeMark.y * smoothstep(0.0, 0.7, -(vec4(geometryNormal, 0.0) * viewMatrix).y) * ' + CAPE_UNDER.toFixed(2) + ' * faustHeroFill.rgb * BRDF_Lambert(diffuseColor.rgb) * mix(faustHeroFill.w, 1.0, faustFacing);\n' : ''}}
 `)
 }
 const FAUST_SURFACE = {
@@ -21032,7 +21126,7 @@ function faustInNav(at, target) {
   const B = aIn ? a.B : b.B, by = B.baseY || 0, ka = aIn && a.B === B ? a.k : 0, kb = bIn && b.B === B ? b.k : -1
   if (!aIn) {
     const D = B.door, dx = D.out[0] - at.x, dz = D.out[2] - at.z, d2 = dx * dx + dz * dz
-    if (d2 > 24 * 24) return faustNav(at, { x: D.out[0], y: by, z: D.out[2] })
+    if (d2 > 24 * 24) { const d0 = { x: D.out[0], y: by, z: D.out[2] }, fy = at.y - (at.h || 0) - (at.r || 0) + WALK_LEG.foot, n = faustNav(at, d0, (x, z, d) => staticRay(at.x, fy, at.z, (x - at.x) / d, 0, (z - at.z) / d, d) >= d - 1); return n?.corner ? n : { corner: d0, there: false, pad: null } }
     if (d2 > 9) return { corner: { x: D.out[0], y: by, z: D.out[2] }, there: false, pad: null }
     return { corner: { x: D.in[0], y: by, z: D.in[2] }, there: false, pad: null }
   }
@@ -40687,7 +40781,7 @@ const CAPE_MAX = [1.7, 1, 1], CAPE_GATHER = 0.4, CAPE_SLACK = 0.01, CAPE_ASIDE =
 const CAPE_IN = 0.002, CAPE_OUT = 0.006, CAPE_BAND = 0.03, CAPE_LYING = 0.7, CAPE_FOLD = 16
 const CAPE_WALK_BEND = [0.18, 0.24, 0.28], CAPE_RUN_BEND = [0.24, 0.24, 0.12], CAPE_TOP_W = [1.18, 0.98, 0.92], CAPE_RUN_WIDTH = [0.90, 0.98, 0.96], CAPE_OFF_BASE = 0.098, CAPE_OFF_MAX = 0.112, CAPE_OFF_RUN = 0.018, CAPE_OFF_RISE = 1.5, CAPE_LIFT_MAX = 0.3, CAPE_LIFT_MIN = 0.05, CAPE_SHIFT_MAX = 0.08, CAPE_KICK = 6, CAPE_W_MAX = 12, CAPE_RUN_HIPS = 0.9, CAPE_RUN_RIPPLE = [0.02, 0.04, 0.07], CAPE_RUN_RATE = 16
 const CAPE_CURL = 0.25, CAPE_FLUTTER = 0.12, CAPE_FLUTTER_RATE = 20
-const CAPE_SOFT = 0.02, CAPE_SOFT_F = 0.25, CAPE_SOFT_IN = 0.04, CAPE_RUN_GATHER = 0.37, CAPE_UP = 0, CAPE_ROOT_UP = 0.16, CAPE_ROOT_PLUMB = 0.227, CAPE_ROOT_LOW = 0.04, CAPE_ROOT_MAX = 1.0, CAPE_ROOT_FALL = 14, CAPE_DROOP = 0.9, CAPE_INERT = 0.85, CAPE_LIFT_RATE = 4, CAPE_ASIDE_RATE = 3, CAPE_RIM_CUT = 0.9
+const CAPE_SOFT = 0.02, CAPE_SOFT_F = 0.25, CAPE_SOFT_IN = 0.04, CAPE_RUN_GATHER = 0.37, CAPE_UP = 0, CAPE_ROOT_UP = 0.16, CAPE_ROOT_PLUMB = 0.227, CAPE_ROOT_LOW = 0.04, CAPE_ROOT_MAX = 1.0, CAPE_ROOT_FALL = 14, CAPE_AIR_IN = 9, CAPE_AIR_FALL = 7, CAPE_AIR_RISE = [0.04, -1.4, -1.2], CAPE_AIR_DROP = [0.7, 0.45, 0.5], CAPE_AIR_STIFF = 3, CAPE_AIR_WIDE = 0.3, CAPE_AIR_FLUTTER = 12, CAPE_AIR_WAVE = [0.04, 0.16, 0.24], CAPE_AIR_TRAIL = [0, 0.045, 0.02], CAPE_AIR_PLUNGE = [0.85, 0.8, 0.75], CAPE_AIR_PLUNGE_FROM = 11, CAPE_AIR_PLUNGE_OVER = 6, CAPE_AIR_FLAP = 19, CAPE_AIR_FLAPW = [0.08, 0.45, 0.6], CAPE_AIR_RIPPLE = 1, CAPE_AIR_RIPPLE_PLUNGE = 2.2, CAPE_AIR_GATHER = [0.2, 0.4, 0.45], CAPE_UNDER = 4, CAPE_UNDER_REAL = 1.2, CAPE_DROOP = 0.9, CAPE_INERT = 0.85, CAPE_LIFT_RATE = 4, CAPE_ASIDE_RATE = 3, CAPE_RIM_CUT = 0.9
 const CAPE_VAULT_STIFF = 3, CAPE_VAULT_FRESH = 0.1, capeBk = new THREE.Vector3(), capeBk2 = new THREE.Vector3()
 const CAPE_WALL = 0.06, CAPE_WALL_NEAR = 1.5, CAPE_WALL_EDGE = 1.44, CAPE_WALL_RATE = 30, CAPE_WALL_HARD = 0.005, CAPE_WALL_HOLD = 0.5, CAPE_WALL_SEE = 1.3, CAPE_WALL_IN = 7.5, CAPE_WALL_OUT = 1.0, CAPE_WALL_AHEAD = 0.15, CAPE_WALL_EASE = 42, CAPE_WALL_JERK = 0.012, CAPE_WALL_BACK = 0.65
 const capeP = new THREE.Vector3(), capeX = new THREE.Vector3(), capeY = new THREE.Vector3(), capeM = new THREE.Matrix4(), capeR = new THREE.Quaternion(), capeL3 = new THREE.Matrix3()
@@ -40987,7 +41081,8 @@ function rigCape(a, R, dt) {
   R.capeRun = run
   const mo = R.capeMorph ||= [0, 0, 0]
   R.capeFl = ((R.capeFl || 0) + h * CAPE_FLUTTER_RATE) % (2 * Math.PI)
-  mo[0] = run; mo[1] = run * Math.cos(R.capeFl); mo[2] = -run * Math.sin(R.capeFl)
+  const airVy = -(R.capeVy || 0), airRip = seated || prone || swimming ? 0 : (R.capeAir || 0) * (CAPE_AIR_RIPPLE * clamp(airVy / CAPE_AIR_FALL, 0, 1) + CAPE_AIR_RIPPLE_PLUNGE * clamp((airVy - CAPE_AIR_PLUNGE_FROM) / CAPE_AIR_PLUNGE_OVER, 0, 1)), rip = Math.max(run, airRip)
+  mo[0] = run; mo[1] = rip * Math.cos(R.capeFl); mo[2] = -rip * Math.sin(R.capeFl)
   if (M.capeMorphAt !== undefined) for (const m of R.lods) if (m?.morphTargetInfluences) for (let t = 0; t < 3; t++) m.morphTargetInfluences[M.capeMorphAt + t] = mo[t]
   capeArmsOff = shape > 0.35
   const lo = R.capeLo ||= R.cape.map(() => -Infinity), hi = R.capeHi ||= R.cape.map(() => Infinity), wants = R.capeWant ||= R.cape.map(() => 0)
@@ -41031,6 +41126,10 @@ function rigCape(a, R, dt) {
   R.capeSwV += (-R.capeSw * 40 - R.capeSwV * 9) * h; R.capeSw += R.capeSwV * h
   if (!S) { R.capeOff = R.capeSw = R.capeSwV = 0; lo.fill(-Infinity); hi.fill(Infinity) }
   const vault = a.moveState === 4 && !dying && !seated
+  const yNow = a.mesh.position.y, vyNow = R.capeY === undefined ? 0 : clamp((yNow - R.capeY) / Math.max(dt, 1e-3), -20, 20)
+  R.capeY = yNow; R.capeVy = (R.capeVy || 0) + (vyNow - (R.capeVy || 0)) * Math.min(1, h * 12)
+  R.capeAir = (R.capeAir || 0) + ((R.wasAir && !seated && !prone && !swimming && !vault && !(a.chainState?.[0] > 0) && !(a.moveState >= 3) ? 1 : 0) - (R.capeAir || 0)) * Math.min(1, h * CAPE_AIR_IN)
+  const fallK = clamp(-R.capeVy / CAPE_AIR_FALL, 0, 1), plungeK = clamp((-R.capeVy - CAPE_AIR_PLUNGE_FROM) / CAPE_AIR_PLUNGE_OVER, 0, 1) * R.capeAir
   const onFoot = !seated && !prone && !swimming && !vault && !R.wasAir && [RIG_GAIT, M.clips.idle, M.clips.walk, M.clips.run, M.clips.sprint].includes(R.name)
   const crouchK = !dying && !down && !seated && !swimming && !R.wasAir ? clamp((0.86 - (pelW - ground0)) / 0.34, 0, 1) : 0
   if (vault) capeBk.setFromMatrixPosition(R.bones.get('pelvis').matrixWorld).sub(capeBk2.setFromMatrixPosition(R.cape[0].parent.matrixWorld)).normalize()
@@ -41063,7 +41162,9 @@ function rigCape(a, R, dt) {
     const restB = !seated && !down && !dying && !swimming && !k && !nearBk ? 0.20 * (1 - run) : 0
     const rawW = dying ? 0 : down ? [-0.16, -0.10, -0.06][k] * (1 - uSit) + wantUp * uSit : lift * share + Math.sin(R.capePh - k * 1.1 + a.cid) * amp * ripple + pLim * pW + restB
     const fwd = Math.min(0, plumb + CAPE_ROOT_PLUMB)
-    const want = !k && !dying && !down && !seated && !swimming ? Math.max(Math.max(CAPE_ROOT_LOW, (nearBk ? 0.14 : 0.16 - 0.06 * run) + fwd), Math.min(0.34 - 0.12 * run, rawW + fwd)) : rawW
+    const wantG = !k && !dying && !down && !seated && !swimming ? Math.max(Math.max(CAPE_ROOT_LOW, (nearBk ? 0.14 : 0.16 - 0.06 * run) + fwd), Math.min(0.34 - 0.12 * run, rawW + fwd)) : rawW
+    const airUp = k ? clamp(plumb + CAPE_AIR_TRAIL[k] * Math.min(v, 12), CAPE_AIR_RISE[k], 0.6) : CAPE_AIR_RISE[0]
+    const want = R.capeAir > 0.01 ? wantG + (airUp + (CAPE_AIR_DROP[k] + (CAPE_AIR_PLUNGE[k] - CAPE_AIR_DROP[k]) * plungeK - airUp) * fallK + Math.sin(R.capeClock * CAPE_AIR_FLUTTER - k * 1.1 + a.cid) * CAPE_AIR_WAVE[k] * fallK + Math.sin(R.capeClock * CAPE_AIR_FLAP - k * 1.7 + a.cid) * CAPE_AIR_FLAPW[k] * plungeK - wantG) * R.capeAir : wantG
     wants[k] = want
     if (swimming) {
       if (!k) R.capeSwP = (R.capeSwP ?? 0) + (Math.min(1, Math.max(0, (0.75 - Math.abs(capeP.setFromMatrixPosition(R.bones.get('spine_03').matrixWorld).y - capeBk2.setFromMatrixPosition(R.bones.get('pelvis').matrixWorld).y) / Math.max(capeP.distanceTo(capeBk2), 0.01)) / 0.35)) - (R.capeSwP ?? 0)) * Math.min(1, h * 6)
@@ -41075,7 +41176,7 @@ function rigCape(a, R, dt) {
     const sf = Math.max(run, wallMove)
     const wantS = sf && lo[k] > -Infinity && !dying ? want + (Math.max(want, lo[k] - CAPE_SOFT_IN) - want) * sf : want
     if (onFoot && R.capeW[k] > 0 && R.capeT[k] >= Math.max(want, k ? CAPE_UP : CAPE_ROOT_UP) && !nearBk) R.capeW[k] = 0
-    if (down) { R.capeW[k] = 0; R.capeT[k] += (want - R.capeT[k]) * (1 - Math.exp(-h * 14)) } else { const sk = vault && k ? CAPE_VAULT_STIFF : 1; R.capeW[k] += ((wantS - R.capeT[k]) * 40 * sk - R.capeW[k] * 9 * Math.sqrt(sk)) * h; R.capeW[k] = Math.max(-CAPE_W_MAX, Math.min(CAPE_W_MAX, R.capeW[k])); R.capeT[k] += R.capeW[k] * h }
+    if (down) { R.capeW[k] = 0; R.capeT[k] += (want - R.capeT[k]) * (1 - Math.exp(-h * 14)) } else { const sk = vault && k ? CAPE_VAULT_STIFF : 1 + CAPE_AIR_STIFF * R.capeAir; R.capeW[k] += ((wantS - R.capeT[k]) * 40 * sk - R.capeW[k] * 9 * Math.sqrt(sk)) * h; R.capeW[k] = Math.max(-CAPE_W_MAX, Math.min(CAPE_W_MAX, R.capeW[k])); R.capeT[k] += R.capeW[k] * h }
     if (R.capeT[k] < lo[k]) { R.capeT[k] = lo[k]; R.capeW[k] = Math.max(R.capeW[k], 0) }
     if (R.capeT[k] > hi[k]) { R.capeT[k] = hi[k]; R.capeW[k] = Math.min(R.capeW[k], 0) }
     if (down) { const s0 = clamp(sit / 0.18, 0, 1), loD = (R.capeLoD ||= [0, 0, 0])[k] = [-0.26, -0.18, -0.12][k] * (1 - uSit) + Math.min([1.15, 0.85, 0.75][k], Math.max(k ? -0.18 : 0.22, plumb + (k ? -0.04 : 0.18))) * uSit, hiD = [-0.04, -0.02, 0][k] * (1 - s0) + Math.min([1.22, 0.95, 0.80][k], Math.max(loD, plumb + [1.20, 1.32, 1.35][k])) * s0; if (R.capeT[k] < loD) R.capeT[k] = loD; else if (R.capeT[k] > hiD) R.capeT[k] = hiD }
@@ -41117,7 +41218,7 @@ function rigCape(a, R, dt) {
       if (capeLying || down && R.capeSit < 0.25) S.near[k].length = 0
       if (!pass && !capeLying && !swimming) {
         const base = CAPE_TOP_W[k] ?? 1, runW = CAPE_RUN_WIDTH[k] ?? 1
-        const top = base + (runW - base) * shape, wide = R.capeG[k] > top ? Math.max(top, R.capeG[k] - 1.5 * hs) : Math.min(top, R.capeG[k] + 1.2 * hs)
+        const top = (base + (runW - base) * shape) * (1 + CAPE_AIR_WIDE * fallK * R.capeAir) * (1 - CAPE_AIR_GATHER[k] * plungeK), wide = R.capeG[k] > top ? Math.max(top, R.capeG[k] - 1.5 * hs) : Math.min(top, R.capeG[k] + 1.2 * hs)
         let gather = Math.max(1, top)
         for (const i of S.of[k]) {
           const p = S.pts[i]
@@ -41229,7 +41330,7 @@ function rigCape(a, R, dt) {
       }
       H[0] = hx; H[1] = hy; H[2] = hz
       if (!k && capeLying) continue
-      let hiK = !k && !down && !dying && !seated && !vault && !oppAny ? 0.36 : CAPE_MAX[k]
+      let hiK = !k && !down && !dying && !seated && !vault && !oppAny ? 0.36 + (CAPE_AIR_PLUNGE[0] - 0.36) * plungeK : CAPE_MAX[k]
       if (!down && !dying && !seated && backWall < CAPE_WALL_BACK) {
         const bwU = clamp((backWall - 0.45) / (CAPE_WALL_BACK - 0.45), 0, 1)
         const bwLim = [0.16 + 0.12 * bwU, -0.25 + 0.29 * bwU, -0.12 + 0.16 * bwU][k]
@@ -41300,6 +41401,7 @@ function capeShadeShader(shader, diffuse = 1) {
     .replace('pow(1.0 - faustFacing, faustHeroRim.w);', 'pow(1.0 - faustFacing, faustHeroRim.w) * (1.0 - ' + CAPE_RIM_CUT.toFixed(2) + ' * vCapeMark.x);')
     .replace('tone0 = mix(tone0, 0.92, keyEdge * 0.85);', 'tone0 = mix(tone0, 0.92, keyEdge * 0.85 * (1.0 - ' + CAPE_RIM_CUT.toFixed(2) + ' * vCapeMark.x));')
     .replace('#include <aomap_fragment>', '{ float capeSpec = 1.0 - 0.75 * vCapeMark.x - 0.15 * vCapeMark.y;\n    reflectedLight.directSpecular *= capeSpec; reflectedLight.indirectSpecular *= capeSpec; }\n' +
+      (shader.fragmentShader.includes('uniform vec4 faustHeroFill') ? '{ float capeUnder = vCapeMark.y * smoothstep(0.0, 0.7, -(vec4(geometryNormal, 0.0) * viewMatrix).y);\n    reflectedLight.indirectDiffuse += capeUnder * ' + CAPE_UNDER_REAL.toFixed(2) + ' * faustHeroFill.rgb * BRDF_Lambert(diffuseColor.rgb) * mix(faustHeroFill.w, 1.0, saturate(dot(geometryNormal, geometryViewDir))); }\n' : '') +
       (diffuse < 1 ? `  { float capeDif = 1.0 - ${(1 - diffuse).toFixed(3)} * vCapeMark.x;\n    reflectedLight.directDiffuse *= capeDif; reflectedLight.indirectDiffuse *= capeDif; }\n` : '') + '  ' + capeTexChunk('aomap_fragment', 'aoMap', 'vAoMapUv'))
 }
 function capeShadeMaterial(m) {
