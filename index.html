@@ -3664,7 +3664,7 @@ const LAG_ALLOW_MS = 250
 const interpCap = gapMs => 2 * gapMs + 50
 const maxRewind = hz => interpCap(1000 / hz) + LAG_ALLOW_MS
 const FLOOR_TOP = 0
-const REWIND_EPS = 0.05, OWN_BLEND_MS = 50, OWN_BLEND_MAX = 300, OWN_BLEND_PER_M = 180
+const REWIND_EPS = 0.05, OWN_BLEND_MS = 50, OWN_BLEND_MAX = 300, OWN_BLEND_PER_M = 180, OWN_SNAP_M = 1.5
 const KNOCK_S = 0.45
 const KNOCKDOWN = { at: 14, maniakAt: 24, fall: 0.72, getup: 1.13, total: 1.85 }
 const RUN = 0.6
@@ -24247,7 +24247,7 @@ const background = (() => {
         if (!next && lookOpen) { lookOpen = false; next = lookTurn(deferred); lookPick = !!next }
         if (!next) break
         if (next.cap > extraCap && !hostLoading && !slow && !away) extraCap = next.cap
-        const j = next, t = realNow(), progs0 = renderer?.info.programs?.length || 0, w0 = gpuWork(), l0 = gpuOpen.links + gpuOpen.shaders, k0 = gpuOpen.upKB; current = j; j.n = (j.n || 0) + 1
+        const j = next, t = realNow(), progs0 = renderer?.info.programs?.length || 0, w0 = gpuWork(), l0 = gpuOpen.links + gpuOpen.shaders, k0 = gpuOpen.upKB; current = j; j.stepAt = t; j.n = (j.n || 0) + 1
         if (fairPick) { stats.fair = (stats.fair || 0) + 1; fairTurn = false }
         j.ranAt = t
         try {
@@ -24293,6 +24293,7 @@ const background = (() => {
     },
     cancel(key) { const j = jobs.get(key); if (j) finish(j, false) },
     mark(text) { if (current) current.phase = text },
+    over(ms) { return !!current && realNow() - current.stepAt > ms },
     wake: schedule,
     noteProgram(name) { if (open.programs.length < 40) open.programs.push(name) },
     acc(name) { const t = performance.now(); if (name) accMap.set(name, (accMap.get(name) || 0) + t - accT); else accMap.clear(); accT = t },
@@ -24457,7 +24458,7 @@ function* compileObjects(root, cam = camera, target = scene, setup = null, lit =
   const sliceMs = phase === 'playing' && !startingGame ? 2.5 : 3
   let batch = [], t0 = realNow(), made = 0, heavy = false
   for (const o of objects) {
-    if (realNow() - t0 > sliceMs) { if (pend) { pend.push(...batch); if (pend.length >= background.pendCap) yield Promise.all(pend.splice(0)); else yield } else if (batch.length) yield Promise.all(batch); batch = []; made = 0; heavy = false; t0 = realNow() }
+    if (realNow() - t0 > sliceMs) { if (pend) { pend.push(...batch); if (pend.length >= background.pendCap) yield Promise.all(pend.splice(0)); else yield } else if (batch.length) yield Promise.all(batch); else yield; batch = []; made = 0; heavy = false; t0 = realNow() }
     const g = o.geometry
     const kind = [o.type, !!o.isInstancedMesh, !!o.instanceColor, o.receiveShadow, g?.attributes.color?.itemSize, !!g?.attributes.skinIndex, g?.morphAttributes.position?.length || 0, !!g?.attributes.tangent, !!g?.attributes.uv, !!g?.attributes.uv1, !!g?.attributes.normal].join('/')
     const key = (Array.isArray(o.material) ? o.material : [o.material]).map(m => m?.uuid + ':' + m?.version).join(',') + '/' + kind + '/' + (g?.type || '') + '/' + (o.fxKind || '') + '/' + (o.fxSolid ? 1 : 0) + '/' + (o.userData?.normalMaterial?.uuid || '')
@@ -24486,7 +24487,7 @@ function* compileObjects(root, cam = camera, target = scene, setup = null, lit =
     }
     const maxBatch = background.yielding ? (background.strict ? 1 : 3) : startingGame ? 4 : 3
     if (made && !softGL() && made >= maxBatch || realNow() - t0 > 2.5) {
-      if (pend) { pend.push(...batch); if (pend.length >= background.pendCap) yield Promise.all(pend.splice(0)); else yield } else if (batch.length) yield Promise.all(batch)
+      if (pend) { pend.push(...batch); if (pend.length >= background.pendCap) yield Promise.all(pend.splice(0)); else yield } else if (batch.length) yield Promise.all(batch); else yield
       if (made && !startingGame && (background.strict || !background.yielding) && (background.frames(1)[0]?.ms || 0) >= QUIET_FRAME_MS) yield* quietFrames()
       batch = []; made = 0; heavy = false; t0 = realNow()
     }
@@ -28884,6 +28885,7 @@ function driveStep(c, inp) {
   if (!s || s[1]) return
   if (s[0].V.fly) return
   if (s[0].V.sail) return
+  if (inp.released) inp = { ...inp, j: true }
   const o = s[0], V = o.V, W = V.wheels, v = o.body.getLinearVelocity(), fw = rotq(o.q, [0, 0, -1]), go = v.x() * fw[0] + v.y() * fw[1] + v.z() * fw[2]
   let f = clamp(inp.f || 0, -1, 1), brake = 0
   if (f * go < -0.5) { brake = 1; f = 0 }
@@ -34373,33 +34375,42 @@ function* warmSceneSteps(name, roots = null) {
   const target = name === 'realistic' ? R?.t?.hdr || null : name === 'ink' ? inkPost?.target || null : null
   const pend = lookPending?.name === name && !compileSignal.broken && renderer.extensions.has('KHR_parallel_shader_compile') ? [] : null
   for (const root of all) {
+    if (background.over(2)) yield
     const part = 'warm ' + name + ' ' + (root === scene ? 'scene' : root === faustState?.skyScene ? 'sky' : root.name || 'part')
     const sky = root === faustState?.skyScene || !!root.userData?.skyWarm
     background.mark(part + ' upload')
     const nodes = yield* sceneNodes(root)
+    if (background.over(2)) yield
     if (name === 'realistic' && R?.env) yield* realBoxesWarm(root, nodes)
     yield* inkPrepareSteps(nodes, sky)
+    if (background.over(2)) yield
     yield* uploadTextures(root, nodes)
+    if (background.over(2)) yield
     background.mark(part + ' compile')
     const cam = sky && faustState?.skyCamera ? faustState.skyCamera : camera, targetScene = root === faustState?.skyOccluder ? root : sky && faustState?.skyScene ? faustState.skyScene : scene
     yield* compileObjects(root, cam, targetScene, warmSetup(name, target, R, false, sky), null, nodes, pend)
+    if (background.over(2)) yield
     if (name === 'ink' && inkPost?.separateNormals)
       yield* compileObjects(root, cam, targetScene, warmSetup(name, inkPost.normalTarget, R, true, sky), null, nodes)
     if (renderer.shadowMap.enabled) {
       background.mark(part + ' shadows')
-      const shadows = nodes.filter(o => o.isMesh && o.castShadow)
+      if (background.over(2)) yield
+      let t0 = realNow()
+      const shadows = []
+      for (let i = 0; i < nodes.length; i++) { const o = nodes[i]; if (o.isMesh && o.castShadow) shadows.push(o); if ((i & 255) === 255 && (realNow() - t0 > 2 || background.over(2))) { yield; t0 = realNow() } }
       const depth = warmDepth ||= new THREE.MeshDepthMaterial({ depthPacking: THREE.RGBADepthPacking, side: THREE.BackSide })
       const lights = sceneLights(scene)
-      let t0 = realNow()
       const shadowTarget = sunLight?.shadow?.map || (warmShadowTarget ||= new THREE.WebGLRenderTarget(1, 1))
       const variants = []
       for (const o of shadows) {
+        if (realNow() - t0 > 2 || background.over(2)) { yield; t0 = realNow() }
         const m = Array.isArray(o.material) ? o.material[0] : o.material
         if (!m) continue
         const mat = o.customDepthMaterial || depth, side = m.shadowSide ?? DEPTH_SIDE[m.side]
         for (const s of mat.userData.periodDepth ? new Set([side, THREE.FrontSide, THREE.BackSide, THREE.DoubleSide]) : [side]) variants.push([o, m, mat, s])
       }
       for (const [o, m, mat, side] of variants) {
+        if (realNow() - t0 > 2 || background.over(2)) { yield; t0 = realNow() }
         const key = [mat.isMeshDepthMaterial ? 'depth' : mat.uuid, mat.customProgramCacheKey?.() || '', mat.depthPacking || 0, o.type, !!o.isInstancedMesh, !!o.geometry?.attributes.skinIndex, o.geometry?.morphAttributes.position?.length || 0, side, !!m.map, !!m.alphaMap, m.alphaTest > 0, !!(m.displacementMap && m.displacementScale !== 0), shadowTarget.texture.type, graphics.lost].join('/')
         if (warmedShadows.has(key)) continue
         yield* compileObjects(o, camera, scene, () => {
@@ -34410,7 +34421,6 @@ function* warmSceneSteps(name, roots = null) {
           return () => { for (let i = undo.length; i--;) { const [x, k, v] = undo[i]; x[k] = v } renderer.setRenderTarget(old) }
         }, lights)
         warmedShadows.add(key)
-        if (realNow() - t0 > 2) { yield; t0 = realNow() }
       }
     }
   }
@@ -51319,7 +51329,7 @@ function takeSeats(s) {
 let objVel = null, vehHp = null
 const exactRow = e => Array.isArray(e) && e.length === 14 && Number.isInteger(e[0]) && e[0] >= 0 && e[0] < OBJ_MAX && e.every(Number.isFinite) &&
   e.slice(1, 4).every(x => Math.abs(x) <= WORLD) && Math.abs(Math.hypot(...e.slice(4, 8)) - 1) < 0.01 && e.slice(8).every(x => Math.abs(x) < 200)
-let ownExact = null, ownHold = 0, ownHoldUsed = 0, ownBlend = null
+let ownExact = null, ownHold = 0, ownHoldUsed = 0, ownBlend = null, ownMoved = 0, replayN = 0
 const takeOwn = v => { ownExact = Array.isArray(v) && v.length === 6 && v.every(Number.isFinite) && Math.abs(v[0]) <= WORLD + 8 && Math.abs(v[2]) <= WORLD + 8 &&
   v[1] >= VOID_Y && v[1] <= LV.theme.lid && v.slice(3).every(x => Math.abs(x) < 200) ? v : null }
 function takeVel(v) {
@@ -52043,7 +52053,7 @@ const HOST_MSGS = {
     const seq = newest - (L - 1 - j)
     if (seq <= (inAck.get(id) || 0)) continue
     if (q.some(x => x.s === seq)) continue
-    if (q.length >= INQ_CAP) break
+    if (q.length >= INQ_CAP) skipInputs(id, q, MAX_INQ)
     const inp = INPUT_SCHEMA.decode(t, seq)
     let i = q.length
     while (i > 0 && q[i - 1].s > seq) i--
@@ -52539,7 +52549,9 @@ function reconcile(a) {
     ? OWN_PREDICTION.err(predAt, a)
     : Infinity
   const exOff = ownExact && predAt ? Math.hypot(predAt.x - ownExact[0], predAt.y - ownExact[1], predAt.z - ownExact[2]) : 0
-  const held = (ownHold !== ownHoldUsed || exOff > 0.0005) && !!predAt; ownHoldUsed = ownHold
+  const held = (ownHold !== ownHoldUsed || exOff > 0.0005) && !!predAt
+  if (replayN && replayN + pending.length > MAX_PENDING) { follow(); blend(); return }
+  ownHoldUsed = ownHold
   if (!held && reconcileErr <= REWIND_EPS && objErr <= REWIND_EPS && OWN_PREDICTION.agrees(predAt, a, web)) { follow(); blend(); replaySteps = 0; return }
 
   const pre = [predicted.x, predicted.y, predicted.z, predicted.warp || 0]
@@ -52565,17 +52577,18 @@ function reconcile(a) {
   seatSeq = 0
   if (partsKeep) { for (const k of Object.keys(predicted.parts)) if (!(k in partsKeep)) delete predicted.parts[k]; Object.assign(predicted.parts, partsKeep) }
   follow(); blend()
-  replaySteps = n; predJump = true
+  replaySteps = n; replayN += n; predJump = true
   const bx = pre[0] - predicted.x, by = pre[1] - predicted.y, bz = pre[2] - predicted.z, pp = prevPose.get(predicted)
   if (pre[3] === (predicted.warp || 0)) {
     if (pp) { pp[0] -= bx; pp[1] -= by; pp[2] -= bz }
-    if (Math.hypot(bx, by, bz) < 1.5) ownBlendAdd(bx, by, bz)
+    ownMoved += Math.hypot(bx, by, bz)
+    if (ownMoved < OWN_SNAP_M) ownBlendAdd(bx, by, bz); else ownBlend = null
   }
 }
 function ownBlendAdd(x, y, z) {
   const t = realNow(), o = ownBlend, k = o ? Math.exp(-(t - o.t) / o.tau) : 0
-  const bx = (o ? o.x * k : 0) + x, by = (o ? o.y * k : 0) + y, bz = (o ? o.z * k : 0) + z
-  ownBlend = { x: bx, y: by, z: bz, t, tau: clamp(Math.hypot(bx, by, bz) * OWN_BLEND_PER_M, OWN_BLEND_MS, OWN_BLEND_MAX) }
+  const bx = (o ? o.x * k : 0) + x, by = (o ? o.y * k : 0) + y, bz = (o ? o.z * k : 0) + z, d = Math.hypot(bx, by, bz)
+  ownBlend = d < OWN_SNAP_M ? { x: bx, y: by, z: bz, t, tau: clamp(d * OWN_BLEND_PER_M, OWN_BLEND_MS, OWN_BLEND_MAX) } : null
 }
 function ownBlendAt(t) {
   const o = ownBlend
@@ -62409,6 +62422,7 @@ function slFrame(t, dt, obl) {
   if (!LV.faust || !faustState || renderHeadless) return
   if (!slState || slState.seed !== faustState.seed || slState.S !== faustState.S) slReset()
   const st = slState, t0 = performance.now(); st.frame++
+  let pt = profT()
   if (!slKit) {
     slLoadKit()
     return
@@ -62451,6 +62465,7 @@ function slFrame(t, dt, obl) {
     for (const id of st.byId.keys()) addModCell(id)
     for (const id of slHold.keys()) addModCell(id)
   }
+  pt = profLap('sl cells', pt)
   const lineR = slLineRiders; lineR.length = 0
   const inCam = typeof faustIn === 'object' ? faustIn.camera : null
   const inPrisK = inCam?.inside && inCam.B?.atrium ? inCam.k : -1
@@ -62463,7 +62478,9 @@ function slFrame(t, dt, obl) {
       ag.line = L; lineR.push(ag)
     }
   }
+  pt = profLap('sl lines', pt)
   st.dtLast = dt; slLooseUpdate(obl, near, D.ped + 12, pushers)
+  pt = profLap('sl loose', pt)
   slAvoidBegin(); slAv.cx = cx; slAv.cz = cz; slAv.far2 = STREET.avoidR * STREET.avoidR
   const avCut2 = (STREET.avoidR + 2.5) * (STREET.avoidR + 2.5), pedCut2 = (D.ped + 2.5) * (D.ped + 2.5), bikeCut2 = (D.bike + 2.5) * (D.bike + 2.5)
   for (let ci = 0; ci < cellsNear.length; ci++) {
@@ -62487,6 +62504,7 @@ function slFrame(t, dt, obl) {
   }
   for (let li = 0; li < lineR.length; li++) slAvoidPose(lineR[li], T)
   slAvoidIndex(st.frame)
+  pt = profLap('sl pose', pt)
   slAv.drawn.length = 0
   for (const cell of cellsNear) {
     const ornOk = !!faustState.chunks.get(cell.key)?.visual?.parent
@@ -62504,8 +62522,10 @@ function slFrame(t, dt, obl) {
     if (p.hidden || p.scale <= 0.01 || p.rec || !near(p.x, p.z, D.bike) || !seen(p.x, (p.y || 0) + 1, p.z, 2.4)) continue
     e.cell = null; e.nd = e.far ? slNudgeFar(ag, p, dt) : slNudge(ag, p, slAvoidList(ag, p, pushers), slLineCell, dt); e.dr = st.frame; slAv.drawn.push(e)
   }
+  pt = profLap('sl nudge', pt)
   slAvoidSeparate(st.frame, dt)
   slAvoidCollide(st.frame, dt)
+  pt = profLap('sl avoid', pt)
   for (let ci = 0; ci < cellsNear.length; ci++) {
     const cell = cellsNear[ci], ornOk = !!faustState.chunks.get(cell.key)?.visual?.parent, ags = cell.agents
     for (let ai = 0; ai < ags.length; ai++) {
@@ -62590,6 +62610,7 @@ function slFrame(t, dt, obl) {
     if (!p.bikeDown) slBike(kit, lod, p)
     if (!p.hidden && p.scale > 0.01) { slFadeSet(ag, T, p, d); const g0 = partsGoreWord(ag.id), gg = ag.hat && d < 75 && !p.down && !p.dead && !(Math.floor(g0) & 32) ? g0 + 32 : g0, lk = ag.look || slLookForAgent(ag); slDrawSkinned(kit.bodies[ag.body], p, d, ag.tint, 1, gg, lk); if (d < 75 && ag.hat) slAccDraw(kit, ag, kit.bodies[ag.body], p, lk, g0); people++ }
   }
+  pt = profLap('sl draw', pt)
   for (const G of slRideGroups()) {
     const P = G.carrier.pose(T)
     if (Math.hypot(P.x - cx, P.y + G.ly - cy, P.z - cz) > D.ped + G.span && !G.agents.some(ag => st.byId.has(ag.id))) continue
@@ -62607,14 +62628,17 @@ function slFrame(t, dt, obl) {
   }
   if (st.lineup) slDrawLineup(kit, st.lineup, T, cx, cz)
   slDrawSky(kit, T, cx, cz)
+  pt = profLap('sl rides', pt)
   kit.leash.visible = ln > 0
   if (ln) { kit.leash.geometry.setDrawRange(0, ln * 8); const la = kit.leash.geometry.attributes.position; la.needsUpdate = true; la.clearUpdateRanges?.(); la.addUpdateRange?.(0, ln * 24) }
   for (const c of kit.root.children) if (c.isInstancedMesh) { c.visible = c.count > 0; if (!c.count) continue; c.instanceMatrix.needsUpdate = true; if (c.instanceColor) { c.instanceColor.needsUpdate = true; c.instanceColor.clearUpdateRanges?.(); c.instanceColor.addUpdateRange?.(0, c.count * 3) }
     if (c.userData.frame) { c.userData.frame.needsUpdate = true; c.userData.frame.clearUpdateRanges?.(); c.userData.frame.addUpdateRange?.(0, c.count * 4) }
     if (c.userData.look) { c.userData.look.needsUpdate = true; c.userData.look.clearUpdateRanges?.(); c.userData.look.addUpdateRange?.(0, c.count * 4) }
     if (c.instanceMatrix.clearUpdateRanges) { c.instanceMatrix.clearUpdateRanges(); c.instanceMatrix.addUpdateRange(0, c.count * 16) } }
+  pt = profLap('sl buffers', pt)
   slForget(st)
   if (!isHost) slPrune(T)
+  profLap('sl forget', pt)
   st.stats.people = people; st.stats.frameMs = st.stats.frameMs * 0.9 + (performance.now() - t0) * 0.1
 }
 const slLineCell = { rings: [] }, slLineRiders = []
@@ -67675,7 +67699,7 @@ function heatCamsFrame() {
     if (M) for (const p of M.parts) if (p.m.count < C.cap) p.m.setMatrixAt(p.m.count++, heatCamO.multiplyMatrices(heatCamW, p.local))
     for (const p of S.parts) { if (M && p.mount) continue; p.m.setMatrixAt(p.m.count++, heatCamO.multiplyMatrices(p.pv === 2 ? heatCamT : p.pv === 1 ? heatCamH : heatCamW, p.local)) }
   })
-  for (const S of K.sets.values()) for (const p of S.parts) if (p.m.count) p.m.instanceMatrix.needsUpdate = true
+  for (const S of K.sets.values()) for (const p of S.parts) { p.m.visible = p.m.count > 0; if (p.m.count) p.m.instanceMatrix.needsUpdate = true }
 }
 function heatCamWire() {
   const T = tickAt || now(), out = []
@@ -74341,14 +74365,25 @@ function heldInput(id) {
   inputs.set(id, r)
   return r
 }
+function skipInputs(id, q, keep) {
+  const gone = q.splice(0, q.length - keep), h = inputs.get(id) || IDLE_INPUT
+  for (const b of ['sh', 'sw', 'use', 'dis', 'pipe', 'car']) {
+    let n = gone.reduce((n, e) => n + (e[b] ? 1 : 0), 0)
+    for (const e of q) if (n > 0 && !e[b]) { e[b] = true; n-- }
+  }
+  for (const b of ['j', 'fire', 'alt', 'descend']) {
+    let was = h.released && (b === 'fire' || b === 'alt') ? gone[0][b] : h[b], pressed = false
+    for (const e of gone) { pressed ||= !!e[b] && !was; was = e[b] }
+    if (pressed && !q[0][b]) q[0][b] = true
+  }
+}
 function takeInput(id) {
   const q = inQ.get(id)
   if (!q) return inputs.get(id) || IDLE_INPUT
   if (conns.get(id)?.local) while (q.length > 1 && q[0].s === (inAck.get(id) || 0) + 1 && INPUT_SCHEMA.alike(q[0], q[1])) inAck.set(id, q.shift().s)
   if (q.length && q[0].s !== (inAck.get(id) || 0) + 1 && q.length < MAX_INQ) return heldInput(id)
-  let got = null
-  if (q.length > MAX_INQ) holdN.set(id, (holdN.get(id) || 0) + 1)
-  for (let n = 1 + (q.length > MAX_INQ ? 1 : 0); n > 0 && q.length; n--) got = q.shift()
+  if (q.length > MAX_INQ) { holdN.set(id, (holdN.get(id) || 0) + 1); skipInputs(id, q, INQ_FLOOR + 1) }
+  const got = q.shift()
   if (!got) return heldInput(id)
   inSeenAt.set(id, tickAt)
   inAck.set(id, got.s)
@@ -74560,6 +74595,7 @@ function simLap(name, s) { const t = realNow(); background.simAdd(name, t - s); 
 let simFrameN = 0
 function stepSim(t) {
   simFrameN++
+  ownMoved = replayN = 0
   let dt = (t - last) / 1000, own = dt > 1
   if (!document.hidden && dt < 1) { spiralRun = dt > spiralDt * 1.05 && lastSteps >= 3 ? spiralRun + 1 : Math.max(0, spiralRun - 1); spiralDt = dt }
   tickCap = document.hidden ? MAX_CATCHUP : spiralRun >= 3 ? 4 : spiralRun === 0 ? MAX_CATCHUP : tickCap
