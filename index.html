@@ -1228,7 +1228,7 @@ const TEXT = {
   kill: '§f{killer} §7dropped §f{victim} §8({weapon})',
   killVia: '{via} ({owner})',
   swungBody: 'Swung body',
-  keysHeld: 'holding: click swing or punt (sprint: punt) · right-click throw',
+  keysHeld: 'holding: click swing · sprint-click punt a person · click punt a dog, pram, ball or cone · right-click throw',
   padUnsupported: "This controller isn't supported in this browser",
   padText: 'Text', padCase: '⇧', padSpace: 'Space', padBackspace: '⌫', padClear: 'Clear', padDone: 'Done', padCancel: 'Cancel',
   padChat: 'Chat', padCode: 'Room code', padSeed: 'City seed', padName: 'Name',
@@ -28602,6 +28602,8 @@ function holdObjects() {
     const c = whoIs(o.heldBy)
     if (!c) { holdBy(o, null); continue }
     syncFromBody(c)
+    const hp = GAME.participantOf(c)?.grab && partsHeldPose(c.id, o, c.x, c.y, c.z, c.yaw, c, c)
+    if (hp) { putObject(o, [...hp.p, ...hp.q, 0, 0, 0, 0, 0, 0]); continue }
     putObject(o, [...(partsHand(c, o) || handOf(c, o)), ...(sweepHeldQ(c.id, o) ? sweepObjOut.q : o.K.limb || (carDoorRow(o.K) || dsPieceSwingRow(o.K)) && partsActOf(c.id)[0] === 5 ? clubOut.q : o.K.cover ? (partsActOf(c.id)[0] === 6 ? hammerOut.q : coverOut.q) : carryQ(c, o)), 0, 0, 0, 0, 0, 0])
   }
 }
@@ -40515,6 +40517,7 @@ function seatPose(a, R) {
 function rigAnimate(a, want, dt, t) {
   const R = a.rig, M = R.M, K = M.clips, H = 2 * (a.spec.h + a.spec.r), hold = a.hold, v = a.v || 0
   holdTouch(a, t)
+  restoreLate(R)
   restoreGaitPose(R)
   restoreMovePose(R)
   restoreSeatPose(R)
@@ -40762,7 +40765,9 @@ function rigAnimate(a, want, dt, t) {
   else R.downLift = 0
   if (R.lod < 2 && a.dying < 0 && !down && !airborne && !a.swimming && !SOLE.holds.has(hold) && !(a.chainState?.[0] >= 3 && a.chainState[0] < 6) && (M.boxGuard || bodyOf(a.spec.model) === 'maniak')) rigSoleFloor(a, R, rigFloor, dt)
   else R.soleLift = 0
+  partsLate(a, R)
   if (R.carryHold) rigCarry(a, R, overW)
+  partsHandSave(a, R)
   if (a.dealId !== undefined) dealRig(a, R, dt, t)
   rigCape(a, R, dt)
   if (hold === 'held' && a.noodle && R.lod < 2) noodleRig(a, R, a.noodle.b, a.noodle.w, a.noodle.g || 0)
@@ -43358,6 +43363,7 @@ function lensChar(o) {
 const objCounts = [], objListedSet = new Set(), objLimbSeen = new Set(), objHeldSet = new Set()
 function drawObjects(list, wheelsAt = () => null, byId = null) {
   if (!objGroup) return
+  partsCouple(list, byId)
   const T = objTmp || (objTmp = [new THREE.Matrix4(), new THREE.Vector3(), new THREE.Quaternion(), new THREE.Vector3(1, 1, 1), new THREE.Vector3()])
   while (objCounts.length < OBJECTS.length) objCounts.push(0)
   objCounts.fill(0)
@@ -51290,6 +51296,8 @@ function hostObjectsDrawn() {
 }
 const objectsDrawn = (others = []) => (objDrawn.clear(), isHost ? hostObjectsDrawn() : objectsAt(renderT).map(o => {
   const by = objHeld.get(o.id), c = by !== undefined && others.find(p => p.id === by), C = c && GAME.rows.of(c.cid), e = objEase.get(o.id)
+  const hp = C?.grab && partsHeldPose(c.id, o, c.x, c.y, c.z, c.yaw, C, c, true)
+  if (hp) { objEase.set(o.id, { at: hp.p.slice() }); return { ...o, held: true, x: hp.p[0], y: hp.p[1], z: hp.p[2], q: hp.q.slice() } }
   const ph = C && partsDrawHand(o, c, C)
   if (C) {
     const p = ph || handOf({ ...c, r: C.r, h: C.h }, { K: o.K, R: objR(o.K) })
@@ -53415,7 +53423,7 @@ function partsObjectKind(c, o) {
   return partsKindOf(o)
 }
 const partsKindOf = o => o.K.carry ? 'object' : PARTS[o.K.name] ? o.K.name : o.V || o.K.shape === 'hull' ? 'vehicle' : 'object'
-const partsGrip = (kind, R = 0) => { const g = PARTS[kind]?.grab?.grip || 'chest'; return g === 'chest' && R > 0.42 ? 'overhead' : g }
+const partsGrip = (kind, R = 0, K) => { if (K && SWEEP_POLE.has(K.name)) return 'pole'; if (K && CLUB_1H.has(K.name)) return 'club'; const g = PARTS[kind]?.grab?.grip || 'chest'; return g === 'chest' && R > 0.42 ? 'overhead' : g }
 
 function partsHeld(c) {
   const owner = !isHost && c === predicted ? myId : c.id
@@ -53700,7 +53708,7 @@ function partsStep(c, inp, dt) {
   if (S.act) {
     S.age += dt
     const A = S.act, P = A === 1 ? GRAB.punt : A === 2 ? GRAB.throw : null
-    if (P && !S.done && S.age >= (A === 1 ? P.drop : 0.12)) { S.done = true; if (held) partsLetGo(c, held, A === 1 ? 'punt' : 'throw') }
+    if (P && !S.done && S.age >= (A === 1 ? P.drop : S.rel || THROW_REL.base)) { S.done = true; if (held) partsLetGo(c, held, A === 1 ? 'punt' : 'throw') }
     if (A === 7 && !S.done && S.age >= GRAB.slam.hit) { S.done = true; if (held) partsLetGo(c, held, 'slam') }
     if (A === 3 && S.age >= GRAB.rip && !S.done) { S.done = true; partsPullDone(c, S) }
     if (A === 6 && !S.done && S.age >= HAMMER.T) { S.done = true; if (held) goreHammerLaunch(c, held) }
@@ -53713,7 +53721,7 @@ function partsStep(c, inp, dt) {
   if (S.jack) return true
   if (held) {
     c.threw = !!(fire || alt)
-    const person = held.src === 'char' || held.src === 'street' && held.kind === 'passerby', limb = held.src === 'object' && !!held.ref.K.limb, cover = held.src === 'object' && !!held.ref.K.cover, pole = held.src === 'object' && SWEEP_POLE.has(held.ref.K.name)
+    const person = held.src === 'char' || held.src === 'street' && held.kind === 'passerby', cover = held.src === 'object' && !!held.ref.K.cover, pole = held.src === 'object' && SWEEP_POLE.has(held.ref.K.name)
     if (person && S.rip >= 0) {
       if (!gripping) { const kept = S.ripGrab; S.rip = -1; S.ripGrab = false; if (!kept) { c.useT = USE_S; partsLetGo(c, held, 'drop') } }
       else { S.rip += dt; if (S.rip >= GRAB.pull) { S.rip = -1; S.ripGrab = false; Object.assign(S, { act: 3, age: 0, done: false, pull: { src: 'limb', held } }); c.useT = USE_S } }
@@ -53721,10 +53729,10 @@ function partsStep(c, inp, dt) {
     }
     if (useEdge && c.useT <= 0) { if (person) { S.rip = 0; S.ripGrab = false } else { c.useT = USE_S; partsLetGo(c, held, 'drop') } }
     else if ((fire || alt) && c.useT <= 0 && person && rageOn(c)) { Object.assign(S, { act: 2, age: 0, done: false, R: held.R, grip: partsGrip(held.kind, held.R) }); c.useT = USE_S }
-    else if (fire && c.useT <= 0 && !inp.sprint && (person || pole)) sweepStart(c, S, held)
-    else if (fire && c.useT <= 0 && !inp.sprint && held.src === 'object' && (carDoorRow(held.ref.K) || dsPieceSwingRow(held.ref.K))) { Object.assign(S, { act: 5, age: 0, done: false, R: held.R, grip: partsGrip(held.kind, held.R) }); c.useT = USE_S; held.ref.doorHit = null }
-    else if (fire && c.useT <= 0) { Object.assign(S, limb && !inp.sprint ? { act: 5, age: 0, done: false, R: held.R, grip: partsGrip(held.kind, held.R) } : { act: 1, age: 0, done: false, R: held.R, grip: partsGrip(held.kind, held.R), pt: puntPoint(c) }); c.useT = USE_S; if (limb) held.ref.clubHit = null }
-    else if ((alt || S.qAlt) && c.useT <= 0) { S.qAlt = false; Object.assign(S, { act: cover ? 6 : 2, age: 0, done: false, R: held.R, grip: partsGrip(held.kind, held.R) }); c.useT = USE_S }
+    else if (fire && c.useT <= 0 && (person && !inp.sprint || pole)) sweepStart(c, S, held)
+    else if (fire && c.useT <= 0 && held.src === 'object' && !partsKickable(held)) { Object.assign(S, { act: 5, age: 0, done: false, R: held.R, grip: partsGrip(held.kind, held.R, held.ref.K) }); c.useT = USE_S; held.ref.doorHit = null; held.ref.clubHit = null }
+    else if (fire && c.useT <= 0) { Object.assign(S, { act: 1, age: 0, done: false, R: held.R, grip: partsGrip(held.kind, held.R), pt: puntPoint(c) }); c.useT = USE_S }
+    else if ((alt || S.qAlt) && c.useT <= 0) { S.qAlt = false; Object.assign(S, { act: cover ? 6 : 2, age: 0, done: false, R: held.R, grip: partsGrip(held.kind, held.R, held.ref?.K), rel: held.src === 'object' ? throwRelAt(held.ref.K) : THROW_REL.base }); c.useT = USE_S }
     return true
   }
   const seat = s => s.V && !s.fuse && s.riders.some((r, i) => r === undefined && fits(c, s, i)) && objGap(c, s) <= 1.5 && inSight(c, s)
@@ -53774,8 +53782,8 @@ function partsPullDone(c, S) {
   partsEmit('rip', o, p, c)
   if (canLift(c, o)) liftUp(o, c)
 }
-const JACK = { flank: 1.5, ripAt: 0.45, flingAt: 0.40, slamAt: 0.25, speed: 8.5, lift: 4.5, stand: 0.65, hand: 0.35, glide: 6.5, glideT: [0.15, 1], reach: 6.5, corner: 0.45, side: 0.5, graze: 0.5, touch: 0.1, squeeze: 0.3, slip: 1, ease: 0.25, hug: [0.55, 0.42], dip: 0.5, seatAt: 0.85, len: [0.65, 0.70, 0.50, 0.45], clips: ['jack_rip', 'jack_fling', 'jack_enter', 'jack_slam'] }
-const partsBoneHand = new Map(), jackV = new THREE.Vector3()
+const JACK = { flank: 1.5, ripAt: 0.45, wrench: 0.14, open: 1.3614, seatOpen: 0.9, back: [0.35, 0.2], stepIn: 0.25, flingAt: 0.40, slamAt: 0.25, speed: 8.5, lift: 4.5, stand: 0.65, hand: 0.35, glide: 6.5, glideT: [0.15, 1], reach: 6.5, corner: 0.45, side: 0.5, graze: 0.5, touch: 0.1, squeeze: 0.3, slip: 1, ease: 0.25, hug: [0.55, 0.42], dip: 0.5, seatAt: 0.85, len: [0.65, 0.70, 0.50, 0.45], clips: ['jack_rip', 'jack_fling', 'jack_enter', 'jack_slam'] }
+const partsBoneHand = new Map()
 const jackKeys = inp => ({ f: Math.sign(inp.f || 0), r: Math.sign(inp.r || 0), j: !!inp.j, fire: !!(inp.pf ?? inp.fire), alt: !!(inp.pa ?? inp.alt), sprint: !!inp.sprint })
 const jackDoors = (c, o) => carDoorsOf(o).filter(d => d.seat === 0 || d.seat === 1 && o.riders[1] === undefined).sort((a, b) => Math.hypot(a.at[0] - c.x, a.at[2] - c.z) - Math.hypot(b.at[0] - c.x, b.at[2] - c.z))
 function jackAt(c, x, z) {
@@ -53834,18 +53842,10 @@ function jackPlan(c, o) {
   }
   return best
 }
-const jackBoneAt = o => { if (o.heldBy === undefined && !objHeld.has(o.id) || !carDoorRow(o.K)) return null; const b = partsBoneHand.get(o.heldBy ?? objHeld.get(o.id)); return b && performance.now() - b[3] < 120 ? b : null }
 function partsJackRig(a, R, M, t, code, age) {
   const clip = rigClip(M, JACK.clips[code - 8])
   if (clip && age < clip.duration) R.over = { clip, t0: 0, at: t - age * 1000, clock: age, full: code !== 11, parts: true }
   else if (R.over?.parts) R.over = null
-  jackHandStore(a, R, code === 11 || code === 10 && age >= JACK.hand ? 'hand_l' : 'hand_r')
-}
-function jackHandStore(a, R, bone = 'hand_r') {
-  const hb = R.bones.get(bone)
-  if (!hb) return
-  a.mesh.updateMatrixWorld(true); hb.getWorldPosition(jackV)
-  partsBoneHand.set(a.partsId, [jackV.x, jackV.y, jackV.z, performance.now()])
 }
 function jackable(c, o) {
   if (c.bot || !o?.V || o.V.fly || o.K.boat || o.k === MC_K || mcOwn.get(c.id)?.car === o.id || o.heldBy !== undefined || c.dead > 0) return false
@@ -53926,10 +53926,12 @@ function jackTick(c, inp, dt) {
     else { J.ripped = true; J.phase = 1; Object.assign(S, { act: 9, age: 0, done: true, grip: 'scruff', R: 0.4, pull: null }) }
   }
   else if (J.phase === 0) {
-    if (S.act === 8 && !J.ripped && S.age >= JACK.ripAt) { J.ripped = true; jackRip(c, J) }
+    if (S.act === 8) jackStep(c, o, J, partsEase((S.age - JACK.wrench) / (JACK.ripAt - JACK.wrench)))
+    if (S.act === 8 && !J.ripped && S.age >= JACK.wrench) { J.ripped = true; jackRip(c, J) }
     else if (!S.act) { J.phase = 1; Object.assign(S, { act: 9, age: 0, done: true, grip: 'scruff', R: 0.4, pull: null }) }
   }
   else if (J.phase === 1) {
+    if (S.act === 9 && J.step) jackStep(c, o, J, 1 - partsEase(S.age / JACK.stepIn))
     if (S.act === 9 && !J.thrown && S.age >= JACK.flingAt) { J.thrown = true; if (isHost) jackThrow(c, o, J) }
     else if (!S.act) { J.phase = 2; J.from = [c.x, c.y, c.z]; jackGhost(c, J, true); if (isHost) o.jackDriver = true; Object.assign(S, { act: 10, age: 0, done: true, grip: 'side', R: 0.5, pull: null }) }
   }
@@ -53938,7 +53940,8 @@ function jackTick(c, inp, dt) {
     J.cross ??= carDoorsOf(o).find(d => d.bit === J.bit)?.seat !== J.seat
     const x = J.from[0] + (p[0] - J.from[0]) * e, y = J.from[1] + (p[1] - J.from[1]) * e - (J.cross ? JACK.dip * Math.sin(Math.PI * e) : 0), z = J.from[2] + (p[2] - J.from[2]) * e
     teleportBody(c.body, x, y, z, null, [0, 0, 0])
-    Object.assign(c, { x, y, z, vx: 0, vy: 0, vz: 0, grounded: true, air: false, yaw: Math.atan2(-f[0], -f[2]) }); J.yaw = c.yaw
+    J.yaw0 ??= J.yaw ?? c.yaw
+    Object.assign(c, { x, y, z, vx: 0, vy: 0, vz: 0, grounded: true, air: false, yaw: J.yaw0 }); J.yaw = c.yaw
     const done = !S.act || J.cross && u >= JACK.seatAt
     if (done && o.riders[J.seat] !== undefined) return jackEnd(c, S, J, false)
     if (done) { sit(c, o, J.seat); if (!J.rip || J.cross) { if (isHost) jackFit(c, o, J); return jackEnd(c, S, J, false) } J.phase = 3; J.yaw = undefined; Object.assign(S, { act: 11, age: 0, done: true, grip: 'side', R: 0.5, pull: null }) }
@@ -53974,17 +53977,18 @@ function doorSwingTick(all, dt, credit) {
   if (!isHost) return
   const T = tickAt || now(), brk = []
   for (const o of objs) {
-    if (o.heldBy === undefined || !carDoorRow(o.K) && !dsPieceSwingRow(o.K)) continue
-    const club = !!o.K.piece || HELD_CLUB.has(o.K.name)
+    const sk = o.heldBy === undefined ? '' : partsSwingKind(o.K)
+    if (!sk) continue
+    const club = sk === 'club', bulk = sk === 'bulk'
     const c = players.get(o.heldBy), S = c?.parts
     if (!S || S.act !== 5 || S.age < CLUB.hit[0] || S.age > CLUB.hit[1]) { o.doorAt = null; if (!S || S.act !== 5) o.doorHit = null; continue }
     const tip = [o.x, o.y, o.z], was = o.doorAt || tip, sp = Math.hypot(tip[0] - was[0], tip[1] - was[1], tip[2] - was[2]) / dt
     o.doorAt = tip
-    const baseDmg = o.K.swing ?? (club ? Math.min(34, (o.K.dmg || 24) * 0.7) : DOOR_SWING.dmg)
-    const reach = club ? Math.max(0.55, Math.min(1.15, (o.K.half?.[2] || 0.7) * 0.75)) : DOOR_SWING.reach
+    const baseDmg = o.K.swing ?? (club ? Math.min(34, (o.K.dmg || 24) * 0.7) : bulk ? Math.min(40, (o.K.dmg || 20) * 0.9) : DOOR_SWING.dmg), hh = halfOf(o.K, o.R || 0.5)
+    const reach = club ? Math.max(0.55, Math.min(1.15, hh[longAxis(hh)] * 0.75)) : bulk ? clamp((o.R || objR(o.K)) * 0.8, 0.5, 1.6) : DOOR_SWING.reach
     const hit = o.doorHit ||= new Set([c.id]), D = baseDmg * clamp(sp / CLUB.speed, 0.6, 1.5), mv = Math.hypot(tip[0] - was[0], tip[2] - was[2])
     const ux = mv > 0.02 ? (tip[0] - was[0]) / mv : -Math.sin(c.yaw), uz = mv > 0.02 ? (tip[2] - was[2]) / mv : -Math.cos(c.yaw)
-    const G = { ...GUNS[gunNamed('Punt')], name: club ? o.K.name : 'Car door', dmg: D, knock: clamp(D * 0.25, 4, 14), special: true }
+    const G = { ...GUNS[gunNamed('Punt')], name: sk === 'door' ? 'Car door' : o.K.name, dmg: D, knock: clamp(D * 0.25, 4, 14), special: true }
     let struck = false
     for (const v of all) {
       if (hit.has(v.id) || v.dead > 0 || v.prot > 0 || seatOf(v) || v.grabBy !== undefined) continue
@@ -54064,7 +54068,7 @@ function partsLetGo(c, held, how) {
     holdBy(o, null)
     const P = how === 'punt' ? GRAB.punt : GRAB.throw
     const sty = how === 'throw' ? throwStyleOf(o.K) : ''
-    o.spearT = 0
+    o.spearT = 0; o.discT = 0
     putObject(o, sty ? throwAs(c, o, sty, k) : [...at, ...o.q, ...L.v, ...L.spin.map(v => v * P.spin * k)])
     Object.assign(o, { thrownBy: c.id, thrownT: 0, struck: new Set([c.id]) })
     if (how === 'punt') { o.puntDmg = GUNS[PUNT_G()].dmg * clamp(Math.sqrt(o.K.mass), 0.7, 2); partsKickFx(c, at) }
@@ -54308,9 +54312,10 @@ function partsSweep(all, credit) {
     const pv = o.partsV || 0
     o.partsAt = now3; o.partsV = Math.hypot(v.x(), v.y(), v.z())
     if (o.spearT > 0) spearFly(o, v, pv)
+    else if (o.discT > 0) discFly(o, v, pv)
     if (o.K.hp && pv >= 8 && o.partsV < pv * 0.5) pieceHit(o)
     if (!by || sp < PARTS_HIT.min || o.K.cover) continue
-    const m = o.K.mass, D = partsImpact(m, sp, o.K), dir = partsUnit(now3[0] - was[0], now3[1] - was[1], now3[2] - was[2]), sh = o.spearT > 0 ? spearShaft(o) : null, R = sh ? 0.25 : (o.R || objR(o.K)) * 0.8
+    const m = o.K.mass, D = partsImpact(m, sp, o.K), dir = partsUnit(now3[0] - was[0], now3[1] - was[1], now3[2] - was[2]), sh = o.spearT > 0 ? spearShaft(o) : null, R = sh ? 0.25 : (o.R || objR(o.K)) * (o.discT > 0 ? 1 : 0.8)
     const gapOf = (a, b) => sh ? Math.min(partsSegDist(was, now3, a, b), partsSegDist(sh[0], sh[1], a, b), partsSegDist(sh[2], sh[1], a, b)) : partsSegDist(was, now3, a, b)
     const G = { ...GUNS[gunNamed('Punt')], name: o.K.name, dmg: D, knock: clamp(PARTS_HIT.knock * m * sp, 4, PARTS_HIT.knockMax), special: true }
     o.struck ||= new Set([o.thrownBy])
@@ -54529,10 +54534,10 @@ const partsHoldBy = (o, id) => o.heldBy === undefined ? objHeld.get(id) : !isHos
 function partsDrawPrep(me, others, drawn) {
   partsHoldsDrawn.clear()
   const all = partsBuildAll(me, others)
-  for (let i = 0; i < all.length; i++) { const p = all[i], a = avatars.get(p.id); if (a) { a.partsId = p.id; a.partsAct = p.id === myId ? (isHost ? partsAct(me) : partsAct(me) || me.partsActNet || 0) : p.act || 0; a.goreMask = p.gm | 0 } }
+  for (let i = 0; i < all.length; i++) { const p = all[i], a = avatars.get(p.id); if (a) { a.partsId = p.id; a.partsWho = p; a.partsAct = p.id === myId ? (isHost ? partsAct(me) : partsAct(me) || me.partsActNet || 0) : p.act || 0; a.goreMask = p.gm | 0 } }
   for (let i = 0; i < all.length; i++) { const p = all[i]; if ((p.grab | 0) > 0) partsHoldsDrawn.set(p.grab - 1, { R: 0.4, grip: 'scruff', who: p.id }) }
-  if (drawn) for (const d of drawn.values()) { const o = d.of || d, by = partsHoldBy(o, d.id); if (by !== undefined && !d.K.carry) partsHoldsDrawn.set(by, { R: o.R || objR(d.K), grip: d.K.cover && partsActOf(by)[0] === 6 ? 'chest' : partsGrip(partsKindOf(o), o.R || objR(d.K)), obj: o, at: d }) }
-  else for (let i = 0; i < objs.length; i++) { const o = objs[i], by = partsHoldBy(o, o.id); if (by !== undefined && !o.K.carry) partsHoldsDrawn.set(by, { R: o.R || objR(o.K), grip: o.K.cover && partsActOf(by)[0] === 6 ? 'chest' : partsGrip(partsKindOf(o), o.R || objR(o.K)), obj: o, at: drawn?.get(o.id) }) }
+  if (drawn) for (const d of drawn.values()) { const o = d.of || d, by = partsHoldBy(o, d.id); if (by !== undefined && !d.K.carry) partsHoldsDrawn.set(by, { R: o.R || objR(d.K), grip: d.K.cover && partsActOf(by)[0] === 6 ? 'chest' : partsGrip(partsKindOf(o), o.R || objR(d.K), d.K), obj: o, at: d }) }
+  else for (let i = 0; i < objs.length; i++) { const o = objs[i], by = partsHoldBy(o, o.id); if (by !== undefined && !o.K.carry) partsHoldsDrawn.set(by, { R: o.R || objR(o.K), grip: o.K.cover && partsActOf(by)[0] === 6 ? 'chest' : partsGrip(partsKindOf(o), o.R || objR(o.K), o.K), obj: o, at: drawn?.get(o.id) }) }
   if (partsGrabbed.size) {
     const T = slNow()
     for (const r of partsGrabbed.values()) if (r.t <= T && T - r.t < STREET.backS * 1000) { const ag = partsAgent(r.id)
@@ -54575,8 +54580,8 @@ function partsDraw(me, others, t, dt, meD) {
     if (g <= 0 && a.mesh.rotation.order !== 'XYZ') { a.mesh.rotation.order = 'XYZ'; a.mesh.rotation.x = 0 }
   }
 }
-const PARTS_CLIPS = { grab: 'maniak_grab', hold: 'maniak_hold', scruff: 'maniak_hold_scruff', over: 'maniak_hold_over', pull: 'maniak_pull', throw: 'maniak_throw', punt: 'maniak_punt', slam: 'maniak_slam' }
-const ARM_CARRY = { ease: 0.35, out: 0.12, bend: 0.96, wrist: 0.07, edge: 0.05, half: [0.2, 0.34], k: 0.45 }
+const PARTS_CLIPS = { grab: 'maniak_grab', hold: 'maniak_hold', scruff: 'maniak_hold_scruff', over: 'maniak_hold_over', pull: 'maniak_pull', throw: 'maniak_throw', punt: 'maniak_punt', slam: 'maniak_slam', club: 'maniak_club', spear: 'maniak_spear', disc: 'maniak_disc' }
+const ARM_CARRY = { ease: 0.35, smash: 0.08, out: 0.12, bend: 0.96, wrist: 0.07, edge: 0.05, half: [0.2, 0.34], k: 0.45 }
 const armV = Array.from({ length: 11 }, () => new THREE.Vector3()), armQ = Array.from({ length: 6 }, () => new THREE.Quaternion())
 const armBox = new THREE.Box3()
 function armUnder(K) {
@@ -54687,16 +54692,16 @@ function partsRig(a, R, M, t) {
   if (bodyOf(a.spec.model) !== 'maniak') return
   const act = a.partsAct || 0, code = Math.floor(act / 4), age = act - code * 4, hold = partsHoldsDrawn.get(a.partsId)
   if (code >= 8 && code <= 11) return partsJackRig(a, R, M, t, code, age)
-  const arms = !!hold?.at && hold.grip === 'overhead' && !hold.at.K.cover && !hold.at.K.limb && R.lod < 2, dt = Math.min(0.1, Math.max(0, t - (R.carryT ?? t)) / 1000)
+  const smash = code === 5 && !!hold?.at && partsSwingKind(hold.at.K) === 'bulk', arms = !!hold?.at && (hold.grip === 'overhead' && !code || smash) && !hold.at.K.cover && !hold.at.K.limb && R.lod < 2, dt = Math.min(0.1, Math.max(0, t - (R.carryT ?? t)) / 1000)
   R.carryT = t
-  R.carryW = clamp((R.carryW || 0) + (arms && !code ? dt / ARM_CARRY.ease : -dt / ARM_CARRY.out), 0, 1)
+  R.carryW = clamp((R.carryW || 0) + (arms ? dt / (smash ? ARM_CARRY.smash : ARM_CARRY.ease) : -dt / ARM_CARRY.out), 0, 1)
   R.carryHold = arms && R.carryW > 0 ? hold : null
   if (sweepCode(code) && hold) { sweepRig(a, R, M, t, code, age, hold); if (R.over?.parts) R.over = null; return }
   if (hold?.grip === 'side' && !code) {
     const jc = rigClip(M, JACK.clips[0])
-    if (jc) { rigPose(R, jc, jc.duration - 0.02, 1, RIG_UPPER); jackHandStore(a, R); if (R.over?.parts) R.over = null; return }
+    if (jc) { rigPose(R, jc, jc.duration - 0.02, 1, RIG_UPPER); if (R.over?.parts) R.over = null; return }
   }
-  if (hold && !code && !(a.raging && hold.grip === 'scruff' && !hold.obj)) {
+  if (hold && !code && hold.grip !== 'club' && !(a.raging && hold.grip === 'scruff' && !hold.obj)) {
     const clip = rigClip(M, hold.grip === 'scruff' ? PARTS_CLIPS.scruff : hold.grip === 'overhead' ? PARTS_CLIPS.over : PARTS_CLIPS.hold)
     if (clip) rigPose(R, clip, (t / 1000) % clip.duration, 1, RIG_UPPER)
     if (hold.grip === 'scruff' && R.lod < 2 && a.mesh) {
@@ -54711,9 +54716,10 @@ function partsRig(a, R, M, t) {
       }
     }
   }
-  const name = code === 1 ? PARTS_CLIPS.punt : code === 2 || code === 5 ? PARTS_CLIPS.throw : code === 3 ? PARTS_CLIPS.pull : code === 4 ? PARTS_CLIPS.grab : code === 7 ? PARTS_CLIPS.slam : null
-  const clip = name && rigClip(M, name)
-  if (clip && age < clip.duration) R.over = { clip, t0: 0, at: t - age * 1000, clock: age, full: code === 1 || code === 3 || code === 7 || !(a.v > 0.6), parts: true }
+  const HK = hold?.obj?.K, sty = code === 2 && HK ? throwStyleOf(HK) : '', own = code === 5 && !smash ? rigClip(M, PARTS_CLIPS.club) : sty === 'spear' || sty === 'disc' ? rigClip(M, PARTS_CLIPS[sty]) : null
+  const name = code === 1 ? PARTS_CLIPS.punt : code === 2 || code === 5 && !smash ? PARTS_CLIPS.throw : code === 3 ? PARTS_CLIPS.pull : code === 4 ? PARTS_CLIPS.grab : code === 7 ? PARTS_CLIPS.slam : null
+  const clip = own || name && rigClip(M, name), ct = !own && THROW_REL[sty] ? age * THROW_REL.base / THROW_REL[sty] : age
+  if (clip && ct < clip.duration) R.over = { clip, t0: 0, at: t - age * 1000, clock: ct, full: code === 1 || code === 3 || code === 7 || !(a.v > 0.6), parts: true }
   else if (R.over?.parts) R.over = null
 }
 
@@ -54768,7 +54774,6 @@ function partsHand(c, o) {
 function partsDrawHand(o, p, C) {
   if (o.K.carry || !C?.grab) return null
   if (sweepObj(p.id, p.x, p.y, p.z, p.yaw, C, o.K, true)) return sweepObjOut.p
-  if (carDoorRow(o.K)) { const b = jackBoneAt(o); if (b) return [b[0], b[1] - 0.35, b[2]] }
   if ((carDoorRow(o.K) || dsPieceSwingRow(o.K)) && partsActOf(p.id)[0] === 5) return clubPose(DOOR_CLUB, p.id, p.x, p.y, p.z, p.yaw, C).p
   if (o.K.limb) return clubPose(o.K, p.id, p.x, p.y, p.z, p.yaw, C).p
   if (o.K.cover && partsActOf(p.id)[0] === 6) return hammerPose(p.id, p.x, p.y, p.z, p.yaw, C).p
@@ -54782,8 +54787,8 @@ const SWEEP_POLE = new Set(['Utility pole', 'Lamp post', 'Signal pole', 'Clock p
 const NOODLE = { k: 225, z: 0.32, w: 15, drag: 0.05, max: 1.5, h: 0.004, lead: 0.2, ankle: 0.06, bake: 1.4, arm: 0.45, sag: 1, sagMin: 0.5, sagW: 10, sagK: 100, levels: 4,
   chain: [['pelvis', 0.18], ['spine_01', 0.18], ['spine_02', 0.18], ['spine_03', 0.16], ['neck_01', 0.16], ['Head', 0.14]] }
 const NOODLE_C = { r: 0.48, h: 0.5 }
-const THROW_STYLE = { spear: { speed: 34, mass: 3, up: 0.04, side: 0.32, lift: 0.62 }, disc: { speed: 26, mass: 2, up: 0.06, side: 0.1, lift: 0.25, spin: 16 }, whip: { speed: 30, mass: 1, up: 0.02, side: 0.55, lift: 0.05, spin: 11, tumble: 4 }, min: 5 }
-const THROW_DISC = new Set(['Fence panel', 'Tin panel', 'Picket panel', 'Table', 'Sawhorse']), THROW_WHIP = new Set(['Bottle', 'Cone', 'Ball', 'Arm', 'Leg', 'Plank', 'Wood plank', 'Metal scrap'])
+const THROW_STYLE = { spear: { speed: 34, mass: 6.5, up: 0.04, side: 0.32, lift: 0.62 }, disc: { speed: 26, mass: 2, up: 0.06, side: 0.1, lift: 0.25, spin: 18, glide: 10, float: 0.45 }, whip: { speed: 30, mass: 1, up: 0.02, side: 0.55, lift: 0.05, spin: 11, tumble: 4 }, min: 5 }
+const THROW_DISC = new Set(['Fence panel', 'Tin panel', 'Picket panel']), THROW_WHIP = new Set(['Bottle', 'Cone', 'Ball', 'Arm', 'Leg', 'Plank', 'Wood plank', 'Metal scrap'])
 const throwStyleOf = K => SWEEP_POLE.has(K.name) ? 'spear' : carDoorRow(K) || THROW_DISC.has(K.name) ? 'disc' : THROW_WHIP.has(K.name) ? 'whip' : ''
 const sweepCode = k => k >= 12 && k <= 14
 const longAxis = h => h[1] > h[0] && h[1] > h[2] ? 1 : h[0] > h[2] ? 0 : 2
@@ -54848,22 +54853,46 @@ function axisQ(i, ux, uy, uz, out) {
   out[0] = sweepQ[0].x; out[1] = sweepQ[0].y; out[2] = sweepQ[0].z; out[3] = sweepQ[0].w
   return out
 }
-function sweepObj(id, x, y, z, yaw, C, K, smooth) {
+function sweepObj(id, x, y, z, yaw, C, K, smooth, pitch = 0.1, ayaw = yaw) {
   if (!SWEEP_POLE.has(K.name)) return null
-  const [k, a0] = partsActOf(id)
-  if (k === 2) {
-    const h = K.half || [0.1, 0.1, 1], kk = (C?.r || 0.48) / 0.48, [dx, dy, dz] = aimDir(yaw, 0.1), rx = Math.cos(yaw), rz = -Math.sin(yaw), f = 0.4 + h[longAxis(h)] + 0.5 - 0.9 * (1 - Math.min(1, a0 / 0.12))
-    sweepObjOut.p[0] = x + (rx * 0.32 + dx * f) * kk; sweepObjOut.p[1] = y + 0.62 * kk + dy * f; sweepObjOut.p[2] = z + (rz * 0.32 + dz * f) * kk
-    axisQ(longAxis(h), dx, dy, dz, sweepObjOut.q)
-    return sweepObjOut
+  const [k, a0] = partsActOf(id), h = K.half || [0.1, 0.1, 1], i = longAxis(h), O = sweepObjOut
+  O.g = O.d = O.g2 = null
+  let back = 0, sp = null
+  if (k === 12 || k === 13) {
+    const a = smooth ? sweepAge(id, k, a0) : a0, P = sweepPose(k, Math.min(a, SWEEP.T), x, y, z, yaw, C, true, 2 * h[i] - SWEEP.hands[1] - 0.1), f = h[i] - SWEEP.hands[1] - 0.1
+    for (let j = 0; j < 3; j++) O.p[j] = P.g[j] + P.u[j] * f
+    axisQ(i, P.u[0], P.u[1], P.u[2], O.q)
+    back = partsEase((a - SWEEP.T) / POLE_CARRY.back)
+    if (!(back > 0)) return O
+    sp = { p: O.p.slice(), q: O.q.slice(), g: P.g.slice(), u: P.u.slice() }
   }
-  if (k !== 12 && k !== 13) return null
-  const h = K.half || [0.1, 0.1, 1], i = longAxis(h), P = sweepPose(k, smooth ? sweepAge(id, k, a0) : a0, x, y, z, yaw, C, true, 2 * h[i] - SWEEP.hands[1] - 0.1), f = h[i] - SWEEP.hands[1] - 0.1
-  for (let j = 0; j < 3; j++) sweepObjOut.p[j] = P.g[j] + P.u[j] * f
-  axisQ(i, P.u[0], P.u[1], P.u[2], sweepObjOut.q)
-  return sweepObjOut
+  const Q = POLE_CARRY, kk = (C?.r || 0.48) / 0.48, sn = Math.sin(yaw), cs = Math.cos(yaw), fx = -sn, fz = -cs, rx = cs, rz = -sn
+  let ux = rx * Q.dir[0] + fx * Q.dir[2], uy = Q.dir[1], uz = rz * Q.dir[0] + fz * Q.dir[2], n = Math.hypot(ux, uy, uz)
+  ux /= n; uy /= n; uz /= n
+  let gx = x + (rx * Q.side + fx * Q.fwd) * kk, gy = y + Q.y * kk, gz = z + (rz * Q.side + fz * Q.fwd) * kk, f = h[i] - Q.butt
+  if (k === 2) {
+    const S = THROW_STYLE.spear, [dx, dy, dz] = aimDir(ayaw, clamp(pitch + S.up, -0.3, 1.2)), acs = Math.cos(ayaw), asn = Math.sin(ayaw), hn = Math.hypot(dx, dz) || 1
+    const u1 = partsEase(a0 / Q.coil), u2 = partsEase((a0 - Q.coil) / (THROW_REL.spear - Q.coil)), F = h[i] + 0.5
+    const cx = x + (acs * Q.cock[0] - dx / hn * Q.cock[2]) * kk, cy = y + Q.cock[1] * kk, cz = z + (-asn * Q.cock[0] - dz / hn * Q.cock[2]) * kk
+    if (u2 > 0) {
+      gx = cx + (x + (acs * S.side + dx * 0.4) * kk - cx) * u2; gy = cy + (y + S.lift * kk - cy) * u2; gz = cz + (z + (-asn * S.side + dz * 0.4) * kk - cz) * u2
+      f += (F - f) * u2; ux = dx; uy = dy; uz = dz
+    } else {
+      gx += (cx - gx) * u1; gy += (cy - gy) * u1; gz += (cz - gz) * u1
+      ux += (dx - ux) * u1; uy += (dy - uy) * u1; uz += (dz - uz) * u1; n = Math.hypot(ux, uy, uz) || 1; ux /= n; uy /= n; uz /= n
+    }
+  } else O.g2 = [gx + ux * Q.hand * kk, gy + uy * Q.hand * kk, gz + uz * Q.hand * kk]
+  O.p[0] = gx + ux * f; O.p[1] = gy + uy * f; O.p[2] = gz + uz * f
+  axisQ(i, ux, uy, uz, O.q)
+  O.g = [gx, gy, gz]; O.d = [ux, uy, uz]
+  if (sp) {
+    const L = SWEEP.hands[1], g2 = sp.g.map((v, j) => v - sp.u[j] * L)
+    for (let j = 0; j < 3; j++) { O.p[j] = sp.p[j] + (O.p[j] - sp.p[j]) * back; O.g[j] = sp.g[j] + (O.g[j] - sp.g[j]) * back; O.g2[j] = g2[j] + (O.g2[j] - g2[j]) * back; O.d[j] = sp.u[j] + (O.d[j] - sp.u[j]) * back }
+    nlerpTo(O.q, sp.q, O.q.slice(), back)
+  }
+  return O
 }
-const sweepHeldQ = (id, o) => SWEEP_POLE.has(o.K.name) && (k => k === 12 || k === 13 || k === 2)(partsActOf(id)[0])
+const sweepHeldQ = (id, o) => SWEEP_POLE.has(o.K.name)
 function sweepTick(all, dt, credit) {
   if (!isHost) return
   const T = tickAt || now()
@@ -55008,7 +55037,7 @@ function throwAs(c, o, sty, k) {
   else if (sty === 'disc') {
     axisQ(h[0] < h[1] && h[0] < h[2] ? 0 : h[1] < h[2] ? 1 : 2, 0, 1, 0, [0, 0, 0, 1])
     sweepQ[1].setFromAxisAngle(sweepV[0].set(0, 1, 0), yaw).multiply(sweepQ[0])
-    q = [sweepQ[1].x, sweepQ[1].y, sweepQ[1].z, sweepQ[1].w]; w = [0, S.spin * k, 0]
+    q = [sweepQ[1].x, sweepQ[1].y, sweepQ[1].z, sweepQ[1].w]; w = [0, S.spin * k, 0]; o.discT = 3
   } else w = [dz * S.tumble * k, -S.spin * k, -dx * S.tumble * k]
   return [...at, ...q, ...v, ...w]
 }
@@ -55116,7 +55145,7 @@ const GORE_LIMBS = LIMB_CFG.limbs
 const clubLast = new Map()
 const CLUB = { ease: 0.18, swing: 0.42, hold: 0.9, grip: [0.45, 0.1], lift: 0.25, hit: [0.13, 0.27], reach: 0.15, speed: 9,
   clip: [[0.33, 0.26, -0.36, 0.894, -0.06, -0.443], [0.33, 0.28, -0.35, 0.897, -0.04, -0.441], [0.33, 0.33, -0.33, 0.904, 0.011, -0.427], [0.32, 0.41, -0.29, 0.895, 0.091, -0.437], [0.32, 0.5, -0.25, 0.902, 0.156, -0.403], [0.31, 0.58, -0.23, 0.918, 0.185, -0.35], [0.28, 0.65, -0.23, 0.864, 0.263, -0.43], [0.2, 0.73, -0.26, 0.595, 0.535, -0.6], [0.13, 0.78, -0.3, 0.176, 0.777, -0.604], [0.1, 0.79, -0.37, 0.14, 0.083, -0.987], [0.1, 0.79, -0.41, 0.272, -0.031, -0.962], [0.1, 0.76, -0.42, 0.292, -0.127, -0.948], [0.11, 0.72, -0.42, 0.314, -0.281, -0.907], [0.12, 0.67, -0.42, 0.34, -0.44, -0.831], [0.13, 0.63, -0.42, 0.36, -0.559, -0.746], [0.14, 0.61, -0.42, 0.37, -0.622, -0.69], [0.14, 0.6, -0.42, 0.358, -0.625, -0.693], [0.13, 0.62, -0.39, 0.225, -0.549, -0.805], [0.12, 0.63, -0.36, -0.024, 0.237, -0.971], [0.11, 0.67, -0.36, 0.309, 0.744, -0.592], [0.12, 0.69, -0.35, 0.574, 0.642, -0.508], [0.12, 0.7, -0.33, 0.687, 0.564, -0.458], [0.11, 0.72, -0.31, 0.75, 0.529, -0.398], [0.1, 0.73, -0.28, 0.793, 0.51, -0.333], [0.1, 0.75, -0.26, 0.82, 0.497, -0.283], [0.1, 0.75, -0.25, 0.832, 0.492, -0.256]] }
-const clubOut = { p: [0, 0, 0], q: [0, 0, 0, 1], tip: [0, 0, 0] }
+const clubOut = { p: [0, 0, 0], q: [0, 0, 0, 1], tip: [0, 0, 0], g: [0, 0, 0], d: [0, 0, 1] }
 function clubPose(K, id, x, y, z, yaw, C) {
   const [k, age] = partsActOf(id), L = K.limb.len, s = Math.sin(yaw), c = Math.cos(yaw), r = (C?.r || 0.48) / 0.48
   let gx, gy, gz, dx, dy, dz
@@ -55141,12 +55170,437 @@ function clubPose(K, id, x, y, z, yaw, C) {
       const n = Math.hypot(dx, dy, dz) || 1; dx /= n; dy /= n; dz /= n
     }
   }
+  clubOut.g[0] = gx; clubOut.g[1] = gy; clubOut.g[2] = gz; clubOut.d[0] = dx; clubOut.d[1] = dy; clubOut.d[2] = dz
   clubOut.p[0] = gx + dx * L / 2; clubOut.p[1] = gy + dy * L / 2; clubOut.p[2] = gz + dz * L / 2
   clubOut.tip[0] = gx + dx * L; clubOut.tip[1] = gy + dy * L; clubOut.tip[2] = gz + dz * L
   const w = 1 - dz, m = Math.hypot(dy, -dx, w) || 1
   if (w < 1e-6) { clubOut.q[0] = 1; clubOut.q[1] = 0; clubOut.q[2] = 0; clubOut.q[3] = 0 }
   else { clubOut.q[0] = dy / m; clubOut.q[1] = -dx / m; clubOut.q[2] = 0; clubOut.q[3] = w / m }
   return clubOut
+}
+const PUNT_OK = new Set(['Ball', 'Cone']), CLUB_1H = new Set(['Plank', 'Wood plank', 'Metal scrap', 'Parking meter', 'Bollard', 'Bottle', 'Lower half'])
+const partsKickable = held => held.src !== 'object' || PUNT_OK.has(held.ref.K.name)
+const partsSwingKind = K => !K || K.carry || K.limb || SWEEP_POLE.has(K.name) || PUNT_OK.has(K.name) ? '' : carDoorRow(K) ? 'door' : CLUB_1H.has(K.name) || K.cover ? 'club' : 'bulk'
+const THROW_REL = { base: 0.12, spear: 0.24, disc: 0.22 }
+const throwRelAt = K => THROW_REL[throwStyleOf(K)] || THROW_REL.base
+const POLE_CARRY = { side: 0.3, fwd: 0.2, y: 0.15, dir: [-0.8, 0.55, 0.25], hand: 0.62, butt: 0.1, cock: [0.32, 0.67, 0.45], coil: 0.14, back: 0.3 }
+const CLUB_CARRY = { side: 0.3, fwd: 0.3, y: 0.2, up: 0.75, out: 0.35, butt: 0.08, blend: 0.08 }
+const DOOR_HOLD = { side: 0.46, fwd: 0.06, y: 0.9, clear: 0.06, settle: 0.2, rail: 0.36, inset: 0.05, brace: 0.12, hand: 0.12, reach: 0.58, slide: 0.25 }
+const BULK_SMASH = { up: 1.57, cock: 1.95, low: -0.35, hit: [0.13, 0.27], pivot: 0.47, reach: 0.55, in: 0.08, out: 0.1, bend: 0.28 }
+const DISC_WIND = { coil: 0.13, back: [-0.38, -0.05, 0.12], turn: 0.9 }
+const heldOut = { p: [0, 0, 0], q: [0, 0, 0, 1], g: null, d: null, g2: null, d2: null, bend: 0 }, doorTmp = [0, 1, 2].map(() => ({ p: [0, 0, 0], q: [0, 0, 0, 1] }))
+function partsAim(who, yaw) {
+  if (who?.parts && Number.isFinite(who.pitch)) { const r = aimAngles(who, 40); if (Number.isFinite(r[0]) && Number.isFinite(r[1])) return r }
+  return [yaw, Number.isFinite(who?.pitch) ? who.pitch : 0.1]
+}
+const poseCopy = (out, P) => { if (out !== P) { for (let i = 0; i < 3; i++) out.p[i] = P.p[i]; for (let i = 0; i < 4; i++) out.q[i] = P.q[i] } return out }
+function poseBlend(out, A, B, w) {
+  for (let i = 0; i < 3; i++) out.p[i] = A.p[i] + (B.p[i] - A.p[i]) * w
+  nlerpTo(out.q, A.q, B.q, w)
+  return out
+}
+const poseAt = (P, l) => { const r = rotq(P.q, l); return [P.p[0] + r[0], P.p[1] + r[1], P.p[2] + r[2]] }
+const alignM = new THREE.Matrix4(), alignA = [new THREE.Vector3(), new THREE.Vector3(), new THREE.Vector3()], alignQt = new THREE.Quaternion()
+function alignQ(i, d, j, ref, out) {
+  const [a, b, c] = alignA, cols = [], k = 3 - i - j
+  a.set(d[0], d[1], d[2]).normalize()
+  b.set(ref[0], ref[1], ref[2]); b.addScaledVector(a, -b.dot(a))
+  if (b.lengthSq() < 1e-6) { b.set(0, 1, 0).addScaledVector(a, -a.y); if (b.lengthSq() < 1e-6) b.set(1, 0, 0).addScaledVector(a, -a.x) }
+  b.normalize(); c.crossVectors(a, b)
+  if ((j - i + 3) % 3 !== 1) c.negate()
+  cols[i] = a; cols[j] = b; cols[k] = c
+  alignQt.setFromRotationMatrix(alignM.makeBasis(cols[0], cols[1], cols[2]))
+  out[0] = alignQt.x; out[1] = alignQt.y; out[2] = alignQt.z; out[3] = alignQt.w
+  return out
+}
+function partsHeldPose(id, o, x, y, z, yaw, C, who, drawn, H) {
+  const K = o?.K
+  if (!K || K.carry) return null
+  const [k, age] = partsActOf(id), O = heldOut
+  O.g = O.d = O.g2 = O.d2 = null; O.bend = 0
+  if (SWEEP_POLE.has(K.name)) {
+    const [ay, ap] = k === 2 ? partsAim(who, yaw) : [yaw, 0.1], s = sweepObj(id, x, y, z, yaw, C, K, drawn, ap, ay)
+    if (!s) return null
+    poseCopy(O, s); O.g = s.g; O.d = s.d; O.g2 = s.g2; O.d2 = s.g2 && s.d
+    return O
+  }
+  if (carDoorRow(K)) return doorHeld(id, o, k, age, x, y, z, yaw, C, who, drawn, H)
+  if (k === 2 && throwStyleOf(K) === 'disc') return discHeld(o, age, x, y, z, yaw, C, who, carryPoseOf(id, o, x, y, z, yaw, C, doorTmp[2]), H)
+  if (CLUB_1H.has(K.name)) return clubHeld(id, o, k, age, x, y, z, yaw, C, H)
+  if (k === 5 && partsSwingKind(K) === 'bulk') return bulkHeld(id, o, age, x, y, z, yaw, C)
+  return null
+}
+function carryPoseOf(id, o, x, y, z, yaw, C, out) {
+  const R = o.R || objR(o.K), g = partsGrip(partsKindOf(o), R, o.K)
+  const p = g === 'overhead' ? handOf({ id, x, y, z, yaw, r: C?.r ?? 0.48, h: C?.h ?? 0.5 }, { K: o.K, R, low: o.low, holdT0: o.holdT0 }) : partsHoldAt(x, y, z, yaw, C, g === 'side' || g === 'scruff' ? g : 'chest', R)
+  const q = carryQ({ yaw }, o)
+  for (let i = 0; i < 3; i++) out.p[i] = p[i]
+  for (let i = 0; i < 4; i++) out.q[i] = q[i]
+  return out
+}
+function doorBox(K) {
+  if (K.doorBox) return K.doorBox
+  const H = hullOf(K)
+  if (!H) return null
+  const P = H.pts, lo = i => Math.min(...P.map(p => p[i])), hi = i => Math.max(...P.map(p => p[i]))
+  const x0 = lo(0), x1 = hi(0), y0 = lo(1), y1 = hi(1), z0 = lo(2), z1 = hi(2), s = K.door?.[1] === 'r' ? 1 : -1, out = s > 0 ? x1 : x0, inn = s > 0 ? x0 : x1
+  return K.doorBox = { x0, x1, y0, y1, z0, z1, s, A: [(x0 + x1) / 2, y1 - 0.02, z0 + (z1 - z0) * 0.55], L: [out + s * 0.05, y1 - 0.12, z1 - 0.07], I: [inn - s * 0.05, y1 - 0.2, (z0 + z1) / 2 + 0.1], hinge: [out, 0, z0] }
+}
+function doorFaceQ(B, nx, nz, out) {
+  const a = B.s > 0 ? Math.atan2(-nz, nx) : Math.atan2(nz, -nx)
+  out[0] = 0; out[1] = Math.sin(a / 2); out[2] = 0; out[3] = Math.cos(a / 2)
+  return out
+}
+function doorCar(o, drawn) {
+  const id = carPartOf(o)?.l?.[4]
+  if (id === undefined) return null
+  let c = drawn ? drawOblById.get(id) : null
+  if (!c) c = objs.find(v => v.id === id)
+  if (!c) { const p = objTracks.get(id)?.at(-1)?.p; if (p && OBJECTS[p[0]]) c = { x: p[1], y: p[2], z: p[3], q: p.slice(4, 8), K: OBJECTS[p[0]] } }
+  return c?.K && c.q && hullOf(c.K) ? c : null
+}
+function doorHinge(K, car, a, out) {
+  const B = doorBox(K), Hd = hullOf(K), Hc = hullOf(car.K), th = B.s * a, cs = Math.cos(th), sn = Math.sin(th)
+  const hx = Hd.at[0] - Hc.at[0] + B.hinge[0], hy = Hd.at[1] - Hc.at[1], hz = Hd.at[2] - Hc.at[2] + B.hinge[2], vx = -B.hinge[0], vz = -B.hinge[2]
+  const w = rotq(car.q, [hx + vx * cs + vz * sn, hy, hz - vx * sn + vz * cs])
+  out.p[0] = car.x + w[0]; out.p[1] = car.y + w[1]; out.p[2] = car.z + w[2]
+  qmulTo(out.q, car.q, [0, Math.sin(th / 2), 0, Math.cos(th / 2)])
+  return out
+}
+function doorCarry(B, x, y, z, yaw, C, side, fist, out) {
+  const D = DOOR_HOLD, kk = (C?.r || 0.48) / 0.48, feet = y - (C?.h ?? 0.5) - (C?.r ?? 0.48), sn = Math.sin(yaw), cs = Math.cos(yaw)
+  const ax = fist ? fist[0] : x + (cs * side * D.side - sn * D.fwd) * kk, az = fist ? fist[2] : z + (-sn * side * D.side - cs * D.fwd) * kk
+  const ay = Math.max(fist ? fist[1] : feet + D.y * kk, feet + D.clear + B.A[1] - B.y0)
+  let nx = ax - x, nz = az - z, n = Math.hypot(nx, nz)
+  if (n < 0.05) { nx = cs * side; nz = -sn * side; n = 1 }
+  nx /= n; nz /= n
+  doorFaceQ(B, nx, nz, out.q)
+  const r = rotq(out.q, B.A), e = rotq(out.q, [0, 0, 1]), f = e[0] * nz - e[2] * nx < 0 ? -1 : 1
+  out.p[0] = ax - r[0]; out.p[1] = ay - r[1]; out.p[2] = az - r[2]
+  out.g = [ax, ay, az]; out.d = [e[0] * f, e[1] * f, e[2] * f]
+  return out
+}
+function doorHeld(id, o, k, age, x, y, z, yaw, C, who, drawn, H) {
+  const K = o.K, B = doorBox(K), O = heldOut, T = JACK
+  if (!B) return null
+  const jack = k >= 8 && k <= 11, side = jack && B.s > 0 ? -1 : 1, hand = H?.[side > 0 ? 'r' : 'l']?.c || null
+  if (jack) {
+    const car = doorCar(o, drawn)
+    if (car) {
+      if (k === 8 && age < T.ripAt) { doorHinge(K, car, T.open * partsEase((age - T.wrench) / (T.ripAt - T.wrench)), O); O.g = poseAt(O, B.L); O.d = [0, 1, 0]; return O }
+      if (k === 11) { doorHinge(K, car, T.seatOpen * (1 - Math.min(1, age / T.slamAt) ** 2), O); return O }
+      const hp = doorHinge(K, car, k === 10 ? T.seatOpen : T.open, doorTmp[1]), cp = doorCarry(B, x, y, z, yaw, C, side, hand, doorTmp[0])
+      const w = k === 8 ? 1 - partsEase((age - T.ripAt) / DOOR_HOLD.settle) : k === 10 ? partsEase(age / T.len[2]) : 0
+      poseBlend(O, cp, hp, w)
+      O.g = poseAt(O, k === 8 ? B.L.map((v, i) => B.A[i] + (v - B.A[i]) * w) : B.A)
+      O.d = k === 8 ? cp.d.map((v, i) => v + ((i === 1 ? 1 : 0) - v) * w) : cp.d
+      return O
+    }
+  }
+  if (k === 2) return discHeld(o, age, x, y, z, yaw, C, who, doorCarry(B, x, y, z, yaw, C, 1, H?.r?.c || null, doorTmp[0]), H)
+  let fist = hand
+  if (k === 5) { if (H?.r) fist = H.r.c; else { clubPose(DOOR_CLUB, id, x, y, z, yaw, C); fist = clubOut.g } }
+  return doorCarry(B, x, y, z, yaw, C, side, fist, O)
+}
+const discQ = [[0, 0, 0, 1], [0, 0, 0, 1], [0, 0, 0, 1]]
+function discHeld(o, age, x, y, z, yaw, C, who, P0, H) {
+  const K = o.K, S = THROW_STYLE.disc, W = DISC_WIND, O = heldOut, h = halfOf(K, o.R || 0.5), m = h[0] < h[1] && h[0] < h[2] ? 0 : h[1] < h[2] ? 1 : 2, kk = (C?.r || 0.48) / 0.48
+  const [ay, ap] = partsAim(who, yaw), [dx, , dz] = aimDir(ay, clamp(ap + S.up, -0.3, 1.2)), cs = Math.cos(ay), sn = Math.sin(ay), rel = THROW_REL.disc
+  const flat = axisQ(m, 0, 1, 0, discQ[0]), turn = (a, out) => qmulTo(out, [0, Math.sin(a / 2), 0, Math.cos(a / 2)], flat)
+  const qc = turn(ay + W.turn, discQ[1]), qr = turn(ay, discQ[2])
+  const cx = x + (cs * W.back[0] - sn * W.back[2]) * kk, cy = y + W.back[1] * kk, cz = z + (-sn * W.back[0] - cs * W.back[2]) * kk
+  const rx = x + (cs * S.side + dx * 0.4) * kk, ry = y + S.lift * kk, rz = z + (-sn * S.side + dz * 0.4) * kk
+  const u1 = partsEase(age / W.coil), u2 = partsEase((age - W.coil) / (rel - W.coil))
+  if (u2 > 0) { O.p[0] = cx + (rx - cx) * u2; O.p[1] = cy + (ry - cy) * u2; O.p[2] = cz + (rz - cz) * u2; nlerpTo(O.q, qc, qr, u2) }
+  else { O.p[0] = P0.p[0] + (cx - P0.p[0]) * u1; O.p[1] = P0.p[1] + (cy - P0.p[1]) * u1; O.p[2] = P0.p[2] + (cz - P0.p[2]) * u1; nlerpTo(O.q, P0.q, qc, u1) }
+  const B = carDoorRow(K) && doorBox(K)
+  if (B) O.g = poseAt(O, B.A)
+  else {
+    const sx = x + cs * 0.33 * kk - O.p[0], sy = y + 0.47 * kk - O.p[1], sz = z - sn * 0.33 * kk - O.p[2], n = Math.hypot(sx, sy, sz) || 1, r = (o.R || objR(K)) * 0.8
+    O.g = [O.p[0] + sx / n * r, O.p[1] + sy / n * r, O.p[2] + sz / n * r]
+  }
+  if (H?.r) {
+    const w = 1 - partsEase((age - W.coil) / (rel - W.coil)), c = H.r.c
+    for (let j = 0; j < 3; j++) { const dj = (c[j] - O.g[j]) * w; O.p[j] += dj; O.g[j] += dj }
+  }
+  O.d = null
+  return O
+}
+function clubHeld(id, o, k, age, x, y, z, yaw, C, H) {
+  const K = o.K, h = halfOf(K, o.R || 0.5), i = longAxis(h), L = 2 * h[i], Q = CLUB_CARRY, O = heldOut, kk = (C?.r || 0.48) / 0.48
+  const sn = Math.sin(yaw), cs = Math.cos(yaw), fx = -sn, fz = -cs, rx = cs, rz = -sn, ce = Math.cos(Q.up), co = Math.cos(Q.out), so = Math.sin(Q.out)
+  let gx = x + (rx * Q.side + fx * Q.fwd) * kk, gy = y + Q.y * kk, gz = z + (rz * Q.side + fz * Q.fwd) * kk
+  let dx = (fx * co + rx * so) * ce, dy = Math.sin(Q.up), dz = (fz * co + rz * so) * ce
+  if (k === 5) {
+    clubPose(K.clubLen ||= { limb: { len: L } }, id, x, y, z, yaw, C)
+    const w = partsEase(age / Q.blend), G = H?.r ? H.r.c : clubOut.g, d = H?.r ? H.r.d : clubOut.d
+    gx += (G[0] - gx) * w; gy += (G[1] - gy) * w; gz += (G[2] - gz) * w
+    dx += (d[0] - dx) * w; dy += (d[1] - dy) * w; dz += (d[2] - dz) * w
+  } else {
+    const e = clubLast.get(id), u = e ? (now() - e[6]) / (CLUB.ease * 1000) : 1
+    if (e && u >= 1) clubLast.delete(id)
+    else if (e) {
+      const w = partsEase(u)
+      gx = e[0] + (gx - e[0]) * w; gy = e[1] + (gy - e[1]) * w; gz = e[2] + (gz - e[2]) * w
+      dx = e[3] + (dx - e[3]) * w; dy = e[4] + (dy - e[4]) * w; dz = e[5] + (dz - e[5]) * w
+    }
+  }
+  const n = Math.hypot(dx, dy, dz) || 1, f = L / 2 - Q.butt * kk
+  dx /= n; dy /= n; dz /= n
+  O.p[0] = gx + dx * f; O.p[1] = gy + dy * f; O.p[2] = gz + dz * f
+  alignQ(i, [dx, dy, dz], h[(i + 1) % 3] < h[(i + 2) % 3] ? (i + 1) % 3 : (i + 2) % 3, [rx, 0, rz], O.q)
+  O.g = [gx, gy, gz]; O.d = [dx, dy, dz]
+  return O
+}
+function bulkHeld(id, o, age, x, y, z, yaw, C) {
+  const K = o.K, B = BULK_SMASH, O = heldOut, R = o.R || objR(K), kk = (C?.r || 0.48) / 0.48, sn = Math.sin(yaw), cs = Math.cos(yaw)
+  const P0 = carryPoseOf(id, o, x, y, z, yaw, C, doorTmp[2])
+  const phi = age < B.hit[0] ? B.up + (B.cock - B.up) * partsEase(age / B.hit[0]) : age < B.hit[1] ? B.cock + (B.low - B.cock) * partsEase((age - B.hit[0]) / (B.hit[1] - B.hit[0])) : B.low + (B.up - B.low) * partsEase((age - B.hit[1]) / (CLUB.swing - B.hit[1]))
+  const L = (B.reach + R) * kk, w = partsEase(age / B.in) * partsEase((CLUB.swing - age) / B.out), c = Math.cos(phi) * L
+  const px = x - sn * c, py = y + B.pivot * kk + Math.sin(phi) * L, pz = z - cs * c
+  O.p[0] = P0.p[0] + (px - P0.p[0]) * w; O.p[1] = P0.p[1] + (py - P0.p[1]) * w; O.p[2] = P0.p[2] + (pz - P0.p[2]) * w
+  const t = -(B.up - phi) * w / 2, s2 = Math.sin(t)
+  qmulTo(O.q, [cs * s2, 0, -sn * s2, Math.cos(t)], P0.q)
+  O.bend = (B.up - phi) * B.bend * w
+  return O
+}
+function discFly(o, v, pv) {
+  const vx = v.x(), vy = v.y(), vz = v.z(), hs = Math.hypot(vx, vz), s = Math.hypot(hs, vy), S = THROW_STYLE.disc
+  o.discT -= TICK
+  if (s < THROW_STYLE.min || pv > 10 && s < pv * 0.4) { o.discT = 0; return }
+  const h = halfOf(o.K, o.R || 0.5), m = h[0] < h[1] && h[0] < h[2] ? 0 : h[1] < h[2] ? 1 : 2, n = rotq(o.q, [m === 0 ? 1 : 0, m === 1 ? 1 : 0, m === 2 ? 1 : 0]), up = n[1] < 0 ? -1 : 1
+  sweepV[0].set(n[0] * up, n[1] * up, n[2] * up); sweepV[1].set(0, 1, 0); sweepQ[0].setFromUnitVectors(sweepV[0], sweepV[1])
+  sweepQ[1].set(o.q[0], o.q[1], o.q[2], o.q[3]).premultiply(sweepQ[0])
+  putObject(o, [o.x, o.y, o.z, sweepQ[1].x, sweepQ[1].y, sweepQ[1].z, sweepQ[1].w, vx, vy + (hs > S.glide ? -GRAV * S.float * TICK : 0), vz, 0, o.body.getAngularVelocity().y(), 0])
+}
+const handV = [new THREE.Vector3(), new THREE.Vector3()], handM = [new THREE.Matrix4(), new THREE.Matrix4()], handQt = [new THREE.Quaternion(), new THREE.Quaternion()]
+function handInfo(R, s) {
+  const c = R.handInfo ||= {}
+  if (c[s] !== undefined) return c[s]
+  const mid = R.bones.get('middle_01_' + s), idx = R.bones.get('index_01_' + s), pin = R.bones.get('pinky_01_' + s)
+  if (!mid || !idx || !pin) return c[s] = null
+  const L = mid.position.length(), f = mid.position.clone().normalize(), ip = idx.position.clone().sub(pin.position)
+  ip.addScaledVector(f, -ip.dot(f)).normalize()
+  const pn = new THREE.Vector3().crossVectors(f, ip).multiplyScalar(s === 'r' ? -1 : 1), k = new THREE.Vector3().crossVectors(ip, pn)
+  return c[s] = { f, ip, pn, k, fist: f.clone().multiplyScalar(0.115).addScaledVector(pn, 0.035) }
+}
+function handAim(R, s, D, P, w) {
+  const hand = R.bones.get('hand_' + s), I = handInfo(R, s)
+  if (!hand?.parent || !I || !(w > 0)) return
+  handM[1].makeBasis(D, P, handV[0].crossVectors(D, P)); handM[0].makeBasis(I.ip, I.pn, I.k).transpose()
+  handQt[0].setFromRotationMatrix(handM[1].multiply(handM[0]))
+  hand.parent.getWorldQuaternion(handQt[1])
+  hand.quaternion.slerp(handQt[1].invert().multiply(handQt[0]), w)
+}
+const gripV = Array.from({ length: 5 }, () => new THREE.Vector3())
+function fistGrip(R, s, D, w) {
+  const hand = R.bones.get('hand_' + s), low = R.bones.get('lowerarm_' + s)
+  if (!hand || !low || !D) return
+  const [a, b, F, Dv, P] = gripV
+  hand.getWorldPosition(a); low.getWorldPosition(b)
+  Dv.set(D[0], D[1], D[2]).normalize()
+  F.subVectors(a, b); F.addScaledVector(Dv, -F.dot(Dv))
+  if (F.lengthSq() < 1e-6) F.set(0, -1, 0).addScaledVector(Dv, Dv.y)
+  F.normalize(); P.crossVectors(F, Dv).multiplyScalar(s === 'r' ? -1 : 1)
+  handAim(R, s, Dv, P, w)
+}
+const reachFV = [new THREE.Vector3(), new THREE.Vector3(), new THREE.Vector3()], reachFQ = [new THREE.Quaternion(), new THREE.Quaternion(), new THREE.Quaternion()]
+function reachFist(R, s, target, D, P, pole, w) {
+  const hand = R.bones.get('hand_' + s), I = handInfo(R, s)
+  if (!hand?.parent || !I || !target || !(w > 0)) return
+  const [t, h, f] = reachFV, [keep, aimQ, pq] = reachFQ, up = R.bones.get('upperarm_' + s), lo = R.bones.get('lowerarm_' + s)
+  if (!up || !lo) return
+  keep.copy(hand.quaternion)
+  const u0 = up.quaternion.clone(), l0 = lo.quaternion.clone()
+  for (let k = 0; k < (D && !P ? 2 : 1); k++) {
+    hand.quaternion.copy(keep)
+    if (D) { if (P) handAim(R, s, D, P, 1); else fistGrip(R, s, D, 1) }
+    hand.getWorldQuaternion(aimQ); hand.getWorldPosition(h); f.copy(I.fist).applyMatrix4(hand.matrixWorld)
+    t.set(target[0] - f.x + h.x, target[1] - f.y + h.y, target[2] - f.z + h.z)
+    if (k) { up.quaternion.copy(u0); lo.quaternion.copy(l0) }
+    armReach(R, 'upperarm_' + s, 'lowerarm_' + s, 'hand_' + s, t, pole, 1)
+  }
+  if (w < 1) { const uq = up.quaternion.clone(), lq = lo.quaternion.clone(); up.quaternion.copy(u0).slerp(uq, w); lo.quaternion.copy(l0).slerp(lq, w) }
+  hand.quaternion.copy(keep)
+  if (D) { hand.parent.getWorldQuaternion(pq); hand.quaternion.slerp(pq.invert().multiply(aimQ), w) }
+}
+function armPole(R, m, s, out) {
+  const sh = R.bones.get('upperarm_' + s), ry = m.rotation.y, sg = s === 'r' ? 1 : -1
+  if (sh) sh.getWorldPosition(out); else out.copy(m.position)
+  out.x += Math.cos(ry) * sg * 0.45 + Math.sin(ry) * 0.15; out.y -= 0.3; out.z += -Math.sin(ry) * sg * 0.45 + Math.cos(ry) * 0.15
+  return out
+}
+const handsTmp = { r: { c: [0, 0, 0], d: [0, 0, 1] }, l: { c: [0, 0, 0], d: [0, 0, 1] } }
+function handsNow(R) {
+  for (const s of ['r', 'l']) {
+    const hand = R.bones.get('hand_' + s), I = handInfo(R, s), E = handsTmp[s]
+    if (!hand || !I) return null
+    hand.updateWorldMatrix(true, false)
+    const f = handV[1].copy(I.fist).applyMatrix4(hand.matrixWorld)
+    E.c[0] = f.x; E.c[1] = f.y; E.c[2] = f.z
+    hand.getWorldQuaternion(handQt[0]); f.copy(I.ip).applyQuaternion(handQt[0]); E.d[0] = f.x; E.d[1] = f.y; E.d[2] = f.z
+  }
+  return handsTmp
+}
+const LATE_BONES = ['spine_01', 'spine_02', 'spine_03', 'upperarm_l', 'lowerarm_l', 'hand_l', 'upperarm_r', 'lowerarm_r', 'hand_r']
+function lateKeep(R, b, pos) {
+  const S = R.lateSave
+  if (!b || !S) return
+  const i = S.n++
+  S.b[i] = b; (S.q[i] ||= new THREE.Quaternion()).copy(b.quaternion)
+  S.p[i] = pos ? (S.v[i] ||= new THREE.Vector3()).copy(b.position) : null
+}
+function restoreLate(R) {
+  const S = R.lateSave
+  if (!S) return
+  if (R.palmSave) { for (const [b, q] of R.palmSave) b.quaternion.copy(q); R.palmSave = null }
+  for (let i = S.n - 1; i >= 0; i--) { S.b[i].quaternion.copy(S.q[i]); if (S.p[i]) S.b[i].position.copy(S.p[i]) }
+  R.lateSave = null
+}
+const mirQ = new THREE.Quaternion(), mirV = new THREE.Vector3(), MIRROR_POS = /^(pelvis|clavicle_[lr])$/
+function poseMirror(R) {
+  let M = R.mirror
+  if (!M) {
+    const bones = [...new Set(R.bones.values())].filter(b => b?.isBone), set = new Set(bones), depth = b => { let d = 0; for (let p = b.parent; set.has(p); p = p.parent) d++; return d }
+    bones.sort((a, b) => depth(a) - depth(b))
+    const at = new Map(bones.map((b, i) => [b, i])), mate = n => /_l$/.test(n) ? n.slice(0, -1) + 'r' : /_r$/.test(n) ? n.slice(0, -1) + 'l' : n
+    M = R.mirror = { bones, mate: bones.map((b, i) => at.get(R.bones.get(mate(b.name))) ?? i), par: bones.map(b => at.get(b.parent) ?? -1), pos: bones.map(b => MIRROR_POS.test(b.name)),
+      g: bones.map(() => new THREE.Quaternion()), p: bones.map(() => new THREE.Vector3()), g2: bones.map(() => new THREE.Quaternion()), p2: bones.map(() => new THREE.Vector3()) }
+  }
+  const { bones, mate, par, pos, g, p, g2, p2 } = M, n = bones.length
+  for (let i = 0; i < n; i++) {
+    const b = bones[i], j = par[i]
+    lateKeep(R, b, pos[i])
+    if (j < 0) { g[i].copy(b.quaternion); p[i].copy(b.position) } else { g[i].multiplyQuaternions(g[j], b.quaternion); p[i].copy(b.position).applyQuaternion(g[j]).add(p[j]) }
+  }
+  for (let i = 0; i < n; i++) { const q = g[mate[i]], v = p[mate[i]]; g2[i].set(q.x, -q.y, -q.z, q.w); p2[i].set(-v.x, v.y, v.z) }
+  for (let i = 0; i < n; i++) {
+    const b = bones[i], j = par[i]
+    if (j < 0) { b.quaternion.copy(g2[i]); if (pos[i]) b.position.copy(p2[i]); continue }
+    mirQ.copy(g2[j]).invert(); b.quaternion.multiplyQuaternions(mirQ, g2[i])
+    if (pos[i]) b.position.copy(mirV.subVectors(p2[i], p2[j]).applyQuaternion(mirQ))
+  }
+}
+function jackScene(a, o) {
+  const m = a.mesh.position
+  if (o) { const l = carPartOf(o)?.l, car = l && drawOblById.get(l[4]); return { s: doorBox(o.K)?.s ?? -1, K: o.K, car: car?.K && car.q && hullOf(car.K) ? car : null } }
+  let best = null, bd = 16
+  for (const e of drawOblById.values()) { if (!e?.K?.drive || !e.q) continue; const d = (e.x - m.x) ** 2 + (e.z - m.z) ** 2; if (d < bd) { bd = d; best = e } }
+  if (!best) return null
+  const l = rotq([-best.q[0], -best.q[1], -best.q[2], best.q[3]], [m.x - best.x, 0, m.z - best.z]), s = l[0] > 0 ? 1 : -1, name = vehicleOf(best.K)?.name
+  return { s, car: hullOf(best.K) ? best : null, K: OBJECTS.find(K => K.doorOf === name && K.door === (s < 0 ? 'fl' : 'fr')) || null }
+}
+function jackStep(c, o, J, u) {
+  if (!J.step) {
+    const d = carDoorsOf(o).find(d => d.bit === J.bit), f = rotq(o.q, [0, 0, -1])
+    const ox = d ? d.out[0] * JACK.back[0] - f[0] * JACK.back[1] : 0, oz = d ? d.out[2] * JACK.back[0] - f[2] * JACK.back[1] : 0
+    J.step = d && jackClear(c, o, [c.x, c.y, c.z], [c.x + ox, c.y, c.z + oz]) ? [ox, oz, c.x, c.y, c.z] : [0, 0, c.x, c.y, c.z]
+  }
+  const s = J.step, x = s[2] + s[0] * u, z = s[4] + s[1] * u
+  teleportBody(c.body, x, s[3], z, null, [0, 0, 0]); Object.assign(c, { x, y: s[3], z, vx: 0, vy: 0, vz: 0 })
+}
+const jackPV = Array.from({ length: 6 }, () => new THREE.Vector3())
+function jackSlide(R, s, P, l0, z, reach) {
+  const sh = R.bones.get('upperarm_' + s)?.getWorldPosition(jackPV[5])
+  if (!sh) return l0
+  let best = l0, bd = Infinity
+  for (let i = 0; i <= 20; i++) {
+    const l = [l0[0], l0[1], l0[2] + (z - l0[2]) * i / 20], w = poseAt(P, l), dd = Math.hypot(w[0] - sh.x, w[1] - sh.y, w[2] - sh.z)
+    if (dd <= reach) return l
+    if (dd < bd) { bd = dd; best = l }
+  }
+  return best
+}
+function jackArms(a, R, code, age, J, o) {
+  const m = a.mesh, K = J.K, B = K && doorBox(K), car = J.car, T = JACK, D0 = DOOR_HOLD
+  if (!B || !car) return
+  const held = !!o && carDoorRow(o.K), s = J.s, pull = s < 0 ? 'r' : 'l', other = s < 0 ? 'l' : 'r', [pp, ps, D, P, F] = jackPV
+  if (!held && code !== 8) return
+  const H = held ? partsHeldPose(a.partsId, o, m.position.x, m.position.y, m.position.z, m.rotation.y, a.spec, null, true, handsNow(R)) : null, g = H?.g, d = H?.d
+  const door = poseCopy(doorTmp[1], H || doorHinge(K, car, 0, doorTmp[1])), front = rotq(door.q, [0, 0, -1])
+  if (code === 8) {
+    const wIn = partsEase(age / T.wrench), wb = wIn * (1 - partsEase((age - T.ripAt) / D0.brace)), slide = P => jackSlide(R, pull, P, B.L, B.z0 + D0.slide, D0.reach)
+    let gg = poseAt(door, slide(door))
+    if (held && age >= T.ripAt) { const Ls = slide(doorHinge(K, car, T.open, doorTmp[2])), w = 1 - partsEase((age - T.ripAt) / D0.settle); gg = poseAt(door, B.A.map((v, i) => v + (Ls[i] - v) * w)) }
+    reachFist(R, pull, gg, d || [0, 1, 0], null, armPole(R, m, pull, pp), wIn)
+    if (wb > 0) {
+      const Hc = hullOf(car.K), Hd = hullOf(K), top = car.K.jackTop ??= Math.max(...Hc.pts.map(p => p[1])), out = rotq(car.q, [s, 0, 0])
+      const w = rotq(car.q, [Hd.at[0] - Hc.at[0] + (s > 0 ? B.x1 : B.x0) - s * D0.inset, Math.min(Hd.at[1] - Hc.at[1] + B.y1 + D0.rail, top - 0.06), Hd.at[2] - Hc.at[2] + B.z0 + (B.z1 - B.z0) * 0.3])
+      P.set(-out[0], -out[1], -out[2]); F.set(0, 1, 0); D.crossVectors(F, P).multiplyScalar(other === 'r' ? 1 : -1)
+      reachFist(R, other, [car.x + w[0], car.y + w[1], car.z + w[2]], D, P, armPole(R, m, other, ps), wb)
+    }
+  } else if (code === 9) reachFist(R, pull, g, d, null, armPole(R, m, pull, pp), 1)
+  else if (code === 10) {
+    const u = age / T.len[2]
+    reachFist(R, pull, poseAt(door, B.A), d, null, armPole(R, m, pull, pp), 1 - partsEase((u - 0.55) / 0.3))
+    reachFist(R, other, poseAt(door, jackSlide(R, other, door, B.I, B.z0 + D0.slide, D0.reach)), front, null, armPole(R, m, other, ps), partsEase((u - 0.45) / 0.35))
+  } else if (code === 11) reachFist(R, other, poseAt(door, jackSlide(R, other, door, B.I, B.z0 + D0.slide, D0.reach)), front, null, armPole(R, m, other, ps), 1 - partsEase((age - T.slamAt) / D0.hand))
+}
+function partsLate(a, R) {
+  if (!a.mesh || R.lod >= 2 || bodyOf(a.spec.model) !== 'maniak') return
+  const act = a.partsAct || 0, code = Math.floor(act / 4), age = act - code * 4, hold = partsHoldsDrawn.get(a.partsId), o = hold?.obj, m = a.mesh, jack = code >= 8 && code <= 11
+  if (!jack && (!o?.K || o.K.carry)) return
+  const S = R.lateSave = R.lateBuf ||= { b: [], q: [], p: [], v: [], n: 0 }
+  S.n = 0
+  if (jack) {
+    const J = jackScene(a, o && carDoorRow(o.K) ? o : null), was = a.jackSide
+    if (J) { if (was && was.code === code && age >= was.age - 0.05) J.s = was.s; else a.jackSide = { code, s: J.s, age }; a.jackSide.age = age }
+    if (J?.s > 0) poseMirror(R); else for (const n of LATE_BONES) lateKeep(R, R.bones.get(n))
+    m.updateMatrixWorld(true)
+    if (J?.car && J.K) jackArms(a, R, code, age, J, o)
+    return
+  }
+  for (const n of LATE_BONES) lateKeep(R, R.bones.get(n))
+  m.updateMatrixWorld(true)
+  const P = partsHeldPose(a.partsId, o, m.position.x, m.position.y, m.position.z, m.rotation.y, a.spec, a.partsId === myId ? selfChar() : a.partsWho, true, handsNow(R))
+  if (!P) return
+  if (code === 5 && partsSwingKind(o.K) === 'bulk') {
+    if (hold.at) hold.at = { ...hold.at, x: P.p[0], y: P.p[1], z: P.p[2], q: P.q.slice() }
+    if (P.bend) rigTurn(R, [['spine_01', 0, P.bend * 0.3], ['spine_02', 0, P.bend * 0.4], ['spine_03', 0, P.bend * 0.3]], 1)
+    return
+  }
+  if (!P.g || sweepCode(code) && age < SWEEP.T) return
+  const g = P.g, d = P.d, g2 = P.g2, d2 = P.d2
+  m.updateMatrixWorld(true)
+  if (code === 5) { if (partsSwingKind(o.K) === 'door' || !rigClip(R.M, PARTS_CLIPS.club)) fistGrip(R, 'r', d, 1) }
+  else reachFist(R, 'r', g, d, null, armPole(R, m, 'r', jackPV[0]), 1)
+  if (g2) reachFist(R, 'l', g2, d2, null, armPole(R, m, 'l', jackPV[1]), 1)
+}
+function partsHandSave(a, R) {
+  if (!a.mesh || bodyOf(a.spec.model) !== 'maniak') return
+  const id = a.partsId
+  if (id === undefined || !(a.partsAct >= 4) && !partsHoldsDrawn.has(id)) return
+  let H = partsBoneHand.get(id)
+  if (!H) partsBoneHand.set(id, H = { t: 0, x: 0, y: 0, z: 0, yaw: 0, C: null, who: null, r: null, l: null })
+  for (const s of ['r', 'l']) {
+    const hand = R.bones.get('hand_' + s), I = handInfo(R, s)
+    if (!hand || !I) { H[s] = null; continue }
+    hand.updateWorldMatrix(true, false)
+    const f = handV[1].copy(I.fist).applyMatrix4(hand.matrixWorld), E = H[s] ||= { c: [0, 0, 0], d: [0, 0, 1] }
+    E.c[0] = f.x; E.c[1] = f.y; E.c[2] = f.z
+    hand.getWorldQuaternion(handQt[0]); f.copy(I.ip).applyQuaternion(handQt[0]); E.d[0] = f.x; E.d[1] = f.y; E.d[2] = f.z
+  }
+  const m = a.mesh
+  H.t = performance.now(); H.x = m.position.x; H.y = m.position.y; H.z = m.position.z; H.yaw = m.rotation.y; H.C = a.spec; H.who = id === myId ? selfChar() : a.partsWho
+  if (partsBoneHand.size > 64) for (const k of partsBoneHand.keys()) if (!avatars.has(k)) partsBoneHand.delete(k)
+}
+function partsCouple(list, byId) {
+  const T = performance.now()
+  for (let i = 0; i < list.length; i++) {
+    const e = list[i], K = e?.K
+    if (!K || K.carry || e.liftBy !== undefined) continue
+    const o = e.of || e, by = partsHoldBy(o, e.id)
+    if (by === undefined) continue
+    const H = partsBoneHand.get(by)
+    if (!H || T - H.t > 60 || holdEase.get(e.id)?.off) continue
+    const P = partsHeldPose(by, o, H.x, H.y, H.z, H.yaw, H.C, H.who, true, H)
+    if (!P) continue
+    const d = e.of ? e : list[i] = { ...e, of: o }
+    d.x = P.p[0]; d.y = P.p[1]; d.z = P.p[2]; d.q = P.q.slice()
+    if (d !== e && byId) byId.set(e.id, d)
+    const he = holdEase.get(e.id)
+    if (he) { he.x = d.x; he.y = d.y; he.z = d.z; for (let j = 0; j < 4; j++) he.q[j] = d.q[j] }
+  }
 }
 function goreNext(m, n) {
   const o = LIMB_CFG.order, k = n % o.length
@@ -55627,7 +56081,7 @@ RIG_FILES.maniak_slam = 'maniak_slam.1b0d9406.glb'
 MODELS.maniak.anims = [...[MODELS.maniak.anims].flat(), RIG_FILES.maniak_slam]
 RIG_FILES.maniak_swim = 'maniak_swim.1be46811.glb'
 MODELS.maniak.anims.push(RIG_FILES.maniak_swim)
-RIG_FILES.maniak_jack = 'maniak_jack.1ad1d099.glb'
+RIG_FILES.maniak_jack = 'maniak_jack.478fb8a1.glb'
 MODELS.maniak.anims.push(RIG_FILES.maniak_jack)
 MODELS.maniak.clips.swimIdle = 'maniak_swim_idle'; MODELS.maniak.clips.swim = 'maniak_swim'; MODELS.maniak.clips.swimDive = 'maniak_swim_dive'
 MODELS.maniak.clips.swimUp = MODELS.maniak.clips.climb
@@ -65934,6 +66388,26 @@ for (const K of OBJECTS) if (K.prop === 'fence' || K.prop === 'tinfence' || K.pr
 dsPropKind()
 dsKindRegister(DS_PIECE, { record: dsPieceRecord, apply() {}, undo() {}, fresh() {} })
 dsLampPieceKind()
+let dsTreeRipDone = false
+function dsTreeRipKind() {
+  if (dsTreeRipDone || !GAME.parts?.kind || !(LOG_PIECE > 0)) return
+  dsTreeRipDone = true
+  const row = OBJECTS[LOG_PIECE]
+  GAME.parts.kind('Tree on its roots', { of: 'attached', mass: row.mass, rip: { pull: 0.6, gives: row.name } }, {
+    near: (c, reach) => {
+      if (!faustState || !LV.faust || !dsCheck() || !(row.mass <= liftOf(c)) || Math.abs(c.y - c.h - c.r - faustGroundY(c.x, c.z)) > 1.4) return []
+      return dsTreesNear(c.x, c.z, reach + 1.2).filter(q => !dsState.all.has(q.key)).map(q => ({ ref: { key: q.key, kind: q.kind ?? DS_FEAT, x: q.x, z: q.z }, at: [q.x, faustGroundY(q.x, q.z) + 1.2, q.z], gap: Math.hypot(q.x - c.x, q.z - c.z) - c.r - 0.3 * (q.s?.f?.s || 1), R: 0.4, mass: row.mass })).filter(g => g.gap <= reach)
+    },
+    detach: (inst, c) => {
+      const p = inst.ref
+      if (!isHost || !dsCheck() || dsState.all.has(p.key)) return false
+      if (p.kind === DS_RINGTREE) dsBreak(DS_RINGPIECE, dsRingPieceKey({ kind: DS_RINGTREE, key: p.key }), 0)
+      else dsBreak(DS_TREELOG, dsTreeLogKey({ key: p.key }), 0)
+      return dsTreeFell(p, p.x - c.x, p.z - c.z, 2, c)
+    },
+  })
+}
+dsTreeRipKind()
 dsKindRegister(DS_TREELOG, { record: dsTreeLogRecord, apply() {}, undo() {}, fresh() {} })
 dsKindRegister(DS_SIGPIECE, { record: dsSigPieceRecord, apply() {}, undo() {}, fresh() {} })
 dsSigPieceKind()
@@ -73729,11 +74203,6 @@ function drawnPoseTo(e, out) {
 }
 function drawnPose(e) { return drawnPoseTo(e, [0, 0, 0]) }
 function drawnObj(o) {
-  const jb = jackBoneAt(o)
-  if (jb) {
-    let d = drawnObjWrap.get(o); if (!d) { d = { ...o, _q: [0, 0, 0, 1] }; drawnObjWrap.set(o, d) } else Object.assign(d, o)
-    d.x = jb[0]; d.y = jb[1] - 0.35; d.z = jb[2]; objDrawn.set(o, d); return d
-  }
   const P = drawnPoseTo(o, drawnPoseTmp)
   if (!P) return o
   let d = drawnObjWrap.get(o)
