@@ -21135,7 +21135,10 @@ function faustInNav(at, target) {
   if (!path) { path = inPath(B, ka, at, kb, kb >= 0 ? target : null); if (ai) ai.inNav = { key, t, path } }
   if (!path) return null
   const feet = at.y - (at.h || 0) - (at.r || 0)
-  while (path.length && Math.hypot(path[0].x - at.x, path[0].z - at.z) < 0.6 && Math.abs(path[0].y - feet) < 1.2) path.shift()
+  const past = ai ? (ai.inPast?.key === key ? ai.inPast : (ai.inPast = { key, pts: [] })) : null
+  while (path.length > 1 && past && Math.hypot(path[0].x - at.x, path[0].z - at.z) < 2.5 && past.pts.some(p => Math.abs(p.x - path[0].x) < 0.05 && Math.abs(p.z - path[0].z) < 0.05 && Math.abs(p.y - path[0].y) < 0.05)) path.shift()
+  while (path.length && Math.hypot(path[0].x - at.x, path[0].z - at.z) < 0.6 && Math.abs(path[0].y - feet) < 1.2) { if (past) { past.pts.push(path[0]); if (past.pts.length > 4) past.pts.shift() } path.shift() }
+  while (path.length > 1 && Math.abs(path[1].y - feet) < 1.2 && Math.hypot(path[1].x - at.x, path[1].z - at.z) < Math.hypot(path[0].x - at.x, path[0].z - at.z)) { if (past) { past.pts.push(path[0]); if (past.pts.length > 4) past.pts.shift() } path.shift() }
   return { corner: path.length ? path[0] : null, there: target.y - by < 5 || kb >= 0, pad: null }
 }
 function inPath(B, ka, from, kb, to) {
@@ -26065,6 +26068,11 @@ function driveThink(b, o, tgt, dt, all) {
 }
 const HOP_CLEAR = 9, HOP_ROOM = 3
 const PIN_S = 0.3, PIN_M = 0.25, SLIDE_S = 0.8
+const BOT_SIDE = { reach: 0.6 }
+function botSideRoom(b, yaw) {
+  const sx = Math.cos(yaw), sz = -Math.sin(yaw), fy = b.y - (b.h || 0) - (b.r || 0) + 0.45, o = (b.r || 0.4) + BOT_SIDE.reach
+  return [staticRay(b.x, fy, b.z, -sx, 0, -sz, o) >= o - 0.02, staticRay(b.x, fy, b.z, sx, 0, sz, o) >= o - 0.02]
+}
 const HOP_UP = 0.4
 function stillInput(b) {
   const S = b.still
@@ -26272,6 +26280,7 @@ function botThink(b, all, dt) {
   const near = orbit && dist < orbit * 2 ? slowTo(ORBIT_MS) : 1
   const pace = along ? 1 : Math.min(swing, near)
   let mf = f, mr = charging || climbing || spec.swing && sd > 25 ? 0 : ai.strafe * 0.75
+  if (mr) { const side = botSideRoom(b, yaw); if (!side[mr > 0 ? 1 : 0]) { if (side[mr > 0 ? 0 : 1]) { ai.strafe = -ai.strafe; mr = -mr } else mr = 0 } }
   if (along && (!charging || ai.climbT > 0)) {
     const m = Math.hypot(dx, dz) || 1;
     [mf, mr] = toLocal(yaw, dx, dz).map(v => v / m)
@@ -26318,7 +26327,8 @@ function botThink(b, all, dt) {
   else if (!ai.pinAt) ai.pinAt = { x: b.x, z: b.z, t: 0 }
   else if ((ai.pinAt.t += dt) >= PIN_S) {
     if (!(ai.slideT > 0) && Math.hypot(b.x - ai.pinAt.x, b.z - ai.pinAt.z) < PIN_M) {
-      ai.slideSide = ai.sinceSlide < 1.5 ? -(ai.slideSide || 1) : Math.random() < 0.5 ? -1 : 1
+      const room = botSideRoom(b, yaw)
+      ai.slideSide = room[0] !== room[1] ? (room[1] ? 1 : -1) : ai.sinceSlide < 1.5 ? -(ai.slideSide || 1) : Math.random() < 0.5 ? -1 : 1
       ai.slideT = SLIDE_S
     }
     ai.pinAt = { x: b.x, z: b.z, t: 0 }
@@ -30082,6 +30092,7 @@ function trafficHwTick(T, dt, people, clock) {
   }
   if ((H.spawnT -= dt) <= 0) { H.spawnT = TRAFFIC_HW.every; trafficHwSpawn(T, H, people, clock) }
 }
+const TRAFFIC_SEED_FRAME = 3
 function trafficTick(dt, all) {
   if (!LV.faust) return
   if (!trafficState) trafficReset()
@@ -30181,14 +30192,16 @@ function trafficTick(dt, all) {
   trafficRingWarm(people)
   if (T.seedLeft > 0 && T.edges.length) {
     const rush = (typeof startingGame !== 'undefined' && startingGame) || landingBusy()
-    const t0 = performance.now(), budgetMs = rush ? (T.seedLeft >= 6 ? 5.5 : 2.5) : 2.2
+    if (T.seedFrame !== last) { T.seedFrame = last; T.seedUsed = 0 }
+    const t0 = performance.now(), budgetMs = rush ? (T.seedLeft >= 6 ? 5.5 : 2.5) : TRAFFIC_SEED_FRAME - T.seedUsed
     let s = 0, hitCap = false
-    for (; s < 16; s++) {
+    if (budgetMs > 0.3) for (; s < 16; s++) {
       if (s > 0 && performance.now() - t0 >= budgetMs) { hitCap = true; break }
       if (!trafficSpawn(people, all, T.seedWho)) break
     }
-    if (hitCap && !rush && (T.seedExtra = (T.seedExtra || 0) + 1) <= 32) { if (T.seedLeft < 2) T.seedLeft = 2 }
+    if (!(budgetMs > 0.3)) {} else if (hitCap && !rush && (T.seedExtra = (T.seedExtra || 0) + 1) <= 32) { if (T.seedLeft < 2) T.seedLeft = 2 }
     else if (--T.seedLeft <= 0) { T.seedExtra = 0; T.seedWho.clear() }
+    T.seedUsed += performance.now() - t0
     background.simAdd('traffic spawn', performance.now() - t0)
   } else if ((T.spawn -= dt) <= 0) {
     const K = trafficK(), amb = [...T.cars.values()].filter(o => o.trafficAmbient)
@@ -58654,8 +58667,11 @@ function slHostGridBuild(st, T, nowMs, uMinX, uMinZ, uMaxX, uMaxZ, warmKeys, ful
     if (c) { c.used = nowMs; if (!G.seenCell.has(c)) { G.seenCell.add(c); G.cells.push(c, true) } }
     else (st.warmQ ||= new Map()).set(key, [i, j])
   }
+  let slNew = 0
   for (const k of fullKeys) {
-    const i = k >> 6, j = k & 63, wasWarm = st.cells.has(i + ' ' + j), c = slCell(i, j)
+    const i = k >> 6, j = k & 63, wasWarm = st.cells.has(i + ' ' + j)
+    if (!wasWarm && slNew++ > 0) { (st.warmQ ||= new Map()).set(i + ' ' + j, [i, j]); continue }
+    const c = slCell(i, j)
     if (!G.seenCell.has(c)) { G.seenCell.add(c); G.cells.push(c, wasWarm) }
   }
   G.subs.length = 0; const subs = slSubCellsIn(uMinX - 25, uMinZ - 25, uMaxX + 25, uMaxZ + 25, G.subs)
