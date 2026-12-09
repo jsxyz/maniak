@@ -130,6 +130,16 @@
   #hudsound.muted .on{display:none}
   #hudsound.muted .off{display:inline}
   #hp{position:fixed;bottom:14px;left:16px;z-index:5;display:none;pointer-events:none}
+  html.xbox{--tv-safe-x:max(3.5vw,env(safe-area-inset-left),env(safe-area-inset-right));--tv-safe-y:max(3.5vh,env(safe-area-inset-top),env(safe-area-inset-bottom))}
+  html.xbox #hud,html.xbox #chat,html.xbox #hp,html.xbox #ach-toast{margin-left:var(--tv-safe-x)}
+  html.xbox #topright,html.xbox #wanted,html.xbox #enfoff,html.xbox #veh,html.xbox #ach-toast{margin-right:var(--tv-safe-x)}
+  html.xbox #hud,html.xbox #topright,html.xbox #wanted,html.xbox #enfoff,html.xbox #trow{margin-top:var(--tv-safe-y)}
+  html.xbox #hp,html.xbox #veh,html.xbox #chat,html.xbox #ach-toast{margin-bottom:var(--tv-safe-y)}
+  html.xbox #trow{margin-left:var(--tv-safe-x)}
+  html.xbox #ui,html.xbox .ovl{padding:var(--tv-safe-y) var(--tv-safe-x)}
+  html.xbox #tab,html.xbox #results{padding:var(--tv-safe-y) var(--tv-safe-x)}
+  html.xbox #map-close{margin:var(--tv-safe-y) 0 0 var(--tv-safe-x)}
+  html.xbox #map-zoom{margin:var(--tv-safe-y) var(--tv-safe-x) 0 0}
   #enfoff{position:fixed;top:122px;right:16px;z-index:5;display:none;pointer-events:none;font-size:12px;letter-spacing:.06em;color:#95938d;text-shadow:0 1px 3px #000}
   body.playing.touch #enfoff{top:calc(162px + env(safe-area-inset-top))}
   #wanted{position:fixed;top:56px;right:16px;z-index:5;display:none;pointer-events:none;text-align:right;font-size:clamp(20px,2.6vmin,34px);
@@ -23583,8 +23593,9 @@ const background = (() => {
   const livePlay = () => typeof phase !== 'undefined' && phase === 'playing' && !(typeof startingGame !== 'undefined' && startingGame) && !(typeof landingBusy === 'function' && landingBusy())
   const uploadCapKB = () => !document.hasFocus() ? UPLOAD_AWAY_KB : livePlay() ? 2048 : UPLOAD_KB
   const gpuEvent = e => { gpuLog.push({ t: Math.round(performance.now()), i: frameNo + 1, ...e }); if (gpuLog.length > 3000) gpuLog.shift() }
-  const UPLOAD_KB = 4096, LOAD_AWAY_MS = 8, UPLOAD_AWAY_KB = 256, GPU_PHASE = /warm|compile|upload|shadow|menu hold/, YIELD_EVERY_MS = 250
-  let yielding = false, yieldStepAt = -Infinity
+  const UPLOAD_KB = 4096, LOAD_AWAY_MS = 20, UPLOAD_AWAY_KB = 256, PEND_YIELD_MAX = 2, PEND_MAX = 8, GPU_PHASE = /warm|upload|shadow|menu hold|^compile draw/, YIELD_DUTY = 10, YIELD_MIN_MS = 16
+  let yielding = false, yieldUntil = -Infinity, gpuWaiting = 0
+  const gpuWork = () => gpuOpen.links + gpuOpen.shaders + (gpuOpen.uploads || 0)
   const gpuNow = j => j.gpu || yielding && GPU_PHASE.test(j.phase || '')
   let lookPumpSet = false, slicedAt = -1, scheduled = false, order = 0, current = null, gpuPause = false, fairTurn = false, fairSkip = false, fairLeft = Infinity
   const FAIR_MS = 1500, FAIR_LONG_MS = 8, FAIR_SLOW_MS = 10 * FAIR_MS, FAIR_BUDGET_MS = 1, FAIR_GATE_STEPS = 24, FAIR_CLOSE_MS = 16
@@ -23632,7 +23643,7 @@ const background = (() => {
     if (scheduled || !jobs.size) return
     scheduled = true
     const after = () => {
-      if (typeof startingGame !== 'undefined' && startingGame) pump(null)
+      if (typeof startingGame !== 'undefined' && startingGame || typeof landingBusy === 'function' && landingBusy()) pump(null)
       else if (typeof requestIdleCallback === 'function') requestIdleCallback(pump, { timeout: 32 })
       else setTimeout(() => pump(null), 0)
     }
@@ -23664,7 +23675,7 @@ const background = (() => {
     if (onlyLook) for (const j of jobs.values()) if (j.key !== 'look' && j.key !== 'real-textures') deferred.add(j)
     let steps = 0
     const soft = paceOff(), upCap = uploadCapKB()
-    const rest = !rush && !soft && (gpuLast.links || gpuLast.upKB > upCap)
+    const rest = (!rush || !document.hasFocus()) && !soft && (gpuLast.links || gpuLast.upKB > upCap)
     if (rest) { stats.rests = (stats.rests || 0) + 1; gpuLast = gpuNone }
     const gated = !rest && !soft && fenceOn && signaledFrame < gateFrame && gateHeld < 120 && realNow() - gateAt < 100
     if (gated) { gateHeld++; stats.gated = (stats.gated || 0) + 1 }
@@ -23672,7 +23683,7 @@ const background = (() => {
     const yieldGpu = typeof peerPlaying === 'function' && peerPlaying()
     yielding = yieldGpu
     if (yieldGpu) heldAt = realNow()
-    gpuPause = rest || gated || yieldGpu && realNow() - yieldStepAt < YIELD_EVERY_MS
+    gpuPause = rest || gated || yieldGpu && (realNow() < yieldUntil || gpuWaiting > 0)
     const fair = !onlyLook && !rush && !hostLoading && !hidden && livePlay() && fairTurn && (lastFr?.js || 0) >= 11
     let lookOpen = !rush && !hostLoading && !hidden && livePlay() && !!lookPending
     lookTurned = lookOpen
@@ -23690,7 +23701,7 @@ const background = (() => {
       const cap = away ? LOAD_AWAY_MS : hostLoading ? 4 : rush ? 30 : hidden ? 50 : slow ? 10 : (play && !urgent) ? ((lastFr?.js || 0) >= 11 ? 0.7 : Math.min(1.6, Math.max(0.7, (deadline?.timeRemaining() || 2) * 0.5))) : Math.min(4, Math.max(urgent ? 2 : 1, deadline?.timeRemaining() || 4))
       while (realNow() - start < Math.max(cap, extraCap) || !steps || fairOpen || lookOpen) {
         if (jobListTmp.length !== jobs.size) { jobListTmp.length = 0; for (const j of jobs.values()) jobListTmp.push(j) }
-        jobListTmp.sort(yielding ? (a, b) => a.ranAt - b.ranAt : (a, b) => (b._p ??= prio(b)) - (a._p ??= prio(a)) || a.order - b.order)
+        jobListTmp.sort(yielding ? (a, b) => ((b._p ??= prio(b)) >= 1 || (a._p ??= prio(a)) >= 1 ? b._p - a._p : 0) || a.ranAt - b.ranAt : (a, b) => (b._p ??= prio(b)) - (a._p ??= prio(a)) || a.order - b.order)
         fairSkip = fairN > 0; fairLeft = fairN > 0 ? FAIR_BUDGET_MS - fairMs : Infinity
         let next = null, lookPick = false
         if (lookOpen && steps && !fairOpen && realNow() - start >= Math.max(cap, extraCap)) { lookOpen = false; next = lookTurn(deferred); if (!next) break; lookPick = true }
@@ -23706,20 +23717,24 @@ const background = (() => {
         if (!next && lookOpen) { lookOpen = false; next = lookTurn(deferred); lookPick = !!next }
         if (!next) break
         if (next.cap > extraCap && !hostLoading && !slow && !away) extraCap = next.cap
-        const j = next, t = realNow(), progs0 = renderer?.info.programs?.length || 0, yGpu = yielding && gpuNow(j); current = j; j.n = (j.n || 0) + 1
+        const j = next, t = realNow(), progs0 = renderer?.info.programs?.length || 0, w0 = gpuWork(); current = j; j.n = (j.n || 0) + 1
         if (fairPick) { stats.fair = (stats.fair || 0) + 1; fairTurn = false }
         j.ranAt = t
         try {
           j.gen ||= typeof j.steps === 'function' ? j.steps() : j.steps
           const r = j.error ? j.gen.throw(j.error) : j.gen.next(j.value)
+          const did = yielding && gpuWork() !== w0
           j.error = null; j.value = undefined; j.order = ++order
           if (r.done) finish(j, true)
           else if (r.value?.then) {
             j.waiting = true
-            Promise.resolve(r.value).then(v => { j.value = v; j.waiting = false; schedule() }, e => { j.error = e; j.waiting = false; schedule() })
+            const held = did || yielding && gpuNow(j)
+            if (held) gpuWaiting++
+            const done = () => { if (held) { gpuWaiting--; yieldUntil = Math.max(yieldUntil, realNow() + YIELD_MIN_MS) } }
+            Promise.resolve(r.value).then(v => { done(); j.value = v; j.waiting = false; schedule() }, e => { done(); j.error = e; j.waiting = false; schedule() })
           } else if (r.value === 'frame' || r.value === 'wait') deferred.add(j)
         } catch (e) { finish(j, false, e) }
-        if (yGpu) { yieldStepAt = realNow(); gpuPause = true }
+        if (yielding && gpuWork() !== w0) { const now = realNow(); yieldUntil = Math.max(yieldUntil, now + Math.max(YIELD_MIN_MS, (now - t) * YIELD_DUTY)); gpuPause = true }
         const stepMs = realNow() - t; j.lastMs = stepMs; open.bgMs = (open.bgMs || 0) + stepMs; const linked = (renderer?.info.programs?.length || 0) - progs0; current = null
         if (j.n === 1) { j.kind ??= j.key.split(/[: ]/, 1)[0]; kindFirst.set(j.kind, Math.max(kindFirst.get(j.kind) || 0, stepMs)) }
         if (fairPick) { fairMs += stepMs; if (urgent || fairMs >= FAIR_BUDGET_MS || ++fairN >= FAIR_GATE_STEPS) fairOpen = false }
@@ -23822,6 +23837,8 @@ const background = (() => {
       if (kind === 'sync') { gpuOpen.sync++; if (gpuOpen.sync <= 3) gpuEvent({ kind: 'sync', what, job }) }
     },
     get gpuLast() { return gpuLast },
+    get yielding() { return yielding },
+    get pendCap() { return yielding ? PEND_YIELD_MAX : PEND_MAX },
   }
 })()
 GAME.background = background
@@ -23852,7 +23869,7 @@ function menuLateTextures(nodes) {
 }
 function* menuHoldSteps() {
   const t0 = realNow()
-  while (typeof peerPlaying === 'function' && peerPlaying() && realNow() - t0 < MENU_HOLD_MS) {
+  while (!startingGame && typeof peerPlaying === 'function' && peerPlaying() && realNow() - t0 < MENU_HOLD_MS) {
     background.mark('menu hold')
     const nodes = yield* sceneNodes(scene)
     yield* uploadTextures(scene, nodes)
@@ -23905,7 +23922,7 @@ function* compileObjects(root, cam = camera, target = scene, setup = null, lit =
   const sliceMs = phase === 'playing' && !startingGame ? 2.5 : 3
   let batch = [], t0 = realNow(), made = 0, heavy = false
   for (const o of objects) {
-    if (realNow() - t0 > sliceMs) { if (batch.length && !pend) yield Promise.all(batch); else { if (pend) pend.push(...batch); yield } batch = []; made = 0; heavy = false; t0 = realNow() }
+    if (realNow() - t0 > sliceMs) { if (pend) { pend.push(...batch); if (pend.length >= background.pendCap) yield Promise.all(pend.splice(0)); else yield } else if (batch.length) yield Promise.all(batch); batch = []; made = 0; heavy = false; t0 = realNow() }
     const g = o.geometry
     const kind = [o.type, !!o.isInstancedMesh, !!o.instanceColor, o.receiveShadow, g?.attributes.color?.itemSize, !!g?.attributes.skinIndex, g?.morphAttributes.position?.length || 0, !!g?.attributes.tangent, !!g?.attributes.uv, !!g?.attributes.uv1, !!g?.attributes.normal].join('/')
     const key = (Array.isArray(o.material) ? o.material : [o.material]).map(m => m?.uuid + ':' + m?.version).join(',') + '/' + kind + '/' + (g?.type || '') + '/' + (o.fxKind || '') + '/' + (o.fxSolid ? 1 : 0) + '/' + (o.userData?.normalMaterial?.uuid || '')
@@ -23932,14 +23949,14 @@ function* compileObjects(root, cam = camera, target = scene, setup = null, lit =
       if (ownWalk) target.traverseVisible = walk; else delete target.traverseVisible
       undo()
     }
-    const maxBatch = startingGame ? 4 : 3
+    const maxBatch = background.yielding ? 2 : startingGame ? 4 : 3
     if (made && !softGL() && made >= maxBatch || realNow() - t0 > 2.5) {
-      if (pend) { pend.push(...batch); yield } else if (batch.length) yield Promise.all(batch)
+      if (pend) { pend.push(...batch); if (pend.length >= background.pendCap) yield Promise.all(pend.splice(0)); else yield } else if (batch.length) yield Promise.all(batch)
       if (made && !startingGame && (background.frames(1)[0]?.ms || 0) >= QUIET_FRAME_MS) yield* quietFrames()
       batch = []; made = 0; heavy = false; t0 = realNow()
     }
   }
-  if (pend) pend.push(...batch); else if (batch.length) yield Promise.all(batch)
+  if (pend) { pend.push(...batch); if (pend.length >= background.pendCap) yield Promise.all(pend.splice(0)) } else if (batch.length) yield Promise.all(batch)
   if (epoch !== graphics.lost) yield* compileObjects(root, cam, target, setup, lit, null, pend)
 }
 let landingSeed = null, landingTimer = 0, landingReady = ''
@@ -33857,7 +33874,6 @@ function* lookFirstDrawSteps(name) {
         o.layers.enable(L); for (const l of lights) l.layers.enable(L); camera.layers.set(L)
         tg.scissorTest = true; tg.scissor.set(0, 0, 1, 1); renderer.setRenderTarget(tg)
         gateLive++; try { rawRender(scene, camera) } finally { gateLive-- }
-        gl.getError()
       } finally {
         camera.layers.mask = mask; o.layers.mask = own; lights.forEach((l, i) => { l.layers.mask = lightMasks[i] })
         scene.onBeforeRender = before; o.frustumCulled = culls; sm.autoUpdate = auto; sm.needsUpdate = need
@@ -34019,7 +34035,7 @@ function requestLook(name) {
     let success = false
     try {
       const Q = QUALITY[settings.quality] || QUALITY.high
-      const ratio = Math.min(devicePixelRatio || 1, Q.ratio, IS_TOUCH ? 1.5 : Infinity) * govPixD * (softGL() ? SOFT_SCALE : 1) * (LOOKS[name]?.scale?.(settings.quality) ?? 1)
+      const ratio = Math.min(devicePixelRatio || 1, Q.ratio, IS_TOUCH ? 1.5 : Infinity, xboxPixCap()) * govPixD * (softGL() ? SOFT_SCALE : 1) * (LOOKS[name]?.scale?.(settings.quality) ?? 1)
       const w = Math.floor(innerWidth * ratio), h = Math.floor(innerHeight * ratio)
       if (name === 'realistic') yield* realPrepSteps(w, h, ratio)
       else if (name === 'ink') yield* inkPrepSteps(w, h)
@@ -37634,7 +37650,8 @@ function buildWorld() {
   sun.shadow.mapSize.set(1024, 1024)
 
   worldGroup = new THREE.Group(); scene.add(worldGroup)
-  prepareLanding(faustParseSeed(el('#host-seed')?.value ?? faustRequestedSeed))
+  try { const q = faustParseSeed((new URLSearchParams(location.search).get('seed') || '').split('?')[0]); if (q !== null) { faustRequestedSeed = q; if (el('#host-seed') && !el('#host-seed').value) el('#host-seed').value = String(q) } } catch (e) {}
+  prepareLanding(faustParseSeed(el('#host-seed')?.value || faustRequestedSeed))
 
   objGroup = new THREE.Group(); scene.add(objGroup)
   skipStill(worldGroup); skipStill(objGroup)
@@ -46062,7 +46079,8 @@ function createGamepadInput(getPads = () => navigator.getGamepads?.() || []) {
 const PAD_MAP = Object.freeze({ jump: 0, chain: 1, use: 2, pipe: 3, car: 4, disguise: 5, alt: 6, fire: 7,
   controls: 8, map: 8, menu: 9, sprint: 10, view: 11, rage: 12, scrollUp: 12, scrollDown: 13, swap: 14, chat: 15, sound: 13, radio: 14, team: 15 })
 const PAD_HOLD_MS = 250
-let padBackAt = 0, padViewAt = 0, padChorded = false, padBackShown = false
+const PAD_MENU_TAP_MS = 800
+let padBackAt = 0, padMenuAt = 0, padViewAt = 0, padChorded = false, padBackShown = false
 let padDevices = [], padUnsupported = false
 const gamepadInput = createGamepadInput(() => { padDevices = []; return padDevices = Array.from(navigator.getGamepads?.() || []) })
 const manualInput = { f: 0, r: 0, fire: false, alt: false }
@@ -46173,8 +46191,8 @@ function padTextClose(save) {
   } else if (target.id === 'chatin') closeChat()
 }
 function initGamepad() {
-  for (const type of ['keydown', 'pointerdown', 'touchstart']) addEventListener(type, e => { if (e.isTrusted) padMode(false) }, { capture: true, passive: true })
-  addEventListener('mousemove', e => { if (e.isTrusted && (e.movementX || e.movementY)) padMode(false) }, { capture: true, passive: true })
+  for (const type of ['keydown', 'pointerdown', 'touchstart']) addEventListener(type, e => { if (e.isTrusted && !(IS_XBOX && padFrame?.connected)) padMode(false) }, { capture: true, passive: true })
+  addEventListener('mousemove', e => { if (e.isTrusted && (e.movementX || e.movementY) && !(IS_XBOX && padFrame?.connected)) padMode(false) }, { capture: true, passive: true })
   addEventListener('blur', () => { padFocused = false; padReset() })
   addEventListener('focus', () => { padFocused = true; padReset() })
   addEventListener('gamepaddisconnected', e => { if (e.gamepad.index === padFrame?.index) padReset() })
@@ -46207,9 +46225,13 @@ function padPoll() {
   const slack = frame.dt * 1000
   const mapTap = enabled && frame.released[PAD_MAP.map] && padBackAt > 0 && !padBackShown && t - padBackAt < PAD_HOLD_MS + slack
   if (!frame.held[PAD_MAP.map]) padBackAt = 0, padBackShown = false
+  if (frame.pressed[PAD_MAP.menu]) padMenuAt = t
+  const menuTap = IS_XBOX ? enabled && frame.released[PAD_MAP.menu] && padMenuAt > 0 && t - padMenuAt < PAD_MENU_TAP_MS : frame.pressed[PAD_MAP.menu]
+  if (!frame.held[PAD_MAP.menu]) padMenuAt = 0
+  if (IS_XBOX && frame.active && actx && actx.state !== 'running') sfxWake()
   if (!enabled || !frame.connected) return null
   if (root) {
-    if (frame.pressed[PAD_MAP.chain] || frame.pressed[PAD_MAP.menu] || root.id === 'map' && mapTap) { padBack(root); return null }
+    if (frame.pressed[PAD_MAP.chain] || menuTap || root.id === 'map' && mapTap) { padBack(root); return null }
     if (padActive) {
       if (root.id === 'map') {
         if (frame.stick.x || frame.stick.y) {
@@ -46226,7 +46248,7 @@ function padPoll() {
     return null
   }
   if (phase !== 'playing' || serving) return null
-  if (frame.pressed[PAD_MAP.menu]) { openPause(); return null }
+  if (menuTap) { openPause(); return null }
   if (padTab) {
     el('#tab .tabinner').scrollTop += (frame.stick.y * 600 + ((frame.held[PAD_MAP.scrollDown] ? 1 : 0) - (frame.held[PAD_MAP.scrollUp] ? 1 : 0)) * 400) * frame.dt
     padClearActions()
@@ -46434,13 +46456,19 @@ let firstPerson = true
 let pauseOpen = false
 const menuUp = () => modalOpen || pauseOpen || settingsOpen || mapOpen || !!padText
 
-const IS_TOUCH = (matchMedia && matchMedia('(pointer: coarse)').matches) ||
-                 ('ontouchstart' in window && navigator.maxTouchPoints > 0)
+const IS_XBOX = /\bxbox\b/i.test(navigator.userAgent || '') || navigator.userAgentData?.platform === 'Xbox'
+const IS_TOUCH = !IS_XBOX && ((matchMedia && matchMedia('(pointer: coarse)').matches) ||
+                 ('ontouchstart' in window && navigator.maxTouchPoints > 0))
+const xboxPixCap = () => IS_XBOX ? Math.sqrt(2073600 / Math.max(1, innerWidth * innerHeight)) : Infinity
+if (IS_XBOX) {
+  document.documentElement.classList.add('xbox')
+  try { if ('gamepadInputEmulation' in navigator) navigator.gamepadInputEmulation = 'gamepad' } catch (e) { failCount('xboxGamepadMode') }
+}
 
 let lockRetried = false
 function lockPointer() { lockRetried = false; askLock() }
 function askLock() {
-  if (IS_TOUCH || padActive || !renderer || serving) return
+  if (IS_TOUCH || IS_XBOX || padActive || !renderer || serving) return
   try { renderer.domElement.requestPointerLock() } catch (e) { failN[47]++ }
 }
 
@@ -46969,7 +46997,7 @@ function applySettings() {
   const Q = QUALITY[settings.quality] || QUALITY.high
   fxStride = Q.fx >= 1 ? 1 : Math.max(2, Math.round(1 / Q.fx))
   if (renderer) {
-    const want = Math.min(devicePixelRatio || 1, Q.ratio, IS_TOUCH ? 1.5 : Infinity) * govPixD * (softGL() ? SOFT_SCALE : 1) * (LOOKS[activeLook || 'plain']?.scale?.(settings.quality) ?? 1)
+    const want = Math.min(devicePixelRatio || 1, Q.ratio, IS_TOUCH ? 1.5 : Infinity, xboxPixCap()) * govPixD * (softGL() ? SOFT_SCALE : 1) * (LOOKS[activeLook || 'plain']?.scale?.(settings.quality) ?? 1)
     if (Math.abs(renderer.getPixelRatio() - want) > 0.01) {
       renderer.setPixelRatio(want)
       renderer.setSize(innerWidth, innerHeight)
@@ -48600,7 +48628,9 @@ function initFullscreen() {
   }
 }
 
+let xboxCapAt = 0
 function onViewportChange() {
+  if (IS_XBOX && renderer) { const c = xboxPixCap(); if (c !== xboxCapAt) { xboxCapAt = c; applySettings() } }
   if (scene3d) scene3d.setSize(innerWidth, innerHeight)
 }
 
@@ -50139,7 +50169,7 @@ Object.defineProperty(globalThis, 'gameHooks', { value: Object.freeze({
   perfSet: n => govSet(clamp(n | 0, 0, GOV_LEVELS.length - 1), 'hook', 0),
   fps(n) { if (n !== undefined) fpsCap = +n >= 5 && +n <= 240 ? +n : 0; return fpsCap },
   idleCap(on) { if (on !== undefined) idleOn = !!on; return idleOn },
-  peer(on, away) { if (on !== undefined) PEER.force = !!on; if (away !== undefined) PEER.away = !!away; return { force: PEER.force, away: PEER.away, heardMs: Math.round(performance.now() - peerAt), yielding: peerPlaying() } },
+  peer(on, away, noYield) { if (on !== undefined) PEER.force = !!on; if (away !== undefined) PEER.away = !!away; if (noYield !== undefined) PEER.noYield = !!noYield; return { force: PEER.force, away: PEER.away, noYield: PEER.noYield, heardMs: Math.round(performance.now() - peerAt), yielding: peerPlaying() } },
   faustEyes: on => { FAUST_EYES_FORCE = on === undefined ? null : !!on; faustEyesPoll() },
   faustPose: () => FAUSTLAND_API.pose(),
   faustHeadLod: n => { FAUST_HEAD_LOD.force = n ?? null; return FAUST_HEAD_LOD },
@@ -50173,14 +50203,14 @@ const LINK_DEAD_MS = 8000
 let fpsCap = (n => n >= 5 && n <= 240 ? n : 0)(+new URLSearchParams(location.search).get('fps') || 0), fpsDrawnAt = 0
 const IDLE_FPS = { menu: 20, menuAway: 10, away: 30, quietMs: 2000 }
 let idleSkipped = false, idleInputAt = 0, idleOn = true, idleRafAt = 0, idleRafDt = 1000 / 60, idleSkipN = 0
-const PEER = { ms: 500, hold: 1500, force: false, away: false }
+const PEER = { ms: 500, hold: 1500, force: false, away: false, noYield: false }
 let peerAt = -Infinity, peerSentAt = 0, peerChan = null
 try { peerChan = new BroadcastChannel('maniak.play'); peerChan.onmessage = () => { peerAt = performance.now() } } catch (e) { peerChan = null }
 function peerTick() {
   const t = performance.now()
   if (peerChan && t - peerSentAt >= PEER.ms && (document.hasFocus() || PEER.force) && phase === 'playing') { peerSentAt = t; try { peerChan.postMessage(1) } catch (e) { peerChan = null } }
 }
-function peerPlaying() { return idleOn && (PEER.away || !document.hasFocus()) && performance.now() - peerAt < PEER.hold }
+function peerPlaying() { return !PEER.noYield && (PEER.away || !document.hasFocus()) && performance.now() - peerAt < PEER.hold }
 const idleHeld = new Set()
 for (const k of ['keydown', 'keyup', 'pointerdown', 'pointerup', 'pointermove', 'wheel', 'touchstart', 'touchend']) addEventListener(k, e => {
   idleInputAt = performance.now()
@@ -50682,9 +50712,8 @@ function startHost() {
     yield worldPreparation
     const ready = landingReady === citySeed + '/' + landingSize()
     landingReady = ''
-    if (!ready) yield* loadLevelSteps(0, { seed: citySeed })
+    if (!ready) { yield* loadLevelSteps(0, { seed: citySeed }); background.mark('floors'); yield* floorsSteps() }
     else yield* spawnObjectsSteps()
-    background.mark('floors'); yield* floorsSteps()
     markStart('level')
     background.mark('match'); GAME.lifecycle.matchStart()
     loadingText(TEXT.loading.streets)
@@ -75020,7 +75049,7 @@ function mapArrowInk(g, cx, cy, dx, dy, hw, hh, col, w, rnd) {
   mapInk(g, [[ex - ax * hs - ay * hs * 0.55, ey - ay * hs + ax * hs * 0.55], [ex, ey], [ex - ax * hs + ay * hs * 0.55, ey - ay * hs - ax * hs * 0.55]], col, w, true, true)
 }
 let mapLow = false
-const mapLowOn = () => mapLow || IS_TOUCH || settings.quality !== 'high'
+const mapLowOn = () => mapLow || IS_TOUCH || IS_XBOX || settings.quality !== 'high'
 const mapHandSp = (S, space, wide) => wide ? S * 0.17 + space * 0.45 : space * 0.6 + 0.3
 function mapHandWidth(g, t, size, space = 1.5, wide) {
   t = String(t).toUpperCase(); g.font = '400 ' + size * 1.08 + 'px ' + MAP_HAND
