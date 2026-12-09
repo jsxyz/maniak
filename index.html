@@ -23800,7 +23800,10 @@ const background = (() => {
   const livePlay = () => typeof phase !== 'undefined' && phase === 'playing' && !(typeof startingGame !== 'undefined' && startingGame) && !(typeof landingBusy === 'function' && landingBusy())
   const uploadCapKB = () => !document.hasFocus() ? UPLOAD_AWAY_KB : livePlay() ? 2048 : UPLOAD_KB
   const gpuEvent = e => { gpuLog.push({ t: Math.round(performance.now()), i: frameNo + 1, ...e }); if (gpuLog.length > 3000) gpuLog.shift() }
-  const UPLOAD_KB = 4096, LOAD_AWAY_MS = 20, UPLOAD_AWAY_KB = 256, PEND_YIELD_MAX = 2, PEND_MAX = 8, GPU_PHASE = /warm|upload|shadow|menu hold|^compile draw/, YIELD_DUTY = 10, YIELD_MIN_MS = 16
+  const UPLOAD_KB = 4096, LOAD_AWAY_MS = 20, UPLOAD_AWAY_KB = 256, PEND_YIELD_MAX = 1, PEND_MAX = 8, LEASE_MS = 800, GPU_PHASE = /warm|upload|shadow|menu hold|^compile draw/, YIELD_DUTY = 10, YIELD_MIN_MS = 16
+  const leases = new Map()
+  const leaseBusy = () => { const n = realNow(); for (const [k, u] of leases) if (u <= n) leases.delete(k); return leases.size > 0 }
+  const leasePost = ms => { try { if (typeof peerChan !== 'undefined' && peerChan) peerChan.postMessage({ k: ms ? 'lease' : 'free', id: PEER.id, ms }) } catch (e) {} }
   let yielding = false, yieldUntil = -Infinity, gpuWaiting = 0, yieldAccMs = 0, yieldAccKB = 0
   const YIELD_BATCH_MS = 1.5, YIELD_BATCH_KB = 256
   const gpuWork = () => gpuOpen.links + gpuOpen.shaders + (gpuOpen.uploads || 0)
@@ -23891,7 +23894,7 @@ const background = (() => {
     const yieldGpu = typeof peerPlaying === 'function' && peerPlaying()
     yielding = yieldGpu
     if (yieldGpu) heldAt = realNow()
-    gpuPause = rest || gated || yieldGpu && (realNow() < yieldUntil || gpuWaiting > 0)
+    gpuPause = rest || gated || yieldGpu && (realNow() < yieldUntil || gpuWaiting > 0 || leaseBusy())
     const fair = !onlyLook && !rush && !hostLoading && !hidden && livePlay() && fairTurn && (lastFr?.js || 0) >= 11
     let lookOpen = !rush && !hostLoading && !hidden && livePlay() && !!lookPending
     lookTurned = lookOpen
@@ -23937,14 +23940,14 @@ const background = (() => {
           else if (r.value?.then) {
             j.waiting = true
             const held = did || yielding && gpuNow(j)
-            if (held) gpuWaiting++
-            const done = () => { if (held) { gpuWaiting--; yieldUntil = Math.max(yieldUntil, realNow() + YIELD_MIN_MS) } }
+            if (held) { gpuWaiting++; leasePost(LEASE_MS) }
+            const done = () => { if (held) { gpuWaiting--; yieldUntil = Math.max(yieldUntil, realNow() + YIELD_MIN_MS); if (!gpuWaiting) leasePost(0) } }
             Promise.resolve(r.value).then(v => { done(); j.value = v; j.waiting = false; schedule() }, e => { done(); j.error = e; j.waiting = false; schedule() })
           } else if (r.value === 'frame' || r.value === 'wait') deferred.add(j)
         } catch (e) { finish(j, false, e) }
         if (yielding && gpuWork() !== w0) {
           const now = realNow(); yieldAccMs += now - t; yieldAccKB += gpuOpen.upKB - k0
-          if (gpuOpen.links + gpuOpen.shaders !== l0 || yieldAccMs >= YIELD_BATCH_MS || yieldAccKB >= YIELD_BATCH_KB) { yieldUntil = Math.max(yieldUntil, now + Math.max(YIELD_MIN_MS, yieldAccMs * YIELD_DUTY)); gpuPause = true; yieldAccMs = 0; yieldAccKB = 0 }
+          if (gpuOpen.links + gpuOpen.shaders !== l0 || yieldAccMs >= YIELD_BATCH_MS || yieldAccKB >= YIELD_BATCH_KB) { yieldUntil = Math.max(yieldUntil, now + Math.max(YIELD_MIN_MS, yieldAccMs * YIELD_DUTY)); gpuPause = true; if (!gpuWaiting) leasePost(Math.max(YIELD_MIN_MS, yieldAccMs * 3)); yieldAccMs = 0; yieldAccKB = 0 }
         }
         const stepMs = realNow() - t; j.lastMs = stepMs; open.bgMs = (open.bgMs || 0) + stepMs; const linked = (renderer?.info.programs?.length || 0) - progs0; current = null
         if (j.n === 1) { j.kind ??= j.key.split(/[: ]/, 1)[0]; kindFirst.set(j.kind, Math.max(kindFirst.get(j.kind) || 0, stepMs)) }
@@ -24049,6 +24052,7 @@ const background = (() => {
     },
     get gpuLast() { return gpuLast },
     get yielding() { return yielding },
+    lease(d) { if (d.ms > 0) leases.set(d.id, realNow() + Math.min(d.ms, LEASE_MS)); else leases.delete(d.id) },
     get pendCap() { return yielding ? PEND_YIELD_MAX : PEND_MAX },
   }
 })()
@@ -24160,7 +24164,7 @@ function* compileObjects(root, cam = camera, target = scene, setup = null, lit =
       if (ownWalk) target.traverseVisible = walk; else delete target.traverseVisible
       undo()
     }
-    const maxBatch = background.yielding ? 2 : startingGame ? 4 : 3
+    const maxBatch = background.yielding ? 1 : startingGame ? 4 : 3
     if (made && !softGL() && made >= maxBatch || realNow() - t0 > 2.5) {
       if (pend) { pend.push(...batch); if (pend.length >= background.pendCap) yield Promise.all(pend.splice(0)); else yield } else if (batch.length) yield Promise.all(batch)
       if (made && !startingGame && (background.frames(1)[0]?.ms || 0) >= QUIET_FRAME_MS) yield* quietFrames()
@@ -50418,7 +50422,7 @@ Object.defineProperty(globalThis, 'gameHooks', { value: Object.freeze({
   perfSet: n => govSet(clamp(n | 0, 0, GOV_LEVELS.length - 1), 'hook', 0),
   fps(n) { if (n !== undefined) fpsCap = +n >= 5 && +n <= 240 ? +n : 0; return fpsCap },
   idleCap(on) { if (on !== undefined) idleOn = !!on; return idleOn },
-  peer(on, away, noYield) { if (on !== undefined) PEER.force = !!on; if (away !== undefined) PEER.away = !!away; if (noYield !== undefined) PEER.noYield = !!noYield; return { force: PEER.force, away: PEER.away, noYield: PEER.noYield, heardMs: Math.round(performance.now() - peerAt), yielding: peerPlaying() } },
+  peer(on, away, noYield) { if (on !== undefined) PEER.force = !!on; if (away !== undefined) PEER.away = !!away; if (noYield !== undefined) PEER.noYield = !!noYield; return { force: PEER.force, away: PEER.away, noYield: PEER.noYield, heardMs: Math.round(performance.now() - peerAt), sibMs: Math.round(performance.now() - sibAt), yielding: peerPlaying() } },
   faustEyes: on => { FAUST_EYES_FORCE = on === undefined ? null : !!on; faustEyesPoll() },
   faustPose: () => FAUSTLAND_API.pose(),
   faustHeadLod: n => { FAUST_HEAD_LOD.force = n ?? null; return FAUST_HEAD_LOD },
@@ -50452,14 +50456,14 @@ const LINK_DEAD_MS = 8000
 let fpsCap = (n => n >= 5 && n <= 240 ? n : 0)(+new URLSearchParams(location.search).get('fps') || 0), fpsDrawnAt = 0
 const IDLE_FPS = { menu: 20, menuAway: 10, away: 30, quietMs: 2000 }
 let idleSkipped = false, idleInputAt = 0, idleOn = true, idleRafAt = 0, idleRafDt = 1000 / 60, idleSkipN = 0
-const PEER = { ms: 500, hold: 1500, force: false, away: false, noYield: false }
-let peerAt = -Infinity, peerSentAt = 0, peerChan = null
-try { peerChan = new BroadcastChannel('maniak.play'); peerChan.onmessage = () => { peerAt = performance.now() } } catch (e) { peerChan = null }
+const PEER = { ms: 500, hold: 1500, force: false, away: false, noYield: false, id: Math.random().toString(36).slice(2) }
+let peerAt = -Infinity, sibAt = -Infinity, peerSentAt = 0, peerChan = null
+try { peerChan = new BroadcastChannel('maniak.play'); peerChan.onmessage = e => { const d = e.data; if (d && typeof d === 'object') { if (d.k === 'lease' || d.k === 'free') { background.lease(d); return } sibAt = performance.now(); if (d.play) peerAt = sibAt } else peerAt = performance.now() } } catch (e) { peerChan = null }
 function peerTick() {
   const t = performance.now()
-  if (peerChan && t - peerSentAt >= PEER.ms && (document.hasFocus() || PEER.force) && phase === 'playing') { peerSentAt = t; try { peerChan.postMessage(1) } catch (e) { peerChan = null } }
+  if (peerChan && t - peerSentAt >= PEER.ms) { peerSentAt = t; try { peerChan.postMessage({ k: 'tab', id: PEER.id, play: (document.hasFocus() || PEER.force) && phase === 'playing' }) } catch (e) { peerChan = null } }
 }
-function peerPlaying() { return !PEER.noYield && (PEER.away || !document.hasFocus()) && performance.now() - peerAt < PEER.hold }
+function peerPlaying() { const t = performance.now(); return !PEER.noYield && (PEER.away || !document.hasFocus()) && (t - peerAt < PEER.hold || t - sibAt < PEER.hold) }
 const idleHeld = new Set()
 for (const k of ['keydown', 'keyup', 'pointerdown', 'pointerup', 'pointermove', 'wheel', 'touchstart', 'touchend']) addEventListener(k, e => {
   idleInputAt = performance.now()
