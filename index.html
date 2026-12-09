@@ -75840,18 +75840,14 @@ function draw(dt, t) {
   if (placed) { camPlace.n--; if (camPlace.who !== null) placeTrack(meD); camera.position.set(...camPlace.p); camera.lookAt(...camPlace.t); camera.updateMatrixWorld() }
   followSun()
   background.sec('camera')
-  weatherFrame(dt)
-  background.sec('weather')
-  waterFrame()
-  underwaterFrame(dt)
-  background.sec('water')
-  slFrameSafe(t, dt, obl)
+  const mapHide = mapHidesScene()
+  if (!mapHide) { weatherFrame(dt); background.sec('weather'); waterFrame(); underwaterFrame(dt); background.sec('water'); slFrameSafe(t, dt, obl) }
   background.sec('street life')
   dsFrameSafe(t, dt)
   background.sec('destruction')
   input.d = 0; input.view = null
   const view = cam.ray || cam.seatRay || fpView && !seatOf(me) && (([dx, dy, dz]) => ({ x: meD.x, y: eyeView(meD), z: meD.z, dx, dy, dz, near: 0 }))(aimDir(input.yaw, input.pitch))
-  if (view && !(me.dead > 0)) {
+  if (view && !(me.dead > 0) && !mapHide) {
     const tv0 = realNow()
     shotSkip = sits.get(myId)?.[0] ?? null
     const bodies = drawAimBodies; bodies.length = 0
@@ -77893,7 +77889,13 @@ function mapCarAt() {
   for (const o of objs) if (o.k === K && me) { const d = Math.hypot(o.x - me.x, o.z - me.z); if (d < bd) { bd = d; best = o } }
   return best ? { x: best.x, z: best.z } : null
 }
-let mapWorker = null, mapWReady = false, mapWJob = null, mapWId = 0
+let mapWorker = null, mapWReady = false, mapWJob = null, mapWId = 0, mapBaseCv = null, mapBase = null
+const mapCovers = (C, V, W, H) => { const s = V.k / C.k, hw = C.CW * s / 2, hh = C.CH * s / 2, x = (C.cx - V.cx) * V.k + W / 2, y = (C.cz - V.cz) * V.k + H / 2; return x - hw <= 0 && x + hw >= W && y - hh <= 0 && y + hh >= H }
+function mapBasePost() {
+  if (!mapWReady || mapWJob || !mapData || mapBase?.key === mapData.key) return false
+  const A = (mapData.A || 960) * 1.1, S = 2048, k = S / (2 * A)
+  mapWorkerPost({ cx: 0, cz: 0, k }, S, S, S, S, 1, true); return true
+}
 function mapWorkerMain() {
   self.onmessage = async e => {
     const m = e.data
@@ -77944,6 +77946,7 @@ function mapWorkerKill() {
   if (mapWorker) { mapWorker.terminate(); mapWorker = null }
   mapWReady = false; mapWJob = null
   if (mapCacheCv && mapCacheCv.close) { mapCacheCv.close(); mapCacheCv = null; mapCache = null }
+  if (mapBaseCv) { mapBaseCv.close(); mapBaseCv = null; mapBase = null }
 }
 function mapWorkerStart() {
   mapWorkerKill()
@@ -77961,6 +77964,8 @@ function mapWorkerStart() {
       else if (m.t === 'done') {
         const j = mapWJob; mapWJob = null
         if (!j || mapData?.key !== key) { m.bmp.close(); return }
+        if (j.base) { if (mapBaseCv) mapBaseCv.close(); mapBaseCv = m.bmp; mapBase = { cx: j.v.cx, cz: j.v.cz, k: j.v.k, CW: j.CW, CH: j.CH, key }; return }
+        if (!mapOpen) setTimeout(mapBasePost, 0)
         const C = mapCache, old = mapCacheCv
         mapCacheCv = m.bmp; if (old && old.close) old.close()
         mapCache = { cx: j.v.cx, cz: j.v.cz, k: j.v.k, CW: j.CW, CH: j.CH, W0: j.W0, H0: j.H0, dirty: !!(C && C.dirty && !j.wasDirty) }
@@ -77970,9 +77975,9 @@ function mapWorkerStart() {
     createImageBitmap(mapData.band.cv).then(bmp => { if (mapWorker === w) w.postMessage({ t: 'init', D: D0, bandBmp: bmp, world: mapWorld() }, [bmp]) })
   } catch (e) { console.warn('map worker:', e?.message || e); mapWorkerFail(e?.message || e) }
 }
-function mapWorkerPost(v, CW, CH, W0, H0, dpr) {
+function mapWorkerPost(v, CW, CH, W0, H0, dpr, base = false) {
   const sc = Math.min(dpr, Math.sqrt((mapLowOn() ? 1.7e6 : 4.2e6) / (CW * CH))) || 1, C = mapCache
-  mapWJob = { id: ++mapWId, v, CW, CH, W0, H0, wasDirty: !!(C && C.dirty) }
+  mapWJob = { id: ++mapWId, v, CW, CH, W0, H0, base, wasDirty: !!(C && C.dirty) }
   mapWorker.postMessage({ t: 'paint', id: mapWId, v, CW, CH, sc, size: { W: mapSize.W, H: mapSize.H }, me: mapMe ? { x: mapMe.x, z: mapMe.z } : null, places: [...mapPlaces], slice: 6, rest: mapLowOn() ? 6 : 0 })
 }
 function mapPrewarm() {
@@ -77987,9 +77992,10 @@ function mapPrewarm() {
 function mapWorkerDrive(V, CW, CH, dpr, margin, now) {
   const C = mapCache
   if (V.k !== mapKSeen) { mapKSeen = V.k; mapKAt = now }
-  let want = !C || C.dirty
+  let want = !C || C.dirty || !mapCovers(C, V, mapSize.W, mapSize.H)
   if (C && !want) want = Math.abs(C.k - V.k) > 1e-9 ? now - mapKAt >= 140 : Math.abs(C.cx - V.cx) * V.k > margin * 0.6 || Math.abs(C.cz - V.cz) * V.k > margin * 0.6
   if (want && !mapWJob) mapWorkerPost({ cx: V.cx, cz: V.cz, k: V.k }, CW, CH, mapSize.W, mapSize.H, dpr)
+  else if (!want) mapBasePost()
 }
 let mapPaintJob = null, mapBackCv = null, mapKSeen = -1, mapKAt = 0, mapTrace = null
 function mapPaintDrive(V, CW, CH, dpr, margin, now) {
@@ -78029,6 +78035,11 @@ function mapFrame(now) {
   }
   const C = mapCache, margin = Math.round(0.22 * Math.max(W, H)), CW = W + 2 * margin, CH = H + 2 * margin
   mapPaintDrive(V, CW, CH, dpr, margin, now)
+  if (mapBase && mapBaseCv && mapBase.key === mapData.key && !(mapCache && mapCovers(mapCache, V, W, H))) {
+    const B = mapBase, s = V.k / B.k, sx = (B.cx - V.cx) * V.k + W / 2, sy = (B.cz - V.cz) * V.k + H / 2
+    g.setTransform(1, 0, 0, 1, 0, 0); g.imageSmoothingEnabled = true
+    g.drawImage(mapBaseCv, sx * dpr - B.CW * s * dpr / 2, sy * dpr - B.CH * s * dpr / 2, B.CW * s * dpr, B.CH * s * dpr)
+  }
   if (mapCache) {
     const s = V.k / mapCache.k, sx = (mapCache.cx - V.cx) * V.k + W / 2, sy = (mapCache.cz - V.cz) * V.k + H / 2
     g.setTransform(1, 0, 0, 1, 0, 0); g.imageSmoothingEnabled = true
