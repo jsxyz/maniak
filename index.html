@@ -39855,6 +39855,7 @@ function rigTurn(R, list, w) {
   for (const [bone, axis, ang] of list) {
     const b = R.bones.get(bone)
     if (!b) continue
+    if (!(R.turnOn ||= new Set()).has(b)) { R.turnOn.add(b); ((R.turnQ ||= new Map()).get(b) || R.turnQ.set(b, new THREE.Quaternion()).get(b)).copy(b.quaternion) }
     swP.identity()
     const chain = []
     for (let n = b.parent; n && n !== R.inst; n = n.parent) chain.push(n)
@@ -40596,6 +40597,7 @@ function rigAnimate(a, want, dt, t) {
   restoreBoxPose(R)
   restoreReachPose(R)
   restoreSnap(R)
+  if (R.turnOn?.size) { for (const b of R.turnOn) b.quaternion.copy(R.turnQ.get(b)); R.turnOn.clear() }
   restoreDownPose(R)
   const launch = rigLaunch(a, t), lunge = rigLunge(a, t), P = a.mesh.position
   if (a.drawOff && P.x === a.drawOff[2] && P.y === a.drawOff[3] && P.z === a.drawOff[4]) { P.x -= a.drawOff[0]; P.y -= a.drawOff[5]; P.z -= a.drawOff[1] }
@@ -40694,7 +40696,7 @@ function rigAnimate(a, want, dt, t) {
     const blendW = next.isRunning() ? next.getEffectiveWeight() : 0
     if (!(blendW > 0.001)) {
       next.reset(); if (name === 'block_throw') next.time = BLOCK_THROW_LEAD
-      if (name === K.death && a.dying >= 0) next.time = launch ? 0 : LAUNCH.skip
+      if (name === K.death && a.dying >= 0) next.time = 0
       if (K.recover && name === K.recover && R.name === K.stagger) next.time = next.getClip().duration * 0.22
       else if (prev && gaits.includes(R.name) && gaits.includes(name)) next.time = prev.time / prev.getClip().duration * next.getClip().duration
       else if (name === K.walk && R.name === RIG_GAIT && M.walkPlants) next.time = (R.gph + M.walkPlants[0]) % 1 * next.getClip().duration
@@ -40845,9 +40847,48 @@ function rigAnimate(a, want, dt, t) {
   if (R.carryHold) rigCarry(a, R, overW)
   partsHandSave(a, R)
   if (a.dealId !== undefined) dealRig(a, R, dt, t)
+  rigInert(a, R, t, down)
   rigCape(a, R, dt)
   if (hold === 'held' && a.noodle && R.lod < 2) noodleRig(a, R, a.noodle.b, a.noodle.w, a.noodle.g || 0)
   goreBones(a, R)
+}
+function rigInert(a, R, t, down) {
+  if (!a.mesh?.visible) { R.inLast = R.inert = null; return }
+  const B = R.inB ||= ['pelvis', 'spine_01', 'spine_02', 'spine_03', 'neck_01', 'Head', 'clavicle_l', 'clavicle_r', 'upperarm_l', 'upperarm_r', 'lowerarm_l', 'lowerarm_r', 'thigh_l', 'thigh_r', 'calf_l', 'calf_r', 'foot_l', 'foot_r'].map(n => R.bones.get(n)).filter(Boolean)
+  if (B[0]?.name !== 'pelvis') return
+  const P = B[0], dead = a.dying >= 0, o = R.over?.hit ? R.over : null, ov = o ? o.at : 0, p = a.mesh.position
+  const tq = R.inQ ||= new THREE.Quaternion(), pq = R.inPQ ||= new THREE.Quaternion(), wq = R.inWQ ||= new THREE.Quaternion(), wp = R.inWP ||= new THREE.Vector3()
+  const jump = !!R.inP && Math.hypot(p.x - R.inP.x, p.z - R.inP.z) > 1.5, revive = !!R.inDead && !dead
+  R.inst.updateMatrixWorld(true); P.getWorldQuaternion(wq); P.getWorldPosition(wp)
+  const yaw = a.mesh.rotation.y, spin = R.inYaw !== undefined && Math.abs(wrapPi(yaw - R.inYaw)) > 0.8
+  R.inYaw = yaw
+  if (R.inLast && !jump && !revive && (spin || dead !== !!R.inDead || down !== !!R.inDown || ov !== R.inOv)) {
+    const hitIn = !spin && ov && ov !== R.inOv && dead === !!R.inDead && down === !!R.inDown
+    R.inert = { at: t, ms: hitIn ? 60 : spin ? 200 : dead || down || !!R.inDown ? 260 : 160, o: B.map((b, i) => i ? R.inLast[i].clone().multiply(tq.copy(b.quaternion).invert()) : null),
+      wo: R.inWQ0.clone().multiply(tq.copy(wq).invert()), po: R.inWP0.clone().sub(wp) }
+  }
+  if (jump || revive) R.inert = null
+  R.inDead = dead; R.inDown = down; R.inOv = ov; (R.inP ||= new THREE.Vector3()).copy(p)
+  const I = R.inert
+  if (I) {
+    const k = (t - I.at) / I.ms
+    if (!(k >= 0 && k < 1)) R.inert = null
+    else {
+      const w = 1 - k * k * (3 - 2 * k)
+      for (let i = 1; i < B.length; i++) B[i].quaternion.premultiply(tq.identity().slerp(I.o[i], w))
+      P.parent.getWorldQuaternion(pq); tq.identity().slerp(I.wo, w)
+      P.quaternion.premultiply(pq.clone().invert().multiply(tq).multiply(pq))
+      const d = I.po.clone().multiplyScalar(w), at = P.parent.worldToLocal(wp.clone().add(d)), was = P.parent.worldToLocal(wp.clone())
+      if (rigPelvisKeyed(R)) P.position.add(at.sub(was))
+      R.inst.updateMatrixWorld(true)
+    }
+  }
+  if (R.inLast) B.forEach((b, i) => R.inLast[i].copy(b.quaternion)); else R.inLast = B.map(b => b.quaternion.clone())
+  P.getWorldQuaternion(wq); P.getWorldPosition(wp); (R.inWQ0 ||= new THREE.Quaternion()).copy(wq); (R.inWP0 ||= new THREE.Vector3()).copy(wp)
+}
+function rigPelvisKeyed(R) {
+  for (let i = 0, A = R.mixer._actions, n = R.mixer._nActiveActions || 0; i < n; i++) { if (!(A[i].getEffectiveWeight() > 0)) continue; const c = A[i].getClip(); if ((c.userData ||= {}).pelvisPos ??= c.tracks.some(tr => tr.name === 'pelvis.position')) return true }
+  return false
 }
 const RIG_GAIT = 'gait'
 const SOLE = { dirs: 64, cap: 0.12, pad: 0.003, fall: 0.6, ground: 0.02, band: 0.03, rate: 0.2, holds: new Set(['sit', 'swing', 'climb', 'ceiling', 'dive', 'fly', 'hover', 'ascend', 'descend', 'held']) }
