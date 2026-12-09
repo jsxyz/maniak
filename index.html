@@ -1038,6 +1038,8 @@
 'use strict'
 
 const THREE = ENABLE3D.THREE
+const SIM_WORKER = typeof WorkerGlobalScope !== 'undefined' && self instanceof WorkerGlobalScope
+const SIM_TEXT = SIM_WORKER ? '' : document.currentScript?.text || ''
 const failNames = [
   'faustPrivateWrecked:swallow1', 'get:asset:1', 'faustSolids:promise1', 'get:asset:2', 'get:asset:3',
   'standin:head', 'faustSewReset:swallow1', 'faustInteriorFrame:promise1', 'fallback:swallow1', 'startNav:value1',
@@ -3542,7 +3544,7 @@ const LAG_ALLOW_MS = 250
 const interpCap = gapMs => 2 * gapMs + 50
 const maxRewind = hz => interpCap(1000 / hz) + LAG_ALLOW_MS
 const FLOOR_TOP = 0
-const REWIND_EPS = 0.05
+const REWIND_EPS = 0.05, OWN_BLEND_MS = 50, OWN_BLEND_MAX = 300, OWN_BLEND_PER_M = 180
 const KNOCK_S = 0.45
 const KNOCKDOWN = { at: 14, maniakAt: 24, fall: 0.72, getup: 1.13, total: 1.85 }
 const RUN = 0.6
@@ -28155,8 +28157,9 @@ function putObject(o, s) {
 }
 
 const ridden = id => (p => p !== undefined && p !== myId)(objSeats.get(id * 8))
+const ledCar = o => trafficRemote.get(o.id)?.[1] === 1 && !o.riders?.includes(myId)
 const rideOf = c => (r => r && { ...r, V: vehicleOf(r.K), R: objR(r.K), at0: hullAt(r.K), low: Math.min(...carPts(r.K, vehicleOf(r.K).wheels, hullAt(r.K)).map(p => p[1])),
-  vs: (w => w ? Math.hypot(w[7], w[9]) : 0)(objVel?.get(r.id)) })(c.ride && objectsAt(renderT).find(o => o.id === c.ride[0] && vehicleOf(o.K)))
+  vs: (w => w ? Math.hypot(w[7], w[9]) : 0)(objVel?.get(r.id)) })(c.ride && (simView() ? viewObjects() : objectsAt(renderT)).find(o => o.id === c.ride[0] && vehicleOf(o.K)))
 function predictObjects(c, lead = 0) {
   const seats = new Set([...objSeats].map(([s, p]) => 2 * (s >> 3) + (p === myId))), seated = (id, mine) => seats.has(2 * id + mine)
   const B = seatOf(c)?.[0] || c, v = B.body?.getLinearVelocity(), reach = v ? Math.hypot(v.x(), v.z()) * lead : 0, Br = B === c ? c.r : B.R
@@ -28168,8 +28171,8 @@ function predictObjects(c, lead = 0) {
   objs = objs.filter(o => {
     const mine = !ridden(o.id) && (seated(o.id, true) || o.V && o.riders.includes(c.id)), theirs = !mine && seated(o.id, false)
     const keep = objTracks.has(o.id) && objTracks.get(o.id).at(-1).p[0] === o.k && !(objHeld.has(o.id) && objHeld.get(o.id) !== myId) &&
-      !theirs && (mine || o.body.isActive() || near(o.x, o.y, o.z, o.R, 2.5))
-    const d = !keep && o.V && o.riders.includes(c.id) && objDrawn.get(o)
+      !theirs && (mine || near(o.x, o.y, o.z, o.R, 2.5) || o.body.isActive() && !ledCar(o))
+    const d = !keep && o.V && (o.riders.includes(c.id) || ledCar(o)) && objDrawn.get(o)
     if (d) objEase.set(o.id, { at: [d.x, d.y, d.z] })
     if (!keep) dropObject(o)
     return keep
@@ -31435,6 +31438,7 @@ const profOf = (id, cid) => GAME.looks.bot(id) ? BOT_PROFILES[id - BOT_ID0] : PR
 
 const crouchOf = (id, cid, anim, jl, hold) => !hold && anim < 2 && jl && GAME.participant(id, cid).spring ? anim ? 'crouchRun' : 'crouch' : anim
 function animOf(c) {
+  if (c.animNet !== undefined) return c.animNet
   if (c.dead > 0 || seatOf(c)) return 0
   if (c.mantle || c.mantleFall) return 1
   const airborne = jetOf(c)
@@ -39476,7 +39480,7 @@ function knockDraw(t) {
     if (!K || !a.mesh?.visible) continue
     const w = knockEnv(K, t) * K.k * KNOCK.dist
     if (!(t - K.at <= KNOCK.ms)) { a.knock = null; continue }
-    const g = a.holdPos && t >= (a.holdFrom ?? Infinity) && t < (a.holdTo || 0) + LUNGE.ease ? Math.max(0, (t - (a.holdTo || 0)) / LUNGE.ease) : 1
+    const g = a.holdPos && t < (a.holdTo || 0) + LUNGE.ease ? Math.max(0, (t - (a.holdTo || 0)) / LUNGE.ease) : 1
     a.mesh.position.x += K.x * w * g; a.mesh.position.z += K.z * w * g
   }
 }
@@ -44842,7 +44846,7 @@ function strikeWeight(arc, t) {
       if (e < best) { best = e; hit = b }
     }
   }
-  if (a) { a.holdTo = a.ownTo = hold; a.holdFrom = a.ownFrom = hs; a.holdN = 2 }
+  if (a) { if (hs >= (a.holdTo || 0) + LUNGE.ease) a.holdPos = null; a.holdTo = a.ownTo = hold; a.holdFrom = a.ownFrom = hs; a.holdN = 2 }
   if (hit) { hit.holdTo = hold; hit.holdFrom = hs; hit.holdN = 2; hit.pull = gun?.punch === 'jab' ? LUNGE.pull : 0; hit.snapPend = true; hit.struckAt = hs; hit.struckFrom = [f[0], f[2]]; hit.struckKnock = gun?.knock || 0; hit.holdPos = [hit.mesh.position.x, hit.mesh.position.z] }
   if (a && (hit || pt && ours) && gun?.melee && !gun.grip && (gun.punch === 'jab' || gun.punch === 'rise')) a.reach = { to: hit || { mesh: { position: new THREE.Vector3(pt[0], pt[1] - 0.36, pt[2]) }, spec: { r: 0, h: 0.9 } }, at: hs, until: hold, still: ours }
   return hit
@@ -46636,6 +46640,7 @@ const INPUT_SCHEMA = {
              j: !!(bits & B.j), fire: !!(bits & B.fire),
              sh: !!(bits & B.sh), alt: !!(bits & B.alt), sw: !!(bits & B.sw), sprint: !!(bits & B.sprint), descend: !!(bits & B.descend), use: !!(bits & B.use), dis: !!(bits & B.dis), pipe: !!(bits & B.pipe), grip: !!(bits & B.grip), car: !!(bits & B.car) }
   },
+  alike: (a, b) => a.j === b.j && a.fire === b.fire && a.sh === b.sh && a.alt === b.alt && a.sw === b.sw && a.sprint === b.sprint && a.descend === b.descend && a.use === b.use && a.dis === b.dis && a.pipe === b.pipe && a.grip === b.grip && a.car === b.car,
   consume(input) { if (input.use) boardEase.useAt = now(); input.sw = input.sh = input.use = input.dis = input.pipe = input.car = false; jumpTapped = false },
   key: { forward: 'KeyW', back: 'KeyS', right: 'KeyD', left: 'KeyA', jump: 'Space',
          descend: 'KeyQ', swap: 'KeyR', shift: 'KeyF', use: 'KeyE', sprint: 'ShiftLeft', disguise: 'KeyG', pipe: 'KeyP', car: 'KeyH' },
@@ -47305,6 +47310,7 @@ function saveSettings() {
 }
 
 function applySettings() {
+  if (simWorker && !isHost) simWorker.postMessage(['set', { ...settings }])
   applyLook()
   if (camera) { camera.fov = settings.fov; camera.updateProjectionMatrix() }
   const Q = QUALITY[settings.quality] || QUALITY.high
@@ -47416,7 +47422,7 @@ function closeSettings() {
 function openHost() {
   if (!isHost) return
   settingsOpen = true
-  el('#host-only').style.display = isHost ? '' : 'none'
+  el('#host-only').style.display = isHost || simWorker ? '' : 'none'
   el('#host-title').textContent = 'Host'
   el('#host-note').textContent = 'Set Faustland’s size and the room’s rules.'
   const cs = el('#host-city')
@@ -48650,11 +48656,11 @@ function openPause() {
   closeSettings()
   pauseOpen = true
   letGo()
-  el('#pause-note').textContent = isHost
+  el('#pause-note').textContent = isHost || simWorker
     ? 'The game keeps running for everyone else — you are standing still, not safe.'
     : 'The game keeps running on the host — you are standing still, not safe.'
-  el('#pause-host').style.display = isHost ? '' : 'none'
-  for (const id of ['#pause-world-save', '#pause-world-load']) el(id).style.display = isHost && LV.faust ? '' : 'none'
+  el('#pause-host').style.display = isHost || simWorker ? '' : 'none'
+  for (const id of ['#pause-world-save', '#pause-world-load']) el(id).style.display = (isHost || simWorker) && LV.faust ? '' : 'none'
   show('pause', 1)
 }
 
@@ -48684,7 +48690,7 @@ const backdrop = (id, fn) => el('#' + id).addEventListener('click', e => { if (e
 
 function leaveRoom() {
   if (isHost) broadcast({ k: 'hostgone' })
-  else sendHost({ k: 'bye' })
+  else { if (simWorker) simGone(); sendHost({ k: 'bye' }) }
   setTimeout(resetToMenu, 120)
 }
 
@@ -49068,6 +49074,7 @@ const systemKind = kind => kind === 'a' ? commandContext ? commandContext.kind =
 function sysMsg(raw, kind = 'b', reply = null) {
   let text = String(raw)
   if (sysTap) sysTap.push(text)
+  else if (SIM_WORKER && reply?.to) postMessage(['say', reply.to, text])
   if (reply && kind === 'a') {
     if (reply.kind !== 'a' || reply.replied) kind = reply.kind === 'c' ? 'c' : 'b'
     else { reply.replied = true; text = text.replace(/\s+/g, ' '); if (text.length > 200) text = text.slice(0, 197) + '…' }
@@ -49289,8 +49296,9 @@ function runCommand(line, event) {
   const sp = line.indexOf(' ')
   const name = (sp < 0 ? line.slice(1) : line.slice(1, sp)).toLowerCase()
   const rest = sp < 0 ? '' : line.slice(sp + 1).trim()
+  if (simWorker && !isHost && simRuns(name, rest)) return void simAsk('cmd', line)
   const cmd = commandOf(name), previous = commandContext
-  const context = commandContext = { kind: cmd && !PLAYER_COMMANDS.has(name) ? 'c' : event?.isTrusted === true && event.target === el('#chatin') ? 'a' : 'b', replied: false }
+  const context = commandContext = { to: simTo, kind: cmd && !PLAYER_COMMANDS.has(name) ? 'c' : event?.isTrusted === true && event.target === el('#chatin') ? 'a' : 'b', replied: false }
   const failed = e => {
     sysMsg('/' + name + ': ' + (e?.message || e), context.kind === 'c' ? 'c' : 'b')
     return commandReply('§cCould not run §f/' + name + '§c.', context)
@@ -49976,7 +49984,7 @@ const autoApi = {
   run(steps, opt = {}) {
     if (typeof steps === 'string') { const r = autoApi.routines[steps]; hookCheck(Array.isArray(r) || typeof r === 'function', 'no routine ' + steps + ' (' + Object.keys(autoApi.routines).join(', ') + ')'); steps = typeof r === 'function' ? r(opt, selfChar() || {}) : r }
     hookCheck(Array.isArray(steps) && steps.length <= 500, 'auto.run(steps): an array of at most 500 steps')
-    if (!isHost || serving || !selfChar() || phase !== 'playing') return hookLater({ ok: false, error: 'host only, in the game, with a character', log: [] })
+    if (!(isHost || simWorker) || serving || !selfChar() || phase !== 'playing') return hookLater({ ok: false, error: 'host only, in the game, with a character', log: [] })
     if (autoRun) autoEnd(autoRun, 'replaced by a new run')
     return new Promise(resolve => {
       const R = autoRun = { steps, i: -1, cur: null, log: [], holds: [], set: {}, t0: now(), lastFrame: now(), resolve, listen: [] }
@@ -50207,6 +50215,8 @@ const probeApi = Object.freeze({
   },
 })
 Object.defineProperty(globalThis, 'gameHooks', { value: Object.freeze({
+  host: (path, ...args) => simWorker && !isHost ? simAsk('hook', path, args)
+    : new Promise(ok => { const p = String(path).split('.'), f = p.pop(); ok({ ok: true, value: p.reduce((o, k) => o[k], gameHooks)[f](...args), said: [] }) }),
   mapPerf: { trace: on => (mapTrace = on ? [] : null), log: () => mapTrace, low: on => { mapLow = !!on; mapCache = null }, get isLow() { return mapLowOn() }, get fails() { return mapWFails }, worker: on => { if (on === undefined) return !!(mapWorker && mapWReady); if (on) mapWorkerStart(); else mapWorkerKill() } },
   log: () => gameLog.map(line => ({ ...line })),
   look: name => GAME.look.set(name),
@@ -50504,7 +50514,7 @@ Object.defineProperty(globalThis, 'gameHooks', { value: Object.freeze({
   tell(id, text) { const m = hookText(text); if (!isHost || !m || !conns.get(id)?.open || !hookSend()) return false; tell(id, m, 'b'); return true },
   command(line) {
     const s = String(line ?? '').trim().slice(0, 200)
-    if (!isHost || !s.startsWith('/') || !hookSend()) return false
+    if (!(isHost || simWorker) || !s.startsWith('/') || !hookSend()) return false
     const out = sysTap = []
     try { runCommand(s) } finally { sysTap = null }
     return out.map(m => m.replace(/§./g, ''))
@@ -50678,8 +50688,8 @@ const inputSeq = new Map()
 const inQ = new Map()
 const inqFloor = new Map()
 let inqAt = 0
-let lagOwed = 0, lagGive = 0
-const inAck = new Map()
+let lagOwed = 0, lagGive = 0, lagNow = 0, lagSlow = 0, heldN = 0, heldInp = null, stallN = 0, stallAt = 0, stallGiven = 0, idleN = 0, idleAt = 0, gapUsual = 0, snapSeen = null
+const inAck = new Map(), holdN = new Map(), holdSent = new Map(), restSent = new Map()
 const players = new Map()
 const roster = new Map()
 let nextId = 1
@@ -50720,8 +50730,8 @@ function trackAt(tr, t) {
   let j = 0
   while (j < tr.length && tr[j].t < t) j++
   const lo = tr[Math.max(0, j - 1)], hi = j < tr.length ? tr[j] : last
-  const k = hi.t === lo.t ? 1 : clamp((t - lo.t) / (hi.t - lo.t), 0, 1)
-  const q = lo.p, p = hi.p
+  const q = lo.p, p = hi.p, far = simView() && (p[F.x] - q[F.x]) ** 2 + (p[F.y] - q[F.y]) ** 2 + (p[F.z] - q[F.z]) ** 2 > Math.max(25, (0.06 * (hi.t - lo.t)) ** 2)
+  const k = hi.t === lo.t ? 1 : far ? t < hi.t ? 0 : 1 : clamp((t - lo.t) / (hi.t - lo.t), 0, 1)
   const go = j < tr.length || p[F.dead] > 0 ? 0 : Math.min(t - last.t, extrapMs()) / 1000
   const sl = skyLairTrackAt(lo, hi, k, go, F, t)
   if (sl) return sl
@@ -50753,7 +50763,7 @@ function track(into, id, cap, t, p) {
   while (i > 0 && tr[i - 1].t > t) i--
   if (i > 0 && tr[i - 1].t === t) return
   tr.splice(i, 0, { t, p })
-  if (tr.length > TRACK_KEEP) tr.shift()
+  if (tr.length > (simView() ? VIEW_KEEP : TRACK_KEEP)) tr.shift()
 }
 
 function takeObjects(o, t) {
@@ -50797,7 +50807,7 @@ function takeSeats(s) {
 let objVel = null, vehHp = null
 const exactRow = e => Array.isArray(e) && e.length === 14 && Number.isInteger(e[0]) && e[0] >= 0 && e[0] < OBJ_MAX && e.every(Number.isFinite) &&
   e.slice(1, 4).every(x => Math.abs(x) <= WORLD) && Math.abs(Math.hypot(...e.slice(4, 8)) - 1) < 0.01 && e.slice(8).every(x => Math.abs(x) < 200)
-let ownExact = null
+let ownExact = null, ownHold = 0, ownHoldUsed = 0, ownBlend = null
 const takeOwn = v => { ownExact = Array.isArray(v) && v.length === 6 && v.every(Number.isFinite) && Math.abs(v[0]) <= WORLD + 8 && Math.abs(v[2]) <= WORLD + 8 &&
   v[1] >= VOID_Y && v[1] <= LV.theme.lid && v.slice(3).every(x => Math.abs(x) < 200) ? v : null }
 function takeVel(v) {
@@ -50821,15 +50831,17 @@ function objectsAt(t) {
   for (const [id, tr] of objTracks) {
     if (objs.some(o => o.id === id)) continue
     const last = tr[tr.length - 1], held = objHeld.has(id), seed = seedOf(id), was = settledAt.get(id)
-    if (last.t < t && was?.at === last && was.r.held === held && was.r.seed === seed) { out.push(was.r); continue }
+    const prev = tr[tr.length - 2], on = !!prev && t > last.t && t - last.t <= VIEW_AHEAD_MS && simView() && last.t - prev.t <= 2.5 * TICK * 1000 && prev.p[0] === last.p[0] &&
+      (last.p[1] - prev.p[1]) ** 2 + (last.p[2] - prev.p[2]) ** 2 + (last.p[3] - prev.p[3]) ** 2 < 25
+    if (!on && last.t < t && was?.at === last && was.r.held === held && was.r.seed === seed) { out.push(was.r); continue }
     let j = 0
     while (j < tr.length && tr[j].t < t) j++
-    const a = tr[Math.max(0, j - 1)], b = tr[Math.min(j, tr.length - 1)], P = a.p, Q = b.p
+    const a = on ? prev : tr[Math.max(0, j - 1)], b = tr[Math.min(j, tr.length - 1)], P = a.p, Q = b.p
     const u = b.t === a.t ? 1 : (t - a.t) / (b.t - a.t)
     const s = P[4] * Q[4] + P[5] * Q[5] + P[6] * Q[6] + P[7] * Q[7] < 0 ? -1 : 1
     const v = P.map((x, i) => lerp(x, (i > 3 ? s : 1) * Q[i], u)), q = v.slice(4), n = Math.hypot(...q)
     const r = { id, held, k: Q[0], K: OBJECTS[Q[0]], x: v[1], y: v[2], z: v[3], q: q.map(x => x / n), seed }
-    if (last.t < t) settledAt.set(id, { at: last, r })
+    if (last.t < t && !on) settledAt.set(id, { at: last, r })
     out.push(r)
   }
   return out
@@ -50903,7 +50915,7 @@ const roomCode = () => {
   }
   return out
 }
-const selfChar = () => isHost ? players.get(0) : predicted
+const selfChar = () => isHost ? players.get(simActor) : predicted
 
 function setStatus(msg, cls) {
   const box = el('#status')
@@ -51092,6 +51104,7 @@ function startHost() {
     setStatus('Waiting for players…'); openHostPeer(0)
     startingGame = false; document.body.classList.remove('starting')
     if (!serving) { connected = true; beginPlay(); lookNote(lookPending) }
+    if (simRestore) simRestored()
   }, { priority: 3, valid: () => phase === 'connecting' }).then(ok => {
     if (!ok) { startingGame = false; document.body.classList.remove('starting') }
   }).catch(e => {
@@ -51102,7 +51115,7 @@ function startHost() {
 
 function openHostPeer(attempt) {
   clearTimeout(relinkTimer); relinkTimer = 0; relinkTries = 0
-  const hostPeer = peer = new Peer(ROOM_NS + roomCodeStr)
+  const hostPeer = peer = linkPeer(ROOM_NS + roomCodeStr)
   peer.on('error', e => {
     if (phase === 'playing' && roomOpen) {
       if (e.type === 'unavailable-id') relinkLater()
@@ -51178,7 +51191,7 @@ function openHostPeer(attempt) {
       if (players.has(id)) { clearSeat(players.get(id)); chainClear(players.get(id)); detachBody(players.get(id)) }
       players.delete(id); roster.delete(id); GAME.lifecycle.left(id); inputs.delete(id); pkSent.delete(id); tierSent.delete(id); objSent.delete(id); trafficSeen.delete(id)
       inputSeq.delete(id); lastChatSeq.delete(id); lastChatAt.delete(id); lastSeen.delete(id); nickForget(id)
-      inQ.delete(id); inAck.delete(id)
+      inQ.delete(id); inAck.delete(id); holdN.delete(id); holdSent.delete(id); restSent.delete(id)
       if (p) churnSay(p.name, 'left')
       if (gone) hookEmit('player.leave', gone)
       dropAvatar(id)
@@ -51214,6 +51227,193 @@ function relinkLater() {
 }
 
 let serving = false, servedAt = 0, stopping = false, stopTimer = 0
+
+const SIM_ON = !SIM_WORKER && typeof Worker === 'function' && new URLSearchParams(location.search).get('wk') !== '0'
+const SIM_BOOT_MS = 20000, SIM_DEAD_MS = 6000
+const SIM_PRELUDE = (urls, base) => `self.simBase = ${JSON.stringify(base)}
+const FIX = { 'renderer.getContext().isContextLost()': false, 'renderer.info.programs.length': 0, 'renderer.capabilities': undefined }
+self.simInert = p => new Proxy(function () {}, {
+  get(_, k) { if (k === Symbol.toPrimitive) return () => 0; if (k === Symbol.iterator) return function* () {}; if (k === 'then' || typeof k === 'symbol') return undefined
+    if (k === 'value') return ''
+    const q = p + '.' + k; return q in FIX ? FIX[q] : self.simInert(q) },
+  set() { return true }, apply() { const q = p + '()'; return q in FIX ? FIX[q] : self.simInert(q) }, construct() { return self.simInert('new ' + p + '()') }, has() { return true } })
+self.window = self; self.document = { createElement: () => new OffscreenCanvas(1, 1) }
+importScripts(${urls.map(u => JSON.stringify(u)).join(', ')})
+delete self.window
+for (const k of ['window', 'document', 'localStorage', 'matchMedia']) self[k] = self.simInert(k)
+self.requestIdleCallback = self.cancelIdleCallback = undefined
+{ const f = self.fetch; self.fetch = (u, o) => f(typeof u === 'string' ? new URL(u, self.simBase).href : u, o) };
+`
+let simWorker = null, simBusy = false, simLinkN = 0, simRoom = null, simKeep = null, simLocal = 0, simActor = 0, simTo = 0, simAskN = 0, simSeen = 0, simWatch = 0, simRestore = null
+const simLinks = new Map(), simRemote = new Map(), simAsks = new Map()
+const simView = () => !!simWorker && !isHost
+const VIEW_GAIN = 0.25, VIEW_GAIN_MS = 6, VIEW_SNAP_MS = 250, VIEW_PAD_MS = 2, VIEW_KEEP = 24, VIEW_AHEAD_MS = 40
+const viewLeads = []
+let viewAt = null, viewLast = -Infinity, viewObjT = NaN, viewObjL = null, viewFxArr = null, viewFxN = 0
+const simAsk = (name, ...args) => new Promise(ok => { const id = ++simAskN; simAsks.set(id, ok); simWorker.postMessage(['ask', id, simLocal, name, args]) })
+const SIM_PAGE_CMDS = new Set(['shadercheck', 'sound', 'go', 'drive', 'motion'])
+const simRuns = (name, rest) => { const C = commandOf(name); return !!C && (String(C.help).startsWith('host only') && !SIM_PAGE_CMDS.has(name) || name === 'seed' && !!rest) }
+const SIM_ASKS = {
+  cmd: line => runCommand(line),
+  hook: (path, args) => { const p = String(path).split('.'), f = p.pop(); return p.reduce((o, k) => o[k], gameHooks)[f](...args) },
+  match: (k, args) => GAME.match[k](...args),
+  worldDoc: () => dsWorldDoc(),
+  worldLoad: text => dsWorldImport({ text: () => Promise.resolve(text) }),
+  flush: () => { dsPersistNow() },
+}
+const linkEvents = o => { const h = {}; o.on = (e, f) => { (h[e] ||= []).push(f); return o }; o.emit = (e, ...a) => { for (const f of (h[e] || []).slice()) f(...a) }; return o }
+const linkConn = (cid, post) => {
+  const c = linkEvents({ cid, serialization: 'raw', open: false,
+    send(m) { if (c.open) post(['d', cid, m]) },
+    _handleDataMessage(e) { c.emit('data', e.data) },
+    close() { if (c.gone) return; c.gone = true; c.open = false; simLinks.delete(cid); post(['x', cid]); c.emit('close') } })
+  simLinks.set(cid, c)
+  return c
+}
+const linkGone = cid => { const c = simLinks.get(cid); if (c && !c.gone) { c.gone = true; c.open = false; simLinks.delete(cid); c.emit('close') } }
+function linkPeer(id) {
+  const kept = simKeep
+  simKeep = null
+  if (kept && !kept.destroyed && !kept.disconnected && kept.id === id) { setTimeout(() => kept.emit('open', id), 0); return kept }
+  if (kept) try { kept.destroy() } catch (e) { failCount('simKeep:swallow1') }
+  if (!SIM_WORKER && !(simWorker && !isHost)) return new Peer(id)
+  const p = linkEvents({ id, destroyed: false, disconnected: false, destroy() { p.destroyed = true }, reconnect() {}, disconnect() {},
+    connect() { const c = linkConn(++simLinkN, m => simWorker?.postMessage(m)); simLocal = c.cid; simWorker.postMessage(['c', c.cid, 1]); return c } })
+  setTimeout(() => { if (!p.destroyed) p.emit('open', id) }, 0)
+  return p
+}
+function simServe() {
+  renderer = self.simInert('renderer')
+  self.onmessage = e => {
+    const m = e.data
+    if (m[0] === 'd') { const c = simLinks.get(m[1]); if (c && c.open) c._handleDataMessage({ data: m[2] }) }
+    else if (m[0] === 'c') {
+      if (!peer || peer.destroyed) return postMessage(['x', m[1]])
+      const c = linkConn(m[1], q => postMessage(q)); c.local = !!m[2]
+      peer.emit('connection', c); c.open = true; postMessage(['o', m[1]]); c.emit('open')
+    }
+    else if (m[0] === 'x') linkGone(m[1])
+    else if (m[0] === 'start') { Object.assign(settings, m[1].settings); landingSeed = m[1].seed; serveCode = m[1].code || ''; startServer() }
+    else if (m[0] === 'set') Object.assign(settings, m[1])
+    else if (m[0] === 'ask') {
+      let ok = true, v
+      const said = sysTap = []
+      simActor = [...conns].find(([, c]) => c.cid === m[2])?.[0] ?? 0; simTo = m[2]
+      try { v = SIM_ASKS[m[3]](...m[4]) } catch (x) { ok = false; v = String(x?.message || x) }
+      simActor = simTo = 0
+      Promise.resolve(v).catch(x => { ok = false; return String(x?.message || x) }).then(v => setTimeout(() => {
+        if (sysTap === said) sysTap = null
+        try { postMessage(['r', m[1], ok, v ?? null, said]) } catch (x) { postMessage(['r', m[1], ok, null, said]) }
+      }, 0))
+    }
+  }
+  setInterval(() => postMessage(['st', phase === 'playing' && roomOpen, roomCodeStr]), 250)
+  postMessage(['ready'])
+}
+function simRelay(code) {
+  const room = simRoom = new Peer(ROOM_NS + code)
+  room.on('disconnected', () => { if (simRoom === room && !room.destroyed) try { room.reconnect() } catch (e) { failCount('simRoom:swallow1') } })
+  room.on('error', () => failCount('simRoom:value1'))
+  room.on('connection', rc => {
+    if (simRoom !== room || rc.serialization !== 'raw' && rc.serialization !== 'json') { try { rc.close() } catch (e) { failCount('simRelay:swallow1') } ; return }
+    const cid = ++simLinkN
+    let grace = 0
+    simRemote.set(cid, rc)
+    rc.on('open', () => {
+      simWorker?.postMessage(['c', cid])
+      const pc = rc.peerConnection
+      pc?.addEventListener?.('iceconnectionstatechange', () => {
+        const st = pc.iceConnectionState
+        clearTimeout(grace)
+        if (st === 'failed' || st === 'closed') rc.close()
+        else if (st === 'disconnected') grace = setTimeout(() => { if (pc.iceConnectionState === 'disconnected') rc.close() }, ICE_GRACE_MS)
+      })
+    })
+    rc.on('data', raw => simWorker?.postMessage(['d', cid, typeof raw === 'string' ? raw : JSON.stringify(raw)]))
+    rc.on('close', () => { clearTimeout(grace); if (simRemote.delete(cid)) simWorker?.postMessage(['x', cid]) })
+  })
+}
+function simDrop(keep) {
+  const w = simWorker, room = simRoom
+  simWorker = null; simRoom = null; clearInterval(simWatch); simWatch = 0
+  try { w?.terminate() } catch (e) { failCount('simDrop:swallow1') }
+  for (const rc of simRemote.values()) try { rc.close() } catch (e) { failCount('simDrop:swallow3') }
+  try { if (keep && room && !room.destroyed) { room.removeAllListeners(); simKeep = room } else room?.destroy() } catch (e) { failCount('simDrop:swallow2') }
+  simLinks.clear(); simRemote.clear(); simAsks.clear()
+}
+function simGone() { for (const rc of simRemote.values()) try { if (rc.open) rc.send(JSON.stringify({ k: 'hostgone' })) } catch (e) { failCount('simGone:swallow1') } }
+function simTakeover() {
+  const me = predicted, seed = levelGen?.seed
+  simRestore = me && !(me.dead > 0) ? [me.x, me.y, me.z, input.yaw, me.hp] : []
+  serveCode = roomCodeStr
+  simDrop(true)
+  try { clearSession() } catch (e) { frameFailed('host again', e) }
+  phase = 'menu'; startingGame = false
+  if (seed !== undefined) landingSeed = seed
+  document.body.classList.add('starting'); loadingText(TEXT.loading.start)
+  withLib(LIBS.peer, startHost, () => resetToMenu())
+}
+function simRestored() {
+  const [x, y, z, yaw, hp] = simRestore, c = players.get(0)
+  simRestore = null; serveCode = ''
+  if (!c || x === undefined) return
+  if (LV.grow) growNear([[x, z]], true)
+  setCharPos(c, x, y + 0.1, z)
+  c.hp = Math.min(c.hp, hp); input.yaw = yaw
+}
+async function startSimHost() {
+  if (startingGame || simWorker || simBusy) return
+  let seed, w = null, t = 0, tick = 0
+  simBusy = true
+  try { seed = faustParseSeed(el('#host-seed')?.value ?? faustRequestedSeed) ?? landingSeed ?? crypto.getRandomValues(new Uint32Array(1))[0] }
+  catch (e) { simBusy = false; return startHost() }
+  const back = () => {
+    if (simWorker !== w) return
+    clearTimeout(t); simDrop(); startingGame = false
+    startHost()
+  }
+  try {
+    const libs = await Promise.all([...document.scripts].filter(q => q.src).map(q => pinnedUrl({ url: q.src, sri: q.integrity })))
+    w = simWorker = new Worker(URL.createObjectURL(new Blob([SIM_PRELUDE(libs, new URL('.', location.href).href), SIM_TEXT], { type: 'text/javascript' })))
+  } catch (e) { failCount('simBoot:swallow1'); simWorker = null; simBusy = false; return startHost() }
+  simBusy = false
+  startingGame = worldPreparing && landingSeed === seed
+  t = setTimeout(back, SIM_BOOT_MS)
+  w.onerror = back
+  w.onmessage = e => {
+    const m = e.data
+    if (m[0] === 'd') {
+      const c = simLinks.get(m[1]), rc = c ? null : simRemote.get(m[1])
+      if (c) { if (c.open) c._handleDataMessage({ data: m[2] }) }
+      else if (rc?.open) { try { rc.send(m[2]) } catch (x) { failCount('simRelay:swallow2') } }
+    }
+    else if (m[0] === 'st') {
+      simSeen = now()
+      if (m[1] && t) {
+        clearTimeout(t); t = 0; w.onerror = null; tick = simSeen
+        simWatch = setInterval(() => {
+          const at = now()
+          if (at - tick > 2500) simSeen = at
+          tick = at
+          if (simWorker === w && at - simSeen > SIM_DEAD_MS) simTakeover()
+        }, 1000)
+        simRelay(m[2])
+        ;(async () => {
+          if (worldPreparing && landingSeed === seed) { startingGame = true; await worldPreparation }
+          if (simWorker !== w) return
+          startingGame = false
+          if (landingReady !== seed + '/' + landingSize()) { background.cancel('world'); worldPreparing = false; landingReady = ''; levelGen = null }
+          startJoin('LOCAL')
+        })()
+      }
+    }
+    else if (m[0] === 'o') { const c = simLinks.get(m[1]); if (c) { c.open = true; c.emit('open') } }
+    else if (m[0] === 'x') { linkGone(m[1]); const rc = simRemote.get(m[1]); if (rc) { simRemote.delete(m[1]); try { rc.close() } catch (x) { failCount('simRelay:swallow3') } } }
+    else if (m[0] === 'r') { const ok = simAsks.get(m[1]); simAsks.delete(m[1]); for (const text of m[4] || []) sysMsg(text, 'c'); ok?.({ ok: m[2], value: m[3], said: m[4] || [] }) }
+    else if (m[0] === 'say') { if (m[1] === simLocal) sysMsg(m[2], 'c') }
+    else if (m[0] === 'ready') w.postMessage(['start', { seed, settings: { ...settings } }])
+  }
+}
 
 function startServer() {
   serving = true
@@ -51268,7 +51468,7 @@ const HOST_MSGS = {
     roster.set(id, { cid, name })
     GAME.rows.joined(players.get(id), cid)
     inputs.set(id, { f: 0, r: 0, j: false, fire: false, yaw: 0, pitch: 0 })
-    inQ.set(id, []); inAck.set(id, 0); propHits.delete(id)
+    inQ.set(id, []); inAck.set(id, 0); holdN.set(id, 0); holdSent.delete(id); restSent.delete(id); propHits.delete(id)
     churnSay(name, 'joined')
     pushRoster()
     if (isleWire) { const cn = conns.get(id); if (cn?.open) cn.send({ k: 'isle', ...isleWire }) }
@@ -51349,7 +51549,7 @@ function startJoin(code, again) {
   clearTimeout(relinkTimer); relinkTimer = 0; relinkTries = 0
   const t0 = now(), stage = t => phase === 'connecting' && setStatus('Connecting… ' + t)
   stage('to the signaling server')
-  const p = peer = new Peer()
+  const p = peer = linkPeer()
   const linked = () => p === peer && phase === 'playing' && !!conns.get(0)?.open
   const watch = setInterval(() => {
     if (p !== peer || phase !== 'connecting') return clearInterval(watch)
@@ -51527,8 +51727,26 @@ const GUEST_MSGS = {
     showChat(d.id | 0, String(d.m || '').slice(0, 160), !!d.a)
     return
   } },
+  v: { apply: d => {
+    if (!simView() || !buf.length || !Number.isFinite(d.t) || d.t <= snapLastT) return
+    viewExact(d)
+    if (Array.isArray(d.P)) for (const p of d.P) trackRow(p, d.t)
+    noteSnap(d.t)
+    takeHeld(d.oh); takeSeats(d.od); takeVel(d.ov)
+    if (d.vh !== undefined) vehHp = Number.isInteger(d.vh) && d.vh >= 0 && d.vh <= 1e6 ? d.vh : null
+    if (Number.isInteger(d.rb) && d.rb >= 0) { if (d.rb > rbSeen) rumbleHit(); rbSeen = d.rb }
+    trafficTake(d.tf); takeLive(d.ol)
+    slWireIn(d)
+    try { dsWireIn(d) } catch (e) { failCount('viewDs:swallow1') }
+    if (Array.isArray(d.fx)) viewFx(d)
+    if (d.o && !guestLoading) takeObjects(d.o, d.t)
+    const mine = Array.isArray(d.P) && d.P.find(p => Array.isArray(p) && p[GAME.schema.col.id] === myId)
+    viewLast = d.t
+    if (mine) { admitted ||= myId > 0; carrierSnapT = d.t; reconcile(mine) }
+  } },
   s: { apply: d => {
   snapsIn++
+  if (simView()) { viewExact(d); if (viewLast >= d.t) d.fx = [] }
   const rowMax = ENTITY_MAX
   const fxMax = rowMax * 40
   if (Array.isArray(d.P) && d.P.length > rowMax) { snapDropped += d.P.length - rowMax; d.P.length = rowMax }
@@ -51540,7 +51758,7 @@ const GUEST_MSGS = {
   }
   GAME.lifecycle.takeItems(d)
   if (Number.isFinite(d.t) && Array.isArray(d.P)) for (const p of d.P) trackRow(p, d.t)
-  if (Number.isFinite(d.t)) noteSnap(d.t)
+  if (Number.isFinite(d.t) && !(simView() && d.t - viewLast < 100)) noteSnap(d.t)
   if (buf.length && d.t <= buf[buf.length - 1].t) return
   buf.push(d)
   if (buf.length > 24) buf.shift()
@@ -51554,6 +51772,7 @@ const GUEST_MSGS = {
   takeSeats(d.od)
   takeVel(d.ov)
   takeOwn(d.pv)
+  if (Number.isInteger(d.hn) && d.hn >= 0) ownHold = d.hn
   GAME.audio.takeRadio(d.or)
   if (d.vh !== undefined) vehHp = Number.isInteger(d.vh) && d.vh >= 0 && d.vh <= 1e6 ? d.vh : null
   if (Number.isInteger(d.rb) && d.rb >= 0) { if (d.rb > rbSeen) rumbleHit(); rbSeen = d.rb }
@@ -51584,6 +51803,12 @@ function onGuestData(d) {
 
 function onLag(n) {
   lagOwed = clamp(n | 0, 0, MAX_INQ)
+}
+function stallSettle(t) {
+  if (t - idleAt > 500) idleN = 0
+  if (t - stallAt > 500) stallN = stallGiven = 0
+  const k = Math.min(idleN, stallN), had = Math.min(k, stallGiven)
+  idleN -= k; stallN -= k; stallGiven -= had; lagNow += k - had
 }
 
 let guestSeen = []
@@ -51617,8 +51842,85 @@ function strikePredict(c, inp, from, masked) {
   } finally { [c.x, c.y, c.z] = at }
   return c.mstep !== was && c.mstep ? [...c.mstep] : null
 }
+function viewEvents() {
+  const st = slState, ds = dsState, T = tickAt || now(), out = {}
+  if (st && st.out.length) out.sl = st.out.map(e => e.r.a)
+  if (ds && ds.fresh.length && faustState) { out.ds = [faustState.seed, faustState.S]; for (const e of ds.fresh) { const r = e.rec; out.ds.push(r.kind, r.key, Math.max(0, Math.round(T - r.t)), r.info, ds.chunks.get(r.chunk)?.v | 0) } }
+  if (viewFxArr !== tracers) { viewFxArr = tracers; viewFxN = 0 }
+  if (tracers.length > viewFxN) out.fx = tracers.slice(viewFxN)
+  viewFxN = tracers.length
+  return out
+}
+function viewFx(d) {
+  const fx = d.fx.filter(f => Array.isArray(f)).slice(0, ENTITY_MAX * 40)
+  if (!fx.length) return
+  if (drawing()) { fxWait.push({ t: d.t, fx }); while (fxWait.length > FX_WAIT_MAX * 2) fxWait.shift() }
+  for (const f of fx) if (marksHit(f) && f[8] === myId) sawHit()
+  GAME.audio.fx(fx, 1)
+  for (const f of fx) if (f[7] === 5 && Number.isInteger(f[10]) && f[10] >= 0 && f[10] < OBJ_MAX) burnSound(f[10], f[0], f[1], f[2])
+}
+function viewExact(d) {
+  const F = GAME.schema.col, v = d.pv, a = Array.isArray(d.P) && d.P.find(p => Array.isArray(p) && p[F.id] === myId)
+  if (a && Array.isArray(v) && v.length === 6 && v.every(Number.isFinite)) { a[F.x] = v[0]; a[F.y] = v[1]; a[F.z] = v[2] }
+}
+function viewOwn(a) {
+  const F = GAME.schema.col, c = predicted
+  if (!finiteFields(a, [F.x, F.y, F.z, F.vy, F.fuel, F.vx, F.vz])) return
+  const acid = GAME.rows.cid(a[F.cid])
+  if (acid !== c.cid) applyChar(c, acid)
+  GAME.schema.own(a, c)
+  c.ack = a[F.ack] | 0; c.fuel = a[F.fuel]; c.winIn = c.winNet ? [...c.winNet] : null; c.mstep = c.stepNet || null
+  if (!(c.dead > 0)) c.spawnPick = null
+  viewAt = [a[F.x], a[F.y], a[F.z], a[F.vx], a[F.vy], a[F.vz]]
+  pending.length = 0; reconcileErr = replaySteps = 0
+}
+function viewInputs(n) {
+  input.aimAt = undefined
+  const aim = input.fire || input.alt || input.descend, A = aimed(input)
+  for (; n > 0; n--) {
+    sendRing.push(INPUT_SCHEMA.encode(INPUT_SCHEMA.predict(input, aim, A), input, haveT, renderT, A))
+    while (sendRing.length > INPUT_DUP) sendRing.shift()
+    lastSeqOut = ++outSeq
+    INPUT_SCHEMA.consume(input)
+  }
+}
+function viewObjects() {
+  if (viewObjT !== renderT || !viewObjL) { viewObjT = renderT; viewObjL = objectsAt(renderT) }
+  return viewObjL
+}
+function viewSeat(c) {
+  let s = null
+  for (const [k, p] of objSeats) if (p === myId) { s = k; break }
+  c.ride = s === null ? null : [s >> 3, s & 7]
+}
+function viewPose(c, v) {
+  if (c.body && A.getPointer(c.body.getBroadphaseHandle())) world.removeRigidBody(c.body)
+  prevPose.delete(c)
+  if (!v) return
+  const C = GAME.participantOf(c)
+  c.x = v.x; c.y = v.y; c.z = v.z; c.vx = v.vx; c.vy = v.vy; c.vz = v.vz; c.face = v.face
+  c.anim = c.animNet = v.anim; c.moveNet = v.move; c.water = v.swim; c.springT = v.springT; c.web = v.web; c.jLock = !!v.jl
+  c.chainNet = v.chainNet; c.hayAge = v.hayAge; c.kdT = v.kdT; c.stagT = v.stagT
+  c.grounded = v.anim < 2 && !v.swim && v.move !== 4
+  c.ceil = v.anim === 4 && !!C?.climb && !C.wallRun && ceilAbove(v.x, v.y, v.z, C.r, 0.1)
+  c.wy = v.anim === 4 && C?.wallRun ? wallYawAt(v.x, v.y, v.z, C.h + C.r + 0.4) : undefined
+}
+function viewClock(r, t) {
+  const cap = MAX_CATCHUP * TICK * 1000, step = Math.min(lastGapMs, cap), L = []
+  if (!buf.length || !snapLastT) return r + step
+  viewLeads.push(t, t - snapLastT)
+  while (viewLeads[0] < t - 2000) viewLeads.splice(0, 2)
+  for (let i = 1; i < viewLeads.length; i += 2) L.push(viewLeads[i])
+  L.sort((a, b) => a - b)
+  const want = t - L[Math.floor((L.length - 1) * 0.95)] - VIEW_PAD_MS, gap = want - r - step
+  if (Math.abs(gap) > VIEW_SNAP_MS) return want
+  const most = Math.min(VIEW_GAIN * step, VIEW_GAIN_MS), gain = lastGapMs > cap ? 0 : most
+  return r + step + clamp(gap * (1 - Math.exp(-step / 1000 * SYNC_RATE)), -most, gain)
+}
+const viewAhead = () => viewAt ? { ...predicted, x: viewAt[0] + viewAt[3] * 2 * TICK, y: viewAt[1] + viewAt[4] * 2 * TICK, z: viewAt[2] + viewAt[5] * 2 * TICK } : predicted
 function reconcile(a) {
   if (!predicted) return
+  if (simView()) return viewOwn(a)
   const F = GAME.schema.col
   if (!finiteFields(a, [F.x, F.y, F.z, F.vy, F.fuel, F.vx, F.vz])) return
   const acid = GAME.rows.cid(a[F.cid])
@@ -51628,6 +51930,11 @@ function reconcile(a) {
 
   const ack = a[F.ack] | 0
   predicted.ack = ack
+  if (snapSeen && Number.isFinite(carrierSnapT)) {
+    const idle = Math.round((carrierSnapT - snapSeen[0]) / (TICK * 1000)) - (ack - snapSeen[1]), t = now()
+    if (idle > 0) { if (t - idleAt > 500) idleN = 0; idleN += idle; idleAt = t; stallSettle(t) }
+  }
+  snapSeen = [carrierSnapT, ack]
   predicted.ackTurn = [a[F.anim] === 4 && !!GAME.participantOf(predicted)?.wallRun, +a[F.yaw] || 0,
     a[F.anim] === 4 && !GAME.participantOf(predicted)?.wallRun && !!GAME.participantOf(predicted)?.climb && ceilAbove(a[F.x], a[F.y], a[F.z], predicted.r),
     a[F.anim] === 4 && GAME.participantOf(predicted)?.wallRun ? pending.find(e => e.seq === ack)?.wy ?? wallYawAt(a[F.x], a[F.y], a[F.z], predicted.h + predicted.r + 0.4) ??
@@ -51645,11 +51952,12 @@ function reconcile(a) {
   const auth = objs.map(o => {
     const tr = objTracks.get(o.id), m = predAt && predAt.ob && predAt.ob.find(e => e[0] === o.id), w = objVel?.get(o.id)
     if (!tr) return null
+    o.still = !w && carrierSnapT - tr.at(-1).t > 250
     const h = w ? [o.id, ...w] : tr.at(-1).p
     const dot = m ? Math.abs(h[4] * m[4] + h[5] * m[5] + h[6] * m[6] + h[7] * m[7]) : 0
-    objErr = Math.max(objErr, m ? Math.hypot(h[1] - m[1], h[2] - m[2], h[3] - m[3]) +
+    objErr = Math.max(objErr, m && !ledCar(o) ? Math.hypot(h[1] - m[1], h[2] - m[2], h[3] - m[3]) +
       2 * Math.acos(Math.min(1, dot)) * o.R : 0)
-    return w || [...h.slice(1), ...(m ? m.slice(8) : [0, 0, 0, 0, 0, 0])]
+    return w || [...h.slice(1), ...(m && !o.still ? m.slice(8) : [0, 0, 0, 0, 0, 0])]
   })
   const restore = () => objs.forEach((o, i) => {
     if (!auth[i]) return
@@ -51658,7 +51966,7 @@ function reconcile(a) {
     o.was = [o.x, o.y, o.z, o.q, o.off, o.offQ]
     putObject(o, auth[i])
     if (!o.V && !o.K.boat) carrierRestoreObj(o)
-    if (objVel?.has(o.id) && o.riders?.includes(predicted.id) && auth[i].slice(7).every(v => v === 0)) o.body.setActivationState(CF_SLEEPING)
+    if (o.still || objVel?.has(o.id) && o.riders?.includes(predicted.id) && auth[i].slice(7).every(v => v === 0)) o.body.setActivationState(CF_SLEEPING)
     if (A.getPointer(o.body.getBroadphaseHandle())) world.updateSingleAabb(o.body)
     const sh = predAt?.sh?.find(e => e[0] === o.id)
     if (sh) { o.steer = sh[1]; o.hand = sh[2] }
@@ -51672,6 +51980,13 @@ function reconcile(a) {
     p.splice(0, 7, o.x + d[0], o.y + d[1], o.z + d[2], ...qmulTo([0, 0, 0, 1], turn, p.slice(3, 7)))
   })
 
+  const follow = () => { const lead = pending.length * TICK
+    objs.forEach((o, i) => { const s = auth[i]
+      if (!s || !ledCar(o)) return
+      o.was ||= [o.x, o.y, o.z, o.q, o.off, o.offQ]
+      putObject(o, [s[0] + s[7] * lead, s[1] + s[8] * lead, s[2] + s[9] * lead, ...s.slice(3)])
+      if (A.getPointer(o.body.getBroadphaseHandle())) world.updateSingleAabb(o.body) }) }
+
   if (predicted.dead > 0) {
     restore(); blend()
     restoreChar(predicted, a[F.x], a[F.y], a[F.z], 0, 0, 0, a[F.fuel])
@@ -51684,10 +51999,10 @@ function reconcile(a) {
 
   if (predicted.ride || predicted.grabBy !== undefined || predicted.parts?.jack && !seatOf(predicted)) {
     reconcileErr = replaySteps = 0
-    if (objErr <= REWIND_EPS) return
+    if (objErr <= REWIND_EPS) { follow(); blend(); return }
     restore()
     for (const e of pending) { carrierT = e.ct ?? carrierT; tickChars([], null, TICK); e.ob = objs.map(o => [o.id, ...objState(o)]) }
-    blend(); replaySteps = pending.length
+    follow(); blend(); replaySteps = pending.length
     return
   }
 
@@ -51704,8 +52019,11 @@ function reconcile(a) {
   reconcileErr = predAt
     ? OWN_PREDICTION.err(predAt, a)
     : Infinity
-  if (reconcileErr <= REWIND_EPS && objErr <= REWIND_EPS && OWN_PREDICTION.agrees(predAt, a, web)) { replaySteps = 0; return }
+  const exOff = ownExact && predAt ? Math.hypot(predAt.x - ownExact[0], predAt.y - ownExact[1], predAt.z - ownExact[2]) : 0
+  const held = (ownHold !== ownHoldUsed || exOff > 0.0005) && !!predAt; ownHoldUsed = ownHold
+  if (!held && reconcileErr <= REWIND_EPS && objErr <= REWIND_EPS && OWN_PREDICTION.agrees(predAt, a, web)) { follow(); blend(); replaySteps = 0; return }
 
+  const pre = [predicted.x, predicted.y, predicted.z, predicted.warp || 0]
   if (predAt?.sp !== undefined) OWN_PREDICTION.carry(predAt, predicted)
   restore()
   OWN_PREDICTION.restore(predicted, a, web)
@@ -51727,13 +52045,31 @@ function reconcile(a) {
   }
   seatSeq = 0
   if (partsKeep) { for (const k of Object.keys(predicted.parts)) if (!(k in partsKeep)) delete predicted.parts[k]; Object.assign(predicted.parts, partsKeep) }
-  blend()
+  follow(); blend()
   replaySteps = n; predJump = true
+  const bx = pre[0] - predicted.x, by = pre[1] - predicted.y, bz = pre[2] - predicted.z, pp = prevPose.get(predicted)
+  if (pre[3] === (predicted.warp || 0)) {
+    if (pp) { pp[0] -= bx; pp[1] -= by; pp[2] -= bz }
+    if (Math.hypot(bx, by, bz) < 1.5) ownBlendAdd(bx, by, bz)
+  }
+}
+function ownBlendAdd(x, y, z) {
+  const t = realNow(), o = ownBlend, k = o ? Math.exp(-(t - o.t) / o.tau) : 0
+  const bx = (o ? o.x * k : 0) + x, by = (o ? o.y * k : 0) + y, bz = (o ? o.z * k : 0) + z
+  ownBlend = { x: bx, y: by, z: bz, t, tau: clamp(Math.hypot(bx, by, bz) * OWN_BLEND_PER_M, OWN_BLEND_MS, OWN_BLEND_MAX) }
+}
+function ownBlendAt(t) {
+  const o = ownBlend
+  if (!o) return null
+  const k = Math.exp(-(t - o.t) / o.tau)
+  if (k * Math.hypot(o.x, o.y, o.z) < 0.0005) { ownBlend = null; return null }
+  return [o.x * k, o.y * k, o.z * k]
 }
 
 function clearSession() {
   connected = false
   stopping = true
+  if (simWorker) simDrop()
   clearTimeout(stopTimer); stopTimer = 0
   pauseOpen = false; closeMap(); closeSettings(); helloDue = false
   perfSays.clear(); perfBubbles(); isleLastSay = 0; isleWire = null
@@ -51745,7 +52081,7 @@ function clearSession() {
   conns.clear(); joining.clear(); refusing.clear()
   for (const c of closing) { try { c.close() } catch (e) { failN[113]++ } }
   conns.clear(); inputs.clear(); inputSeq.clear(); lastChatSeq.clear(); lastChatAt.clear()
-  inQ.clear(); inAck.clear()
+  inQ.clear(); inAck.clear(); holdN.clear(); holdSent.clear(); restSent.clear()
   for (const c of players.values()) moveReset(c)
   if (predicted) moveReset(predicted)
   players.clear(); roster.clear()
@@ -51761,7 +52097,7 @@ function clearSession() {
   clearHistory()
   for (const id of [...avatars.keys()]) dropAvatar(id)
   predicted = null; haveT = false; renderT = 0; predLost = false; carrierOff = null; seatClaim = seatLeft = null
-  snapArr = []; snapLastT = 0; snapGap = 1000 / 30; offBase = 0; interpD = INTERP_MS
+  snapArr = []; snapLastT = 0; snapGap = 1000 / 30; offBase = 0; interpD = INTERP_MS; viewAt = null; viewLast = -Infinity; viewLeads.length = 0; viewObjT = NaN; viewObjL = null; viewFxArr = null; viewFxN = 0
   connected = false; isHost = false; myId = 0; nextId = 1
   spawnObjects()
   lastRecvAt = 0; lastSeen.clear()
@@ -51773,8 +52109,8 @@ function clearSession() {
   clearTimeout(churnLater); churnLater = 0; churnAt = -Infinity; churnN = { joined: 0, left: 0 }; churnOne = ''
   clearTimeout(linesLater); linesLater = 0; linesDropped = 0; lineTokens = LINE_BURST; lineAt = now()
   outSeq = 0; spawnAvoid = []
-  pending.length = 0; replaySteps = 0; reconcileErr = 0; predJump = false; tickSamples.clear()
-  inqFloor.clear(); inqAt = 0; lagOwed = 0; lagGive = 0
+  pending.length = 0; replaySteps = 0; reconcileErr = 0; predJump = false; tickSamples.clear(); ownHold = ownHoldUsed = 0; ownBlend = null
+  inqFloor.clear(); inqAt = 0; lagOwed = 0; lagGive = 0; lagNow = 0; lagSlow = 0; heldN = 0; heldInp = null; stallN = 0; stallGiven = 0; idleN = 0; gapUsual = 0; snapSeen = null
   document.body.classList.remove('playing')
   releasePointer()
 }
@@ -63887,8 +64223,8 @@ function dsPersistFlushOld() {
     }
   } finally { faustState = F }
 }
-async function dsWorldExport() {
-  if (!isHost || !dsCheck()) return sysMsg('§7Only the host keeps the city\'s changes.', 'b')
+async function dsWorldDoc() {
+  if (!isHost || !dsCheck()) return null
   const doc = dsSaveDoc()
   if (dsTilesOn() && !dsServerStore()) {
     const inPlay = new Set([...dsPersist.tiles.values()].filter(t => t.state === 'in').map(t => dsTileName(dsPersist.key, t.tx, t.tz)))
@@ -63898,12 +64234,18 @@ async function dsWorldExport() {
       if (kinds) for (const [kind, chunks] of Object.entries(kinds)) for (const [chunk, text] of Object.entries(chunks || {})) ((doc.state.destruction.kinds[kind] ||= {})[chunk] ??= text)
     }
   }
+  return doc
+}
+async function dsWorldExport() {
+  const doc = simWorker && !isHost ? (await simAsk('worldDoc')).value : await dsWorldDoc()
+  if (!doc) return sysMsg('§7Only the host keeps the city\'s changes.', 'b')
   const url = URL.createObjectURL(new Blob([JSON.stringify(doc)], { type: 'application/json' })), a = document.createElement('a')
   a.href = url; a.download = 'faustland-' + doc.seed + '-' + doc.size + '.json'; document.body.appendChild(a); a.click(); a.remove()
   setTimeout(() => URL.revokeObjectURL(url), 10000)
   sysMsg('§7Saved this city\'s changes to a file.', 'b')
 }
 function dsWorldImport(file) {
+  if (simWorker && !isHost) return void file.text().then(text => simAsk('worldLoad', text), () => sysMsg('§cCould not read that file.', 'b'))
   if (!isHost || !dsCheck()) return sysMsg('§7Only the host can load the city\'s changes.', 'b')
   file.text().then(text => {
     let doc = null
@@ -63917,7 +64259,7 @@ GAME.lifecycle.onSnapshot(dsWireOut)
 GAME.lifecycle.onTakeItems(d => { try { dsWireIn(d) } catch (e) { console.warn('destruction: wire', e) } })
 GAME.lifecycle.onLeft(id => { dsState?.guests.delete(id) })
 GAME.lifecycle.onSessionEnd(() => { dsPersistNow() })
-addEventListener('pagehide', () => { dsPersistNow() })
+addEventListener('pagehide', () => { if (simWorker && !isHost) simWorker.postMessage(['ask', 0, 0, 'flush', []]); else dsPersistNow() })
 document.addEventListener('visibilitychange', () => { if (document.hidden) dsPersistNow() })
 onHostBefore(t => { if (LV.faust) dsBodiesBefore(t.all || []) })
 onHostAfter(t => {
@@ -66037,7 +66379,7 @@ const HEAT = {
 const heat = new Map()
 let enforcersGuest = true
 let enforcersHostOff = false
-const enforcersEnabled = () => isHost ? (serving ? settings.enforcers !== false : !enforcersHostOff) : enforcersGuest
+const enforcersEnabled = () => isHost ? (serving && !SIM_WORKER ? settings.enforcers !== false : !enforcersHostOff) : enforcersGuest
 let heatMine = { stars: 0, state: 0, left: 0 }, heatAt = -Infinity, heatAcc = 0, heatRoster = false
 let faustSix = false
 function faustSixStars() {
@@ -66788,7 +67130,7 @@ function enforcersPurge() {
   if (heatRoster) { heatRoster = false; if (conns.size) pushRoster() }
 }
 function enforcersSet(on) {
-  if (serving) { settings.enforcers = !!on; saveSettings() } else enforcersHostOff = !on
+  if (serving && !SIM_WORKER) { settings.enforcers = !!on; saveSettings() } else enforcersHostOff = !on
   if (!on) enforcersPurge()
 }
 function heatTick(dt, all) {
@@ -67697,6 +68039,7 @@ function setMatchMinutes(n, chosen = false) {
 }
 const minuteStep = (now, d) => now === 0 ? (d > 0 ? 60 : 0) : d > 0 ? MINUTE_STEPS.find(v => v > now) ?? 0 : [...MINUTE_STEPS].reverse().find(v => v < now) ?? 0
 GAME.match = { frags: setFragLimit, minutes: setMatchMinutes, restart: () => { hostEvent(); resetMatch() }, event: k => pickEvent(k), get fragLimit() { return fragLimit }, get timeLimit() { return timeLimit }, bots: spawnBots, get resultsLeft() { return resultsLeft }, get fragSteps() { return FRAG_STEPS }, get minuteSteps() { return MINUTE_STEPS } }
+for (const k of ['frags', 'minutes', 'restart', 'event', 'bots']) { const f = GAME.match[k]; GAME.match[k] = (...args) => simWorker && !isHost ? void simAsk('match', k, args) : f(...args) }
 function clearGround(x, z, feet, r, h, tol = 0.6, open = false) {
   const hit = [], top = []
   staticRay(x, feet + 2, z, 0, -1, 0, 6, hit)
@@ -67784,7 +68127,7 @@ GAME.commands = {
               const n = parseInt(a, 10)
               if (isNaN(n) || n < 0 || n > HEAT.stars.length - 1) return sysMsg('§cUsage: §f/wanted <0-' + (HEAT.stars.length - 1) + '>', 'c')
               if (!enforcersEnabled()) return sysMsg(gameText('enforcersNoWanted'), 'c')
-              GAME.heat.set(myId, n); sysMsg('§7Heat: §f' + n, 'c') } },
+              GAME.heat.set(simActor || myId, n); sysMsg('§7Heat: §f' + n, 'c') } },
   enforcers: { args: 'off|on', help: 'host only, Faust\'s enforcers off or on (heat, patrols, squad cars; on by default)', run: a => {
               if (!isHost) return commandReply(gameText('enforcersHost'))
               const w = String(a || '').trim().toLowerCase()
@@ -72927,7 +73270,7 @@ function drawnObj(o) {
   return d
 }
 function aimed(inp) {
-  const v = inp.view, me = isHost ? players.get(0) : predicted
+  const v = inp.view, me = isHost ? players.get(0) : simView() && predicted ? viewAhead() : predicted
   if (!(inp.fire || inp.alt || inp.descend) || me?.dashing || pilotPlane(me) || !v || !v.moved && !tickSamples.get(myId)?.length || !me || (v.at[0] - me.x) ** 2 + (v.at[1] - me.y) ** 2 + (v.at[2] - me.z) ** 2 > 25) return inp
   if (inp.aimAt === tickAt) return inp.aimed
   const viaCam = v.cam, from = { ...me, x: v.at[0], y: v.at[1], z: v.at[2] }
@@ -72980,11 +73323,15 @@ const IDLE_INPUT = INPUT_SCHEMA.empty()
 function takeInput(id) {
   const q = inQ.get(id)
   if (!q) return inputs.get(id) || IDLE_INPUT
-  if (q.length && q[0].s !== (inAck.get(id) || 0) + 1 && q.length < MAX_INQ)
+  if (conns.get(id)?.local) while (q.length > 1 && q[0].s === (inAck.get(id) || 0) + 1 && INPUT_SCHEMA.alike(q[0], q[1])) inAck.set(id, q.shift().s)
+  if (q.length && q[0].s !== (inAck.get(id) || 0) + 1 && q.length < MAX_INQ) {
+    holdN.set(id, (holdN.get(id) || 0) + 1)
     return inputs.get(id) || IDLE_INPUT
+  }
   let got = null
+  if (q.length > MAX_INQ) holdN.set(id, (holdN.get(id) || 0) + 1)
   for (let n = 1 + (q.length > MAX_INQ ? 1 : 0); n > 0 && q.length; n--) got = q.shift()
-  if (!got) return inputs.get(id) || IDLE_INPUT
+  if (!got) { holdN.set(id, (holdN.get(id) || 0) + 1); return inputs.get(id) || IDLE_INPUT }
   inAck.set(id, got.s)
   inputs.set(id, got)
   return got
@@ -73115,7 +73462,7 @@ let bgWorker = null, bgActive = false, bgMode = 'none'
 addEventListener('beforeunload', () => {
   try {
     if (isHost && conns.size) broadcast({ k: 'hostgone' })
-    else if (!isHost && connected) sendHost({ k: 'bye' })
+    else if (!isHost && connected) { if (simWorker) simGone(); sendHost({ k: 'bye' }) }
   } catch (e) { failN[176]++ }
 })
 
@@ -73136,6 +73483,7 @@ function initBackgroundTicker() {
 function onTicker() {
   if (!document.hidden && !serving) return
   const t = now()
+  if (SIM_WORKER && acc + (t - last) / 1000 < TICK) return
   try { stepSim(t) } catch (e) { frameFailed('background sim', e) }
   if (serving) GAME.view.server(t)
 }
@@ -73144,8 +73492,8 @@ let bgTimer = 0
 function startBg() {
   if (bgActive) return
   bgActive = true
-  if (bgWorker) bgWorker.postMessage(1000 / 60)
-  else bgTimer = setInterval(onTicker, 1000 / 60)
+  if (bgWorker) bgWorker.postMessage(SIM_WORKER ? 4 : 1000 / 60)
+  else bgTimer = setInterval(onTicker, SIM_WORKER ? 4 : 1000 / 60)
 }
 function stopBg() {
   if (!bgActive) return
@@ -73175,6 +73523,7 @@ function checkLiveness(t, own) {
   }
   if (own && t - (checkLiveness.forgave || 0) > 30000) { checkLiveness.forgave = t; for (const id of lastSeen.keys()) lastSeen.set(id, t); return }
   for (const [id, seen] of [...lastSeen]) {
+    if (conns.get(id)?.local) { lastSeen.set(id, t); continue }
     if (t - seen <= GUEST_DEAD_MS || !inputSeq.has(id) && t - seen <= GUEST_LOAD_MS) continue
     const c = conns.get(id)
     if (c) { const limit = inputSeq.has(id) ? GUEST_DEAD_MS : GUEST_LOAD_MS
@@ -73192,6 +73541,16 @@ function stepSim(t) {
   tickCap = document.hidden ? MAX_CATCHUP : spiralRun >= 3 ? 4 : spiralRun === 0 ? MAX_CATCHUP : tickCap
   lastGapMs = dt * 1000
   last = t
+  if (!isHost && connected && dt < 1 && !simView()) {
+    if (gapUsual && dt > gapUsual + 2 * TICK) {
+      const left = acc + Math.min(dt, 0.25) - tickCap * TICK, lost = Math.floor((Math.max(0, dt - 0.25) + (left > tickCap * TICK ? left : 0)) / TICK)
+      const idle = Math.max(0, Math.round(dt / TICK) - pending.length), seen = t - idleAt <= 500 ? idleN : 0
+      stallN = Math.round(dt / TICK); stallAt = t; stallGiven = Math.max(idle, lost); heldN += Math.max(0, idle - seen - lost)
+      stallSettle(t)
+    }
+    gapUsual += (Math.min(dt, 0.25) - gapUsual) * (gapUsual ? 0.1 : 1)
+    if (lagSlow > 0) { const g = Math.min(lagSlow, dt * 0.15); dt -= g; lagSlow -= g }
+  }
   if (dt > 0.25) dt = 0.25
   fps += (1 / Math.max(dt, 1e-4) - fps) * timeShare(dt, 0.08)
   acc += dt
@@ -73223,13 +73582,13 @@ function stepSim(t) {
     if (LV.grow && (isHost || connected)) growTick()
     if (LV.faust && (isHost || connected)) faustPoseStep(TICK)
     if (isHost && players.size) { hostTick(TICK); s0 = realNow(); lookStep(players.get(0), input); simLap('look', s0); ticksRun++; INPUT_SCHEMA.consume(input) }
-    else if (connected && predicted && lagOwed > 0 && lagGive <= 0) {
-      lagOwed--; lagGive = LAG_GIVE_TICKS
-    }
+    else if (connected && predicted && simView()) { predicted.pitch = input.pitch; predicted.yaw = input.yaw; viewSeat(predicted); lookStep(predicted, input) }
     else if (connected && predicted) {
+      if (lagNow > 0) { lagNow--; lagSlow += TICK } else if (lagOwed > 0 && lagGive <= 0) { lagOwed--; lagGive = LAG_GIVE_TICKS; lagSlow += TICK }
       predicted.pitch = input.pitch
       const aim = input.fire || input.alt || input.descend, A = aimed(input)
-      const inp = INPUT_SCHEMA.predict(input, aim, A)
+      const held = heldN > 0 && !!heldInp, inp = held ? heldInp : INPUT_SCHEMA.predict(input, aim, A)
+      if (heldN > 0) heldN--
       const _p1 = now()
       carrierT = carrierPredT = carrierLead()
       predictObjects(predicted, (Math.max(rtt, 0) + 100) / 1000)
@@ -73243,6 +73602,8 @@ function stepSim(t) {
       if (predicted.faceFix) { const d = predicted.faceFix * Math.min(1, TICK / FACE_FIX_S); predicted.face = wrapPi(predicted.face + d); predicted.faceFix -= d; for (const e of pending) if (Number.isFinite(e.face)) e.face += d }
       sampleTick(myId, predicted, predJump, input.fire || input.alt); predJump = false
       msPhys = msPhys * 0.9 + (now() - _p1) * 0.1
+      if (held) { pageLife.steps++; continue }
+      heldInp = inp
       const seq = ++outSeq
       pending.push({ seq, inp, st, ct: carrierPredT, co: carrierOff, ...OWN_PREDICTION.take(predicted), ob: objs.map(o => [o.id, ...objState(o)]) })
       pending.at(-1).sh = objs.filter(o => o.V).map(o => [o.id, o.steer || 0, o.hand || 0])
@@ -73255,10 +73616,15 @@ function stepSim(t) {
     pageLife.steps++
     if (isHost && players.size) { s0 = realNow(); for (const [id, c] of players) sampleTick(id, c, false, !id && (input.fire || input.alt)); for (const f of tracers) f.firedAt ??= tickAt; simLap('samples', s0) }
   }
+  const viewIn = !isHost && connected && !!predicted && simView() && phase === 'playing' && !startingGame
+  if (viewIn) viewInputs(Math.max(1, steps))
   drawDelay(t); input.view = null
-  if (steps && !isHost && connected && predicted) sendHost({ k: 'i', s: lastSeqOut, a: sendRing })
+  if ((steps || viewIn) && !isHost && connected && predicted) sendHost({ k: 'i', s: lastSeqOut, a: sendRing })
 
   if (isHost && conns.size) {
+    let rowsNow = null
+    const rowsOf = () => rowsNow ||= [...players].map(([id, c]) => packPlayer(id, c))
+    if (SIM_WORKER && steps && [...conns.values()].some(c => c.local && c.viewOn && c.open)) sendSnapshot({ t: tickAt, P: rowsOf(), ...viewEvents() }, true)
     snapAcc += dt
     const every = 1 / snapRateNow()
     if (snapAcc >= every) {
@@ -73266,7 +73632,7 @@ function stepSim(t) {
       if (snapAcc > every) snapAcc = 0
       snapsOut++
       sendSnapshot({ k: 's', t: tickAt,
-        P: [...players].map(([id, c]) => packPlayer(id, c)),
+        P: rowsOf(),
         ...GAME.lifecycle.snapshot(),
         lv: levelId, ...levelWire(),
         fx: tracers })
@@ -73308,27 +73674,32 @@ const repeatField = (sent, key, text) => {
   if (!h || h.row !== text) { sent.set(key, { row: text, n: 1 }); return emit }
   return h.n++ >= OBJ_REPEAT ? '' : emit
 }
-function sendSnapshot(s) {
+function sendSnapshot(s, light = false) {
   const pk = JSON.stringify(s.pk)
-  if (s.t >= pkRefreshAt) { pkRefreshAt = s.t + PK_REFRESH_MS; pkSent.clear() }
-  const hz = snapRateNow(), k = tierK(hz), seq = ++snapSeq, fe = Math.max(1, Math.round(hz / snapHz(players.size))), farK = Math.max(k, Math.round(hz))
+  if (!light && s.t >= pkRefreshAt) { pkRefreshAt = s.t + PK_REFRESH_MS; pkSent.clear() }
+  const tierOf = hz => { const k = tierK(hz); return [k, Math.max(1, Math.round(hz / snapHz(players.size))), Math.max(k, Math.round(hz))] }
+  const seqAll = light ? snapSeq : ++snapSeq, tierAll = tierOf(snapRateNow()), tierOwn = tierOf(SNAP_MAX)
   const seats = JSON.stringify(objs.flatMap(o => o.V ? o.riders.flatMap((p, i) => p === undefined ? [] : [o.id, i, p]) : []))
   const held = JSON.stringify(objs.flatMap(o => o.heldBy === undefined ? [] : [o.id, o.heldBy]))
   const cars = trafficCars(), carIds = new Set(cars.map(o => o.id)), live = objLiveRow()
   const tuned = JSON.stringify(objs.flatMap(o => o.V && o.radio !== RADIO_START ? [o.id, o.radio] : []))
   const rows = s.P.map(r => ({ id: r[GAME.schema.col.id], json: JSON.stringify(wireRow(r)), state: rowState(r), c: players.get(r[GAME.schema.col.id]) }))
-  const head = '{"k":"s","t":' + JSON.stringify(s.t) + ',"P":['
+  const head = '{"k":"' + (light ? 'v' : 's') + '","t":' + JSON.stringify(s.t) + ',"P":['
   const rest = Object.assign({}, s, { k: undefined, t: undefined, P: undefined })
   const tails = {}
-  const tail = withPk => tails[withPk] || (tails[withPk] = '],' +
+  const lightTail = light && (r => r === '{}' ? ']}' : '],' + r.slice(1))(JSON.stringify(rest))
+  const tail = withPk => light ? lightTail : tails[withPk] || (tails[withPk] = '],' +
     JSON.stringify(withPk ? rest : Object.assign({}, rest, { pk: undefined })).slice(1))
   for (const [gid, c] of conns) {
-    if (!c || !c.open) continue
+    if (!c || !c.open || light && !(c.local && c.viewOn)) continue
+    const dup = !light && c.local && c.viewT === s.t
+    if (light) c.viewT = s.t; else if (c.local) c.viewOn = true
+    const seq = c.local ? dup ? c.snapN : (c.snapN = (c.snapN | 0) + 1) : seqAll, [k, fe, farK] = c.local ? tierOwn : tierAll
     const me = players.get(gid)
     let had = tierSent.get(gid)
     if (!had) tierSent.set(gid, had = new Map())
     const out = [], fx = me ? -Math.sin(me.yaw) : 0, fz = me ? -Math.cos(me.yaw) : 0
-    for (const r of rows) {
+    for (const r of dup ? [] : rows) {
       const dx = r.c && me ? r.c.x - me.x : 0, dz = r.c && me ? r.c.z - me.z : 0, d = r.c && me ? Math.hypot(dx, r.c.y - me.y, dz) : 0
       const seen = fx * dx + fz * dz >= Math.cos(TIER_VIEW) * Math.hypot(dx, dz) || (hotUntil.get(pairKey(gid, r.id)) || 0) > s.t
       const due = r.id === gid || !me || !r.c ||
@@ -73347,7 +73718,7 @@ function sendSnapshot(s) {
     if (was) for (const id of was) if (!carsIn.has(id)) sent.delete(id)
     trafficSeen.set(gid, carsIn)
     const traffic = JSON.stringify(at ? cars.filter(o => carsIn.has(o.id)).map(trafficRow) : cars.map(trafficRow))
-    for (const o of objs) {
+    for (const o of dup ? [] : objs) {
       const h = sent.get(o.id), held = o.heldBy !== undefined
       if (!o.row || h && h.row === o.row && !held && h.n >= OBJ_REPEAT) continue
       if (at && carIds.has(o.id) && !carsIn.has(o.id)) continue
@@ -73362,12 +73733,16 @@ function sendSnapshot(s) {
     const oh = ['oh', 'od'].map((key, i) => repeatField(sent, key, i ? seats : held)).join('')
     const exact = at ? [...sat ? [sat] : [], ...objs.filter(o => o !== sat && o.body.isActive() && far(o) < 15).sort((a, b) => far(a) - far(b)).slice(0, 6)] : []
     const ov = exact.length ? ',"ov":' + JSON.stringify(exact.map(o => [o.id, ...objState(o).map(v => +v.toPrecision(9))])) : ''
-    const pv = me?.tie || me?.flung ? ',"pv":' + JSON.stringify([me.x, me.y, me.z, me.vx, me.vy, me.vz].map(v => +v.toPrecision(9))) : ''
+    const hn = holdN.get(gid) || 0, hnNew = hn !== (holdSent.get(gid) ?? 0), rest = restSent.get(gid)
+    if (hnNew) holdSent.set(gid, hn)
+    const still = !!me && Math.hypot(me.vx, me.vy, me.vz) < 0.01 && (!rest || Math.hypot(me.x - rest[0], me.y - rest[1], me.z - rest[2]) > 0.001)
+    if (still) restSent.set(gid, [me.x, me.y, me.z])
+    const pv = (c.local && me || me?.tie || me?.flung || (hnNew || still) && me ? ',"pv":' + JSON.stringify([me.x, me.y, me.z, me.vx, me.vy, me.vz].map(v => +v.toPrecision(9))) : '') + (hn ? ',"hn":' + hn : '')
     const sp = me?.dead > 0 && me.spawnPick ? ',"sp":' + JSON.stringify([Math.round(me.spawnPick[0] * 100) / 100, Math.round(me.spawnPick[2] * 100) / 100]) : ''
     const vh = sat ? Math.round(Math.max(0, sat.hp)) : null
     const vhs = vh === null ? '' : repeatField(sent, 'vh', vh), rbn = propHits.get(gid) || 0, rbs = rbn ? repeatField(sent, 'rb', rbn) : ''
-    const ot = repeatField(sent, 'tf', traffic) + repeatField(sent, 'ol', live) + repeatField(sent, 'or', tuned) + repeatField(sent, 'cb', JSON.stringify(chainMarks)) + dsWireFor(gid)
-    const withPk = pkSent.get(gid) !== pk, end = (ob.length ? ',"o":[' + ob + ']' : '') + oh + ot + ov + pv + sp + vhs + rbs
+    const ot = repeatField(sent, 'tf', traffic) + repeatField(sent, 'ol', live) + (light ? '' : repeatField(sent, 'or', tuned) + repeatField(sent, 'cb', JSON.stringify(chainMarks)) + dsWireFor(gid))
+    const withPk = !light && pkSent.get(gid) !== pk, end = (ob.length ? ',"o":[' + ob + ']' : '') + oh + ot + ov + pv + sp + vhs + rbs
     const msg = head + out.join(',') + (end ? tail(withPk).slice(0, -1) + end + '}' : tail(withPk))
     try { c.send(msg); bytesUp += msg.length; if (withPk) pkSent.set(gid, pk) } catch (e) { failN[182]++ }
   }
@@ -73791,7 +74166,7 @@ function rainDraw(dt, level, fx, look) {
   if (R.group.parent !== scene) scene.add(R.group)
   R.group.visible = true
   const me = isHost ? players.get(0) : predicted, gy = me ? me.y - me.h - me.r : c.y - 1.7
-  const seat = me && seatOf(me), cab = !!me && (me.ride || seat) && seat?.[0].V.name !== PLANE.row
+  const seat = me && seatOf(me), cab = !!me && (me.ride || seat) && (seat?.[0] || simView() && rideOf(me) || undefined)?.V.name !== PLANE.row
   R.T += dt; R.ox += wx * 0.9 * dt; R.oz += wz * 0.9 * dt
   const B = RAIN.box, H = RAIN.top + RAIN.bottom, col0 = look.c, col1 = look.alt || look.c, amax = Math.min(1, RAIN.alpha * look.a) * level * R.cover
   const n = R.n = Math.min(RAIN.streaks, Math.round(RAIN.streaks * fx * Math.min(1, level * 1.25))), A = R.a
@@ -74259,8 +74634,11 @@ function draw(dt, t) {
   } else {
     me = predicted
     if (!me) return
+    if (simView()) renderT = viewClock(renderT, t)
+    else {
     renderT += dt * 1000
     if (buf.length) renderT += ((t - offBase - interpD) - renderT) * (1 - Math.exp(-dt * SYNC_RATE))
+    }
     drawCarrierPrev = carrierT
     if (carriers.size && Number.isFinite(renderT)) carrierPlace(renderT, true)
     if (fxWait.length) {
@@ -74269,7 +74647,9 @@ function draw(dt, t) {
       if (n) { for (let i = 0; i < n; i++) { addTracers(fxWait[i].fx, t); GAME.audio.fx(fxWait[i].fx, 2) }
                fxWait.splice(0, n) }
     }
-    others = remoteAt(renderT).filter(p => p.id !== myId)
+    const all = remoteAt(renderT)
+    others = all.filter(p => p.id !== myId)
+    if (simView()) viewPose(me, all.find(p => p.id === myId))
     guestSeen = others
     pkl = snapPk
   }
@@ -74295,17 +74675,19 @@ function draw(dt, t) {
   try {
   const meP = drawnPose(me)
   meD = carrierShift(me, meP ? { ...me, x: meP[0], y: meP[1], z: meP[2] } : me, meP ? (1 - drawAlpha) * TICK * 1000 : 0)
+  const ob = !isHost && ownBlendAt(realNow())
+  if (ob) meD = { ...meD, x: meD.x + ob[0], y: meD.y + ob[1], z: meD.z + ob[2] }
   if (!isHost && carriers.size && Number.isFinite(me.carryShiftT) && Math.abs(me.carryShiftT - carrierT) > 1) carrierPlace(me.carryShiftT, true)
   avatars.get(myId).netOx = avatars.get(myId).netOy = avatars.get(myId).netOz = 0
   meMesh.position.set(meD.x, meD.y, meD.z)
   const myHold = holdOf(myId, me) || me.ceil && 'ceiling'
-  avatars.get(myId).moveState = me.winIn ? 5 : me.mantle || me.mantleFall ? 4 : smashDiving(me) ? 3 : me.leap ? 2 : me.springT > SPRING_TAP ? 1 : 0; avatars.get(myId).moveCharge = clamp(((me.springT || 0) - SPRING_TAP) / (1.15 - SPRING_TAP), 0, 1); avatars.get(myId).airVy = me.vy || 0
+  avatars.get(myId).moveState = me.moveNet !== undefined ? me.moveNet : me.winIn ? 5 : me.mantle || me.mantleFall ? 4 : smashDiving(me) ? 3 : me.leap ? 2 : me.springT > SPRING_TAP ? 1 : 0; avatars.get(myId).moveCharge = clamp(((me.springT || 0) - SPRING_TAP) / (1.15 - SPRING_TAP), 0, 1); avatars.get(myId).airVy = me.vy || 0
   avatars.get(myId).chainState = isHost ? chainPack(me) : me.chainNet; avatars.get(myId).hayAge = !isHost && me.pAge > 0 ? me.pAge : me.hayAge || 0; avatars.get(myId).kdT = me.kdT || 0; avatars.get(myId).stagT = me.stagT || 0
-  const myTicks = tickSamples.get(myId) || []
+  const myTicks = simView() ? undefined : tickSamples.get(myId) || []
   meMesh.rotation.y = GAME.view.faceYaw(myId, me, animOf(me), fpView, t, dt, input.fire || input.alt, myTicks)
   const myRp = rappelYaw(avatars.get(myId).chainState)
   if (!drawSeat(meMesh, me, sits.get(myId), obl) && !drawCeiling(meMesh, meD, myHold === 'ceiling', dt, myTicks)) drawTurned(meMesh, myRp === undefined ? meD : { ...meD, wy: myRp, rpn: [Math.sin(myRp), Math.cos(myRp)], lean: RAPPEL.lean }, myRp !== undefined || animOf(me) === 4 && GAME.participantOf(me)?.wallRun, dt, myRp === undefined ? myTicks : undefined)
-  setAnim(myId, me.water && !myHold ? swimWant(me.water, me) : crouchOf(myId, me.cid, myRp === undefined ? animOf(me) : 1, me.springT > SPRING_TAP, myHold), dt, t, myHold, false, myTicks, [me.x - meD.x, me.y - meD.y, me.z - meD.z])
+  setAnim(myId, me.water && !myHold ? swimWant(me.water, me) : crouchOf(myId, me.cid, myRp === undefined ? animOf(me) : 1, me.moveNet !== undefined ? me.moveNet === 1 : me.springT > SPRING_TAP, myHold), dt, t, myHold, false, myTicks, [me.x - meD.x, me.y - meD.y, me.z - meD.z])
   background.sec('me pose')
   myArmed = GAME.view.passengerAim(myId, me, t, sits.get(myId)?.[1])
   poseSeatAim(myId, myArmed && me, t)
@@ -74434,7 +74816,7 @@ function draw(dt, t) {
     const d = reticleAt(me, view, bodies, obl, CAM.far)
     if (cam.ray) input.d = d
     shotSkip = null
-    input.view = { at: [meD.x, meD.y, meD.z], d, cam: !!cam.ray, moved: meD !== me, P: cam.seatRay && [view.x + view.dx * d, view.y + view.dy * d, view.z + view.dz * d] }
+    input.view = { at: [meD.x, meD.y, meD.z], d, cam: !!cam.ray, moved: meD !== me || simView(), P: cam.seatRay && [view.x + view.dx * d, view.y + view.dy * d, view.z + view.dz * d] }
   }
   if (!isHost && carriers.size && Number.isFinite(drawCarrierPrev)) carrierPlace(drawCarrierPrev, true)
   background.sec('aim')
@@ -75350,7 +75732,7 @@ function mcFrame(me, others) {
     if (!objTracks.has(key) && !objs.some(o => o.id === key)) { mcDropView(v); mcViews.delete(key) }
   }
   mcFrameN++
-  const s = me && !(me.dead > 0) && seatOf(me), car = s && s[0], mode = !me || me.dead > 0 || me.ride ? '' : car ? (!s[1] && car.k === MC_K ? 'eject' : '') : 'whistle'
+  const s = me && !(me.dead > 0) && (seatOf(me) || simView() && me.ride && (o => o && [o, me.ride[1]])(rideOf(me))), car = s && s[0], mode = !me || me.dead > 0 || me.ride && !s ? '' : car ? (!s[1] && car.k === MC_K ? 'eject' : '') : 'whistle'
   hud('mcOn', document.body, '.cancar', !!mode && !!LV.faust)
 }
 
@@ -78442,6 +78824,7 @@ loadSettings()
 Promise.all([ammoReady, OBJECTS.some(K => K.shape === 'hull') && loadHull().catch(e => console.error(e))]).then(([Lib]) => {
   if (!Lib || !Lib.btVector3) throw new Error('Ammo loaded but has no bindings')
   initPhysics(Lib)
+  if (SIM_WORKER) return simServe()
   new ENABLE3D.Project({
     scenes: [Arena],
     usePhysics: false,
@@ -78466,7 +78849,7 @@ function wireMenu() {
     const begin = () => {
       if (begun) return
       begun = true
-      if (fn !== startHost) document.body.classList.remove('starting')
+      if (fn !== startHost && fn !== startSimHost) document.body.classList.remove('starting')
       markStart('work')
       withLib(LIBS.peer, fn, e => { startingGame = false; document.body.classList.remove('starting'); setStatus(e.message, 'err') })
       GAME.audio.apply()
@@ -78489,7 +78872,7 @@ function wireMenu() {
   el('#serve-btn').disabled = false
   el('#join-btn').disabled = false
   el('#host-seed').addEventListener('input', landingSeedChanged)
-  el('#host-btn').onclick = go(startHost)
+  el('#host-btn').onclick = go(SIM_ON ? startSimHost : startHost)
   const evRow = el('#events'), evs = () => [...evRow.children].forEach(b => b.classList.toggle('on', b.ev === (settings.event || 'auto')))
   for (const k of eventPicks()) {
     const b = evRow.appendChild(document.createElement('button'))
