@@ -50959,7 +50959,7 @@ Object.defineProperty(globalThis, 'gameHooks', { value: Object.freeze({
   setEnemies(n) { if (!isHost || !(Number.isInteger(n) && n >= 0) || !hookSend()) return false; GAME.match.bots(n); return true },
   restart() { if (!isHost || !hookSend()) return false; GAME.match.restart(); return true },
   broadcast(url) { if (!isHost || !hookSend()) return false; return bcastSet(url ?? '') },
-  players: () => isHost ? [...players.values()].map(c => ({ ...hookWho(c), kills: c.kills | 0, hp: Math.round(c.hp), dead: c.dead > 0, x: r2(c.x), y: r2(c.y), z: r2(c.z), yaw: Math.round((c.yaw ?? 0) * 1000) / 1000 })) : [],
+  players: () => isHost ? [...players.values()].map(c => ({ ...hookWho(c), kills: c.kills | 0, hp: Math.round(c.hp), dead: c.dead > 0, x: r2(c.x), y: r2(c.y), z: r2(c.z), yaw: Math.round((c.yaw ?? 0) * 1000) / 1000 })) : simWorker && simInfo ? simInfo.players : [],
   models: () => ({ ...modelDiag, files: Object.fromEntries(modelDiag.files), rigs: Object.fromEntries(modelDiag.rigs), cars: periodFleet && { ready: !!periodFleet.ready, failed: !!periodFleet.failed }, street: slKitJob && { done: !!slKitJob.done, failed: !!slKitJob.failed }, gpu: modelGpu() }),
   renderInfo: n => ({ frames: infoLog.slice(-(n || 60)), geometries: renderer?.info.memory.geometries, textures: renderer?.info.memory.textures, memory: memReport() }),
   sceneSplit: n => sceneSplit(n),
@@ -50984,11 +50984,13 @@ Object.defineProperty(globalThis, 'gameHooks', { value: Object.freeze({
   background: (n = 300) => ({ fps: fpsCap, held: peerPlaying(), origin: performance.timeOrigin, seconds: GAME.background.seconds(), gate: GAME.background.gate, gated: GAME.background.stats.gated || 0, frames: GAME.background.frames(n), gpu: GAME.background.gpuEvents(), rests: GAME.background.stats.rests || 0, jobs: GAME.background.jobs, steps: GAME.background.stats.steps, long: [...GAME.background.stats.long],
     phase, startingGame, worldPreparing, guestLoading: !!guestLoading, look: activeLook, wanted: settings.look }),
   room() {
-    const all = [...players.values()]
-    return { ready: phase === 'menu' && !el('#serve-btn').disabled, hosting: isHost, serving,
-      guest: isHost ? null : { joined: phase === 'playing' && connected, admitted, id: myId, roster: roster.size, loading: !!guestLoading, level: levelGen ? levelGen.seed + '/' + levelGen.size : null }, open: isHost && roomOpen, code: isHost ? roomCodeStr : '',
+    const all = [...players.values()], sim = !isHost && simWorker ? simInfo || { open: false, code: '', players: [], match: null } : null, host = isHost || !!sim
+    return { ready: phase === 'menu' && !el('#serve-btn').disabled, hosting: host, simWorker: !!sim, serving,
+      guest: host ? null : { joined: phase === 'playing' && connected, admitted, id: myId, roster: roster.size, loading: !!guestLoading, level: levelGen ? levelGen.seed + '/' + levelGen.size : null }, open: sim ? sim.open : isHost && roomOpen, code: sim ? sim.code || roomCodeStr : isHost ? roomCodeStr : '',
       level: LEVELS[levelId].name, mode: 'ffa', fragLimit: GAME.match.fragLimit, minutes: GAME.match.timeLimit / 60,
-      match: isHost ? hookMeta('room').match : null, players: all.filter(c => !c.bot).length, enemies: all.filter(c => c.bot && c.owner === undefined).length,
+      match: sim ? sim.match : isHost ? hookMeta('room').match : null,
+      players: sim ? sim.players.filter(p => p.kind === 'player').length : all.filter(c => !c.bot).length,
+      enemies: sim ? sim.players.filter(p => p.kind === 'enemy').length : all.filter(c => c.bot && c.owner === undefined).length,
       uptime: serving ? Math.floor((now() - servedAt) / 1000) : 0, signaling: !peer ? '' : peer.disconnected ? 'lost, retrying' : peer.open ? 'connected' : 'connecting',
       status: el('#status').textContent, hookFailures: hookFails, lastHookFailure: hookFail, broadcast: isHost && bcastUrl ? bcastOrigin(bcastUrl) : null }
   },
@@ -51681,7 +51683,7 @@ for (const k of ['window', 'document', 'localStorage', 'matchMedia']) self[k] = 
 self.requestIdleCallback = self.cancelIdleCallback = undefined
 { const f = self.fetch; self.fetch = (u, o) => f(typeof u === 'string' ? new URL(u, self.simBase).href : u, o) };
 `
-let simWorker = null, simBusy = false, simLinkN = 0, simRoom = null, simKeep = null, simLocal = 0, simActor = 0, simTo = 0, simAskN = 0, simSeen = 0, simWatch = 0, simRestore = null
+let simWorker = null, simBusy = false, simLinkN = 0, simRoom = null, simInfo = null, simKeep = null, simLocal = 0, simActor = 0, simTo = 0, simAskN = 0, simSeen = 0, simWatch = 0, simRestore = null
 const simLinks = new Map(), simRemote = new Map(), simAsks = new Map()
 const simView = () => !!simWorker && !isHost
 const VIEW_GAIN = 0.25, VIEW_GAIN_MS = 6, VIEW_SNAP_MS = 250, VIEW_PAD_MS = 2, VIEW_KEEP = 24, VIEW_AHEAD_MS = 40
@@ -51744,7 +51746,11 @@ function simServe() {
       }, 0))
     }
   }
-  setInterval(() => postMessage(['st', phase === 'playing' && roomOpen, roomCodeStr]), 250)
+  setInterval(() => {
+    let list = []
+    try { if (phase === 'playing') list = gameHooks.players() } catch (e) { failCount('simInfo:swallow1') }
+    postMessage(['st', phase === 'playing' && roomOpen, roomCodeStr, list, hookMeta('room').match])
+  }, 250)
   postMessage(['ready'])
 }
 function simRelay(code) {
@@ -51772,7 +51778,7 @@ function simRelay(code) {
 }
 function simDrop(keep) {
   const w = simWorker, room = simRoom
-  simWorker = null; simRoom = null; clearInterval(simWatch); simWatch = 0
+  simWorker = null; simRoom = null; simInfo = null; clearInterval(simWatch); simWatch = 0
   try { w?.terminate() } catch (e) { failCount('simDrop:swallow1') }
   for (const rc of simRemote.values()) try { rc.close() } catch (e) { failCount('simDrop:swallow3') }
   try { if (keep && room && !room.destroyed) { room.removeAllListeners(); simKeep = room } else room?.destroy() } catch (e) { failCount('simDrop:swallow2') }
@@ -51826,6 +51832,7 @@ async function startSimHost() {
     }
     else if (m[0] === 'st') {
       simSeen = now()
+      if (simWorker === w) simInfo = { open: !!m[1], code: m[2] || '', players: m[3] || [], match: m[4] || null }
       if (m[1] && t) {
         clearTimeout(t); t = 0; w.onerror = null; tick = simSeen
         simWatch = setInterval(() => {
