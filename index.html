@@ -23874,7 +23874,8 @@ const background = (() => {
   const livePlay = () => typeof phase !== 'undefined' && phase === 'playing' && !(typeof startingGame !== 'undefined' && startingGame) && !(typeof landingBusy === 'function' && landingBusy())
   const uploadCapKB = () => !document.hasFocus() ? UPLOAD_AWAY_KB : livePlay() ? 2048 : UPLOAD_KB
   const gpuEvent = e => { gpuLog.push({ t: Math.round(performance.now()), i: frameNo + 1, ...e }); if (gpuLog.length > 3000) gpuLog.shift() }
-  const UPLOAD_KB = 4096, LOAD_AWAY_MS = 20, UPLOAD_AWAY_KB = 256, PEND_YIELD_MAX = 1, PEND_MAX = 8, LEASE_MS = 800, GPU_PHASE = /warm|upload|shadow|menu hold|^compile draw/, YIELD_DUTY = 10, YIELD_MIN_MS = 16
+  const UPLOAD_KB = 4096, LOAD_AWAY_MS = 20, UPLOAD_AWAY_KB = 256, PEND_YIELD_MAX = 1, PEND_MAX = 8, LEASE_MS = 800, GPU_PHASE = /warm|upload|shadow|menu hold|^compile draw/, YIELD_DUTY = 10, YIELD_MIN_MS = 16, YIELD_SIB_DUTY = 2, YIELD_SIB_MAX_MS = 50, SIB_BATCH = 3
+  let strict = false
   const leases = new Map()
   const leaseBusy = () => { const n = realNow(); for (const [k, u] of leases) if (u <= n) leases.delete(k); return leases.size > 0 }
   const leasePost = ms => { try { if (typeof peerChan !== 'undefined' && peerChan) peerChan.postMessage({ k: ms ? 'lease' : 'free', id: PEER.id, ms }) } catch (e) {} }
@@ -23966,6 +23967,7 @@ const background = (() => {
     if (gated) { gateHeld++; stats.gated = (stats.gated || 0) + 1 }
     else if (!rest) gateHeld = 0
     const yieldGpu = typeof peerPlaying === 'function' && peerPlaying()
+    strict = yieldGpu && typeof peerStrict === 'function' && peerStrict()
     yielding = yieldGpu
     if (yieldGpu) heldAt = realNow()
     gpuPause = rest || gated || yieldGpu && (realNow() < yieldUntil || gpuWaiting > 0 || leaseBusy())
@@ -24013,7 +24015,7 @@ const background = (() => {
           if (r.done) finish(j, true)
           else if (r.value?.then) {
             j.waiting = true
-            const held = did || yielding && gpuNow(j)
+            const held = did
             if (held) { gpuWaiting++; leasePost(LEASE_MS) }
             const done = () => { if (held) { gpuWaiting--; yieldUntil = Math.max(yieldUntil, realNow() + YIELD_MIN_MS); if (!gpuWaiting) leasePost(0) } }
             Promise.resolve(r.value).then(v => { done(); j.value = v; j.waiting = false; schedule() }, e => { done(); j.error = e; j.waiting = false; schedule() })
@@ -24021,7 +24023,7 @@ const background = (() => {
         } catch (e) { finish(j, false, e) }
         if (yielding && gpuWork() !== w0) {
           const now = realNow(); yieldAccMs += now - t; yieldAccKB += gpuOpen.upKB - k0
-          if (gpuOpen.links + gpuOpen.shaders !== l0 || yieldAccMs >= YIELD_BATCH_MS || yieldAccKB >= YIELD_BATCH_KB) { yieldUntil = Math.max(yieldUntil, now + Math.max(YIELD_MIN_MS, yieldAccMs * YIELD_DUTY)); gpuPause = true; if (!gpuWaiting) leasePost(Math.max(YIELD_MIN_MS, yieldAccMs * 3)); yieldAccMs = 0; yieldAccKB = 0 }
+          if (gpuOpen.links + gpuOpen.shaders !== l0 || yieldAccMs >= YIELD_BATCH_MS || yieldAccKB >= YIELD_BATCH_KB) { yieldUntil = Math.max(yieldUntil, now + (strict ? Math.max(YIELD_MIN_MS, yieldAccMs * YIELD_DUTY) : Math.min(YIELD_SIB_MAX_MS, Math.max(YIELD_MIN_MS, yieldAccMs * YIELD_SIB_DUTY)))); gpuPause = true; if (!gpuWaiting) leasePost(Math.max(YIELD_MIN_MS, yieldAccMs * 3)); yieldAccMs = 0; yieldAccKB = 0 }
         }
         const stepMs = realNow() - t; j.lastMs = stepMs; open.bgMs = (open.bgMs || 0) + stepMs; const linked = (renderer?.info.programs?.length || 0) - progs0; current = null
         if (j.n === 1) { j.kind ??= j.key.split(/[: ]/, 1)[0]; kindFirst.set(j.kind, Math.max(kindFirst.get(j.kind) || 0, stepMs)) }
@@ -24126,8 +24128,9 @@ const background = (() => {
     },
     get gpuLast() { return gpuLast },
     get yielding() { return yielding },
+    get strict() { return strict },
     lease(d) { if (d.ms > 0) leases.set(d.id, realNow() + Math.min(d.ms, LEASE_MS)); else leases.delete(d.id) },
-    get pendCap() { return yielding ? PEND_YIELD_MAX : PEND_MAX },
+    get pendCap() { return yielding ? (strict ? PEND_YIELD_MAX : SIB_BATCH) : PEND_MAX },
   }
 })()
 GAME.background = background
@@ -24238,10 +24241,10 @@ function* compileObjects(root, cam = camera, target = scene, setup = null, lit =
       if (ownWalk) target.traverseVisible = walk; else delete target.traverseVisible
       undo()
     }
-    const maxBatch = background.yielding ? 1 : startingGame ? 4 : 3
+    const maxBatch = background.yielding ? (background.strict ? 1 : 3) : startingGame ? 4 : 3
     if (made && !softGL() && made >= maxBatch || realNow() - t0 > 2.5) {
       if (pend) { pend.push(...batch); if (pend.length >= background.pendCap) yield Promise.all(pend.splice(0)); else yield } else if (batch.length) yield Promise.all(batch)
-      if (made && !startingGame && (background.frames(1)[0]?.ms || 0) >= QUIET_FRAME_MS) yield* quietFrames()
+      if (made && !startingGame && (background.strict || !background.yielding) && (background.frames(1)[0]?.ms || 0) >= QUIET_FRAME_MS) yield* quietFrames()
       batch = []; made = 0; heavy = false; t0 = realNow()
     }
   }
@@ -37728,11 +37731,8 @@ const gateList = [], gateSeen = new WeakMap()
 const gateOk = (m, o) => {
   const mm = Array.isArray(m) ? m[0] : m
   if (mm?.isMeshDepthMaterial || mm?.isMeshDistanceMaterial || mm?.userData?.geoWarm) return true
-  if (!o || o.isSkinnedMesh) return false
-  if (o.isSprite || o.isPoints) return true
-  for (let p = o.parent; p; p = p.parent) if (p === objGroup || p === pickGroup || p === tracerGroup || p === avatarGroup) return true
-  for (let p = o, i = 0; p && i < 5; p = p.parent, i++) if (p.userData?.cell || /^(city ground first|interiors|plane:towers|faust_neck|rain|parked stand-ins|destruction-|hydrant-|gore-|street life|monorail)/.test(p.name)) return true
-  return false
+  if (gateLive) return true
+  return !!o && !o.isSkinnedMesh
 }
 const gateName = (m, o) => [(Array.isArray(m) ? m[0] : m)?.type, (Array.isArray(m) ? m[0] : m)?.name, o?.type, o?.name, o?.parent?.name, o?.isInstancedMesh ? 'inst' : '', o?.isSkinnedMesh ? 'skin' : ''].join(':')
 function* quietFrames() {
@@ -37820,6 +37820,7 @@ function initGraphicsLifecycle() {
         const now = realNow()
         let g = gateSeen.get(program)
         if (!g) { g = { t0: now, f0: renderer.info.render.frame, f1: 0, skips: 0, ms: 0, late: false, who: gateName(gateMat, gateObj) }; gateSeen.set(program, g); if (gateList.length < 400) gateList.push(g) }
+        if (phase === 'playing' && !g.play) { g.play = true; g.t0 = now }
         if (phase !== 'playing' && !compileSignal.broken || now - g.t0 < (compileSignal.broken ? PROGRAM_WAIT_MS : PROGRAM_WAIT_MAX_MS)) { g.skips++; g.f1 = renderer.info.render.frame; g.ms = now - g.t0; gateHits++; throw PROGRAM_WAIT }
         g.late = true
       }
@@ -37982,7 +37983,7 @@ function buildWorld() {
   scene.onBeforeRender = (r, s, cam) => { cullView(cam); inkSweep(s) }
   const render = rawRender = renderer.render.bind(renderer)
   for (const k of ['intersectsObject', 'intersectsSprite']) { const f = THREE.Frustum.prototype[k]; THREE.Frustum.prototype[k] = function (o) { gpuView.who = o; return f.call(this, o) } }
-  if (renderer.renderBufferDirect) { const rbd = renderer.renderBufferDirect; renderer.renderBufferDirect = function (c, s, g, m, o, gr) { gpuView.who = o; if (s === scene || s === faustState?.skyScene) inkTouch(s, m, o); programGate = gateOff ? false : compileDrawing || gateLive ? phase === 'playing' : true; gateMat = m; gateObj = o; try { return rbd.call(this, c, s, g, m, o, gr) } catch (e) { if (e === PROGRAM_WAIT) return; throw e } finally { programGate = false } } }
+  if (renderer.renderBufferDirect) { const rbd = renderer.renderBufferDirect; renderer.renderBufferDirect = function (c, s, g, m, o, gr) { gpuView.who = o; if (s === scene || s === faustState?.skyScene) inkTouch(s, m, o); programGate = !gateOff; gateMat = m; gateObj = o; try { return rbd.call(this, c, s, g, m, o, gr) } catch (e) { if (e === PROGRAM_WAIT) return; throw e } finally { programGate = false } } }
   renderer.render = (s, cam) => {
     if (renderer.getContext().isContextLost()) { graphicsLost(); return }
     if (graphics.state === 'lost') return
@@ -50661,8 +50662,9 @@ let peerAt = -Infinity, sibAt = -Infinity, peerSentAt = 0, peerChan = null
 try { peerChan = new BroadcastChannel('maniak.play'); peerChan.onmessage = e => { const d = e.data; if (d && typeof d === 'object') { if (d.k === 'lease' || d.k === 'free') { background.lease(d); return } sibAt = performance.now(); if (d.play) peerAt = sibAt } else peerAt = performance.now() } } catch (e) { peerChan = null }
 function peerTick() {
   const t = performance.now()
-  if (peerChan && t - peerSentAt >= PEER.ms) { peerSentAt = t; try { peerChan.postMessage({ k: 'tab', id: PEER.id, play: (document.hasFocus() || PEER.force) && phase === 'playing' }) } catch (e) { peerChan = null } }
+  if (peerChan && t - peerSentAt >= PEER.ms) { peerSentAt = t; try { peerChan.postMessage({ k: 'tab', id: PEER.id, play: (document.hasFocus() && !autoRun || PEER.force) && phase === 'playing' }) } catch (e) { peerChan = null } }
 }
+function peerStrict() { return performance.now() - peerAt < PEER.hold }
 function peerPlaying() { const t = performance.now(); return !PEER.noYield && (PEER.away || !document.hasFocus()) && (t - peerAt < PEER.hold || t - sibAt < PEER.hold) }
 const idleHeld = new Set()
 for (const k of ['keydown', 'keyup', 'pointerdown', 'pointerup', 'pointermove', 'wheel', 'touchstart', 'touchend']) addEventListener(k, e => {
