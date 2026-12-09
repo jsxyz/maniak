@@ -120,13 +120,15 @@
     background:rgba(18,19,24,.9);border:1px solid rgba(236,233,226,.20);color:var(--dim);font-size:12px}
   #jittip span{flex:1}
   #jittip button{padding:4px 8px;font-size:12px;min-height:0}
-  body.starting::after{content:attr(data-loading);position:fixed;inset:0;display:flex;align-items:center;justify-content:center;
-    padding:calc(20px + var(--safe-t)) calc(28px + var(--safe-r)) calc(88px + var(--safe-b)) calc(28px + var(--safe-l));
-    text-align:center;z-index:1000;background:radial-gradient(ellipse at 50% 42%,#15171d 0%,#07080b 74%);color:var(--paper);
-    font:400 clamp(16px,4.4vmin,24px)/1.35 var(--ui-disp);letter-spacing:.05em;text-transform:uppercase}
-  body.starting::before{content:'';position:fixed;left:calc(50% - 15px);top:calc(50% + 28px);width:30px;height:30px;
-    border:3px solid rgba(236,233,226,.16);border-top-color:var(--paper);border-radius:50%;animation:loading-spin .75s linear infinite;z-index:1001}
-  @keyframes loading-spin{to{transform:rotate(360deg)}}
+  #loading{display:none;position:fixed;inset:0;z-index:1000;align-items:center;justify-content:center;
+    padding:calc(20px + var(--safe-t)) calc(28px + var(--safe-r)) calc(20px + var(--safe-b)) calc(28px + var(--safe-l));
+    background:radial-gradient(ellipse at 50% 42%,#15171d 0%,#07080b 74%);color:var(--paper)}
+  body.starting #loading{display:flex}
+  #load-box{width:min(360px,100%);text-align:center}
+  #load-title{font:400 clamp(18px,4.4vmin,24px)/1.2 var(--ui-disp);letter-spacing:.05em;text-transform:uppercase}
+  #load-bar{height:4px;margin:14px 0 9px;overflow:hidden;background:rgba(236,233,226,.14)}
+  #load-fill{height:100%;background:var(--crimson);transform-origin:0 50%;transform:scaleX(0);transition:transform .15s linear}
+  #load-count{min-height:1.4em;font:400 14px/1.4 var(--ui-mono);color:#c3c6cd;font-variant-numeric:tabular-nums}
   .err{color:var(--crimson)}.ok{color:#a8b87c}
 
   .cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(100px,1fr));gap:8px}
@@ -747,6 +749,7 @@
   #graphics-reload{display:block;margin:10px auto 0}
 </style>
 
+<div id="loading"><div id="load-box"><div id="load-title"></div><div id="load-bar" role="progressbar" aria-valuemin="0" aria-valuemax="100"><div id="load-fill"></div></div><div id="load-count"></div></div></div>
 <div id="ui" data-mode="host"><div id="panel">
   <h1 aria-label="The MANIAK"><span class="ttl"><span class="the">The</span> <span class="mk">MANIAK</span></span></h1>
   <div id="evtitle"></div>
@@ -1250,7 +1253,10 @@ const TEXT = {
   shellShot: 'was shelled by Faust',
   death: '§f{victim} §7{how}',
   enemyTag: 'enemy',
-  loading: { build: 'Building Faustland…', view: 'Preparing the view…', streets: 'Bringing the streets to life…', compile: 'Compiling shaders…', start: 'Starting…' },
+  loading: { build: 'Building Faustland…', view: 'Preparing the view…', streets: 'Bringing the streets to life…', compile: 'Compiling shaders…', start: 'Starting…',
+    steps: { connect: 'Connecting to the room', layout: 'Building Faustland', statics: 'Building Faustland', objects: 'Building Faustland', blocks: 'Building Faustland',
+      floors: 'Mapping the streets', chars: 'Preparing the characters', textures: 'Loading textures', streets: 'Bringing the streets to life', link: 'Starting the simulation', enter: 'Entering Faustland' },
+    n: { blocks: '{n} / {m} blocks', floors: '{n} / {m}', rigs: '{n} / {m} characters', secs: '{n} s' } },
   joined: '§e{name} §7joined',
   left: '§e{name} §7left',
   kicked: '§e{name} §7was kicked',
@@ -24293,6 +24299,7 @@ const background = (() => {
     },
     cancel(key) { const j = jobs.get(key); if (j) finish(j, false) },
     mark(text) { if (current) current.phase = text },
+    phase(key) { const j = jobs.get(key); return j ? j.phase || '' : null },
     over(ms) { return !!current && realNow() - current.stepAt > ms },
     wake: schedule,
     noteProgram(name) { if (open.programs.length < 40) open.programs.push(name) },
@@ -24383,8 +24390,69 @@ let worldPreparing = false, startingGame = false, worldPreparation = Promise.res
 const landingBusy = () => worldPreparing && phase === 'menu'
 function loadingText(text) {
   document.body.dataset.loading = text
-  const label = el('#loading-message'); if (label) label.textContent = text
+  if (!loadUI.timer && !serving && document.body.classList.contains('starting')) loadStart()
 }
+const LOAD_PLANS = {
+  sim: [['layout', 1], ['statics', 0.5], ['objects', 0.5], ['blocks', 5], ['floors', 1], ['chars', 20], ['textures', 3], ['link', 1], ['enter', 4]],
+  host: [['layout', 1], ['statics', 0.5], ['objects', 0.5], ['blocks', 5], ['floors', 1], ['chars', 20], ['textures', 3], ['streets', 2], ['chars', 2], ['textures', 1], ['enter', 4]],
+  join: [['connect', 2], ['layout', 1], ['statics', 0.5], ['objects', 0.5], ['blocks', 5], ['floors', 1], ['chars', 20], ['textures', 3], ['enter', 4]] }
+const LOAD_WAIT_MS = 15000
+const loadUI = { timer: 0, t0: 0, kind: '', mode: '', at: -1, frac: 0, play: 0, wait: 0, gh: -1, calm: 0, end: 0, key: '', log: [] }
+const loadStepOf = p => !p ? '' : p === 'level compile' ? 'layout' : p === 'level statics' ? 'statics' : p === 'level objects' ? 'objects' : p === 'level world' ? 'blocks'
+  : p === 'floors' ? 'floors' : p === 'menu upload' ? 'textures' : /^(compile draw|look|open)$/.test(p) ? 'enter' : p === 'characters' || /^warm \w+ skinned |^compile /.test(p) ? 'chars'
+  : /^(match|bots|hostIn|avatar|pose|props|draw0|effects)$/.test(p) ? 'streets' : ''
+function loadBlocks() {
+  if (!LV.faust || !faustState || !LV.grow) return null
+  const me = isHost ? players.get(0) : predicted, keys = faustRange([me ? [me.x, me.z] : [0, 144]], 1)
+  let n = 0
+  for (const k of keys) if (faustState.chunks.get(k)?.visual) n++
+  return [n, keys.size]
+}
+const loadN = (k, n, m = 0) => TEXT.loading.n[k].replace('{n}', (n | 0).toLocaleString()).replace('{m}', (m | 0).toLocaleString())
+function loadSet(sel, v) { const e = el(sel); if (e && e.textContent !== v) e.textContent = v }
+function loadStart() {
+  Object.assign(loadUI, { t0: realNow(), mode: '', at: -1, frac: 0, play: 0, wait: 0, gh: -1, calm: 0, end: 0, key: '', log: [] })
+  loadUI.timer = setInterval(loadTick, 150)
+  loadTick()
+}
+function loadTick() {
+  const L = loadUI, B = document.body, t = realNow()
+  if (serving || !B.classList.contains('starting')) { clearInterval(L.timer); L.timer = 0; L.kind = ''; L.mode = ''; return }
+  const mode = simWorker || simBusy ? 'sim' : isHost ? 'host' : L.kind === 'sim' || L.kind === 'host' ? L.kind : 'join'
+  if (L.end) { if (t - L.end >= 150) B.classList.remove('starting'); return }
+  if (mode === 'join' && !startingGame && (phase === 'ended' || phase === 'connecting' && el('#status')?.classList.contains('err'))) return void B.classList.remove('starting')
+  const ready = !startingGame && phase === 'playing' && (isHost || haveT)
+  if (startingGame) Object.assign(L, { play: 0, wait: 0, calm: 0 })
+  else if (ready) L.play ||= t
+  else if (phase === 'playing') L.wait ||= t
+  if (mode !== L.mode) Object.assign(L, { mode, at: -1 })
+  const plan = LOAD_PLANS[mode]
+  let p = ''
+  for (const k of ['guest-level', 'host-level', 'host-start', 'world']) { p = background.phase(k) || ''; if (loadStepOf(p)) break }
+  let step = mode === 'join' && phase === 'connecting' ? 'connect' : loadStepOf(p)
+  if (mode === 'sim' && !step && !worldPreparing && !guestLoading) step = simInfo?.open ? 'enter' : 'link'
+  if (ready) step = 'enter'
+  if (step) for (let i = Math.max(L.at, 0); i < plan.length; i++) if (plan[i][0] === step) { L.at = i; break }
+  const cur = plan[Math.max(L.at, 0)][0]
+  let inner = 0, count = ''
+  if (cur === 'floors' && floors.boxes === BOXES && BOXES.length > 128) { inner = floors.n / BOXES.length; count = loadN('floors', floors.n, BOXES.length) }
+  else if (cur === 'blocks') { const b = loadBlocks(); if (b?.[1]) { inner = b[0] / b[1]; count = loadN('blocks', b[0], b[1]) } }
+  else if (cur === 'chars' && modelDiag.rigs.size) { const n = [...modelDiag.rigs.values()].filter(v => v !== 'fetching' && v !== 'building').length; inner = n / modelDiag.rigs.size; count = loadN('rigs', n, modelDiag.rigs.size) }
+  if (ready) { L.calm = gateHits === L.gh ? L.calm + 1 : 0; L.gh = gateHits; inner = L.calm / 2 }
+  if (ready && (L.calm >= 2 || t - L.play > LOAD_WAIT_MS) || !ready && L.wait && t - L.wait > LOAD_WAIT_MS) { inner = 1; L.end = t }
+  let sum = 0, done = 0
+  for (let i = 0; i < plan.length; i++) { sum += plan[i][1]; if (i < L.at) done += plan[i][1] }
+  L.frac = L.end ? 1 : Math.max(L.frac, (done + plan[Math.max(L.at, 0)][1] * Math.min(inner, 1)) / sum)
+  const key = mode + ' ' + cur + ' ' + p
+  if (key !== L.key) { L.key = key; if (L.log.length < 300) L.log.push([Math.round(t - L.t0), mode, cur, p, Math.round(L.frac * 1000) / 10]) }
+  loadSet('#load-title', TEXT.loading.steps[cur])
+  loadSet('#load-count', [count, loadN('secs', (t - L.t0) / 1000)].filter(Boolean).join(' · '))
+  const fill = el('#load-fill'), bar = el('#load-bar'), pct = String(Math.floor(L.frac * 100))
+  if (fill) fill.style.transform = 'scaleX(' + L.frac.toFixed(3) + ')'
+  if (bar && bar.getAttribute('aria-valuenow') !== pct) bar.setAttribute('aria-valuenow', pct)
+}
+const loadReport = () => ({ on: !!loadUI.timer, mode: loadUI.mode, frac: Math.round(loadUI.frac * 1000) / 10, ms: loadUI.t0 ? Math.round(realNow() - loadUI.t0) : 0,
+  title: el('#load-title')?.textContent || '', count: el('#load-count')?.textContent || '', log: loadUI.log.map(r => r.slice()) })
 function* sceneNodes(root) {
   const out = [], stack = root ? [root] : []
   let t0 = realNow(), n = 0
@@ -24505,7 +24573,7 @@ function prepareLanding(seed) {
   worldPreparing = true
   const ownSeed = landingSeed
   worldPreparation = background.run('world', function* () {
-    try { yield* loadLevelSteps(0, { seed: ownSeed }); background.mark('floors'); yield* floorsSteps(); yield* warmSceneSteps('plain'); yield* menuPreUpload(); yield* menuHoldSteps(); landingReady = levelGen ? levelGen.seed + '/' + levelGen.size : '' }
+    try { yield* loadLevelSteps(0, { seed: ownSeed }); background.mark('floors'); yield* floorsSteps(); yield* skinWarmSteps('plain'); yield* menuPreUpload(); yield* menuHoldSteps(); landingReady = levelGen ? levelGen.seed + '/' + levelGen.size : '' }
     finally { worldPreparing = false }
   }, { priority: 1 }).then(ok => { if (ok && phase === 'menu') applyLook(); return ok }).catch(e => { frameFailed('world preparation', e); return false })
   return worldPreparation
@@ -34584,18 +34652,25 @@ function* compileStep() {
   try {
   loadingText(TEXT.loading.compile)
   try { if (!rainState.group) rainBuild(); if (rainState.group.parent !== scene) scene.add(rainState.group); rainState.group.visible = false } catch (e) { frameFailed('rain warm', e) }
-  background.mark('compile plain'); yield* warmSceneSteps('plain')
-  if (activeLook !== 'plain') { next(LOOKS[activeLook]?.label || activeLook); background.mark('compile ' + activeLook); yield* warmSceneSteps(activeLook) }
-  if (settings.look !== activeLook) {
-    next(LOOKS[settings.look]?.label || settings.look); background.mark('compile ' + settings.look)
-    yield (lookPending?.promise || requestLook(settings.look)).catch(e => frameFailed('look preparation', e))
-  }
+  background.mark('compile plain'); yield* skinWarmSteps('plain')
+  if (activeLook && activeLook !== 'plain') { next(LOOKS[activeLook]?.label || activeLook); background.mark('compile ' + activeLook); yield* skinWarmSteps(activeLook) }
+  yield* menuPreUpload()
   next('first frame'); background.mark('compile draw')
   compileDrawing = true
   try { if (!serving && (isHost ? players.has(0) : !!predicted)) draw(0, now()); renderer.render(scene, camera) } catch (e) { frameFailed('compile draw', e) } finally { compileDrawing = false }
   yield 'frame'
   next('done')
   } finally { clearInterval(ticker) }
+}
+function* skinWarmSteps(name) {
+  if (renderHeadless || !renderer || !camera || !scene.fog) return
+  background.mark('characters')
+  if (modelDiag.ownDone) yield Promise.race([modelDiag.ownDone, new Promise(r => setTimeout(r, 20000))])
+  while (background.pending.some(k => k.startsWith('rig-warm:') || k.startsWith('rig:'))) yield 'frame'
+  const skin = new Set()
+  for (const root of [scene, rigWarmProbe(), ...(periodFleet?.warmRoots || []), ...(boatFleet?.warmRoots || []), ...(weaponKit?.warmRoots || []), chainAssets().warm, ...(mcWarmProbes || []), slBabyWarmProbe || slBabyKit?.pool?.[0]?.o].filter(Boolean))
+    for (const o of yield* sceneNodes(root)) if (o.isSkinnedMesh) skin.add(o)
+  if (skin.size) yield* warmSceneSteps(name, [{ name: 'skinned', userData: {}, children: [...skin] }])
 }
 function lookVisibleRoots() {
   const vis = []
@@ -49695,7 +49770,7 @@ function setLevel(i, gen) {
   }, { priority: 3, valid: () => isHost && phase !== 'menu' })
   return job.catch(e => { frameFailed('seed switch', e); return false }).finally(() => {
     if (hostLoading !== job) return
-    hostLoading = null; startingGame = false; document.body.classList.remove('starting')
+    hostLoading = null; startingGame = false; if (!loadUI.timer) document.body.classList.remove('starting')
   })
 }
 
@@ -50773,6 +50848,7 @@ Object.defineProperty(globalThis, 'gameHooks', { value: Object.freeze({
   look: name => GAME.look.set(name),
   shaderCheck,
   compileTimes: () => compileTimes,
+  loading: loadReport,
   gateHits: () => gateHits,
   gateLog: () => gateList.map(g => ({ who: g.who, at: Math.round(g.t0), frames: g.f1 - g.f0 + 1, skips: g.skips, ms: Math.round(g.ms), late: g.late })),
   failures: failuresReport,
@@ -51669,7 +51745,7 @@ function startHost() {
     background.stats.lateCount = 0; background.stats.late.length = 0
     el('#stage-menu').style.display = 'none'; el('#stage-host').style.display = ''
     setStatus('Waiting for players…'); openHostPeer(0)
-    startingGame = false; document.body.classList.remove('starting')
+    startingGame = false; if (!loadUI.timer) document.body.classList.remove('starting')
     if (!serving) { connected = true; beginPlay(); lookNote(lookPending) }
     if (simRestore) simRestored()
   }, { priority: 3, valid: () => phase === 'connecting' }).then(ok => {
@@ -52191,7 +52267,7 @@ function guestLoad(lv, gen) {
   }, { priority: 3, valid: () => !isHost && phase === 'playing' })
   job.catch(e => frameFailed('guest level', e)).finally(() => {
     if (guestLoading !== job) return
-    guestLoading = null; startingGame = false; document.body.classList.remove('starting')
+    guestLoading = null; startingGame = false; if (!loadUI.timer) document.body.classList.remove('starting')
     try { sendHost({ k: 'ready' }) } catch (e) { failCount('readySend:swallow1') }
     if (levelGen?.seed !== gen?.seed || levelId !== lv) { levelSwitchAt = -Infinity; levelGen = null }
   })
@@ -52760,7 +52836,7 @@ function beginPlay() {
   phase = 'playing'
   if (rejoinTry) { rejoinStop(); show('endmodal') }
   if (!isHost) setStatus('')
-  if (!startingGame) document.body.classList.remove('starting')
+  if (!startingGame && !loadUI.timer) document.body.classList.remove('starting')
   played = true; jitTip()
   lastRecvAt = now()
   kickedBy = null; droppedWhy = null
@@ -79976,12 +80052,13 @@ function wireMenu() {
   const go = fn => () => {
     nameNow()
     startLog = { t0: now(), marks: [], frames: [], progs: renderer?.info.programs.length }
+    if (!loadUI.timer) loadUI.kind = fn === startSimHost ? 'sim' : fn === startHost || fn === startServer ? 'host' : 'join'
     document.body.classList.add('starting'); loadingText(TEXT.loading.start)
     let begun = false
     const begin = () => {
       if (begun) return
       begun = true
-      if (fn !== startHost && fn !== startSimHost) document.body.classList.remove('starting')
+      if (fn === startServer) document.body.classList.remove('starting')
       markStart('work')
       withLib(LIBS.peer, fn, e => { startingGame = false; document.body.classList.remove('starting'); setStatus(e.message, 'err') })
       GAME.audio.apply()
@@ -80017,6 +80094,7 @@ function wireMenu() {
   el('#join-btn').onclick = go(() => {
     const v = el('#join-code').value
     if (v.trim()) startJoin(v)
+    if (phase !== 'connecting') document.body.classList.remove('starting')
   })
   const scanBtn = el('#join-scan')
   if (navigator.mediaDevices && navigator.mediaDevices.getUserMedia) scanBtn.onclick = openScan
