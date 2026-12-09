@@ -50984,7 +50984,7 @@ const inQ = new Map()
 const inqFloor = new Map()
 let inqAt = 0
 let lagOwed = 0, lagGive = 0, lagNow = 0, lagSlow = 0, heldN = 0, heldInp = null, stallN = 0, stallAt = 0, stallGiven = 0, idleN = 0, idleAt = 0, gapUsual = 0, snapSeen = null
-const inAck = new Map(), holdN = new Map(), holdSent = new Map(), restSent = new Map()
+const inAck = new Map(), holdN = new Map(), holdSent = new Map(), restSent = new Map(), inSeenAt = new Map(), HOLD_MAX_MS = 250
 const players = new Map()
 const roster = new Map()
 let nextId = 1
@@ -51486,7 +51486,7 @@ function openHostPeer(attempt) {
       if (players.has(id)) { clearSeat(players.get(id)); chainClear(players.get(id)); detachBody(players.get(id)) }
       players.delete(id); roster.delete(id); GAME.lifecycle.left(id); inputs.delete(id); pkSent.delete(id); tierSent.delete(id); objSent.delete(id); trafficSeen.delete(id)
       inputSeq.delete(id); lastChatSeq.delete(id); lastChatAt.delete(id); lastSeen.delete(id); nickForget(id)
-      inQ.delete(id); inAck.delete(id); holdN.delete(id); holdSent.delete(id); restSent.delete(id)
+      inQ.delete(id); inAck.delete(id); holdN.delete(id); holdSent.delete(id); restSent.delete(id); inSeenAt.delete(id)
       if (p) churnSay(p.name, 'left')
       if (gone) hookEmit('player.leave', gone)
       dropAvatar(id)
@@ -51763,7 +51763,7 @@ const HOST_MSGS = {
     roster.set(id, { cid, name })
     GAME.rows.joined(players.get(id), cid)
     inputs.set(id, { f: 0, r: 0, j: false, fire: false, yaw: 0, pitch: 0 })
-    inQ.set(id, []); inAck.set(id, 0); holdN.set(id, 0); holdSent.delete(id); restSent.delete(id); propHits.delete(id)
+    inQ.set(id, []); inAck.set(id, 0); holdN.set(id, 0); holdSent.delete(id); restSent.delete(id); inSeenAt.delete(id); propHits.delete(id)
     churnSay(name, 'joined')
     pushRoster()
     if (isleWire) { const cn = conns.get(id); if (cn?.open) cn.send({ k: 'isle', ...isleWire }) }
@@ -52376,7 +52376,7 @@ function clearSession() {
   conns.clear(); joining.clear(); refusing.clear()
   for (const c of closing) { try { c.close() } catch (e) { failN[113]++ } }
   conns.clear(); inputs.clear(); inputSeq.clear(); lastChatSeq.clear(); lastChatAt.clear()
-  inQ.clear(); inAck.clear(); holdN.clear(); holdSent.clear(); restSent.clear()
+  inQ.clear(); inAck.clear(); holdN.clear(); holdSent.clear(); restSent.clear(); inSeenAt.clear()
   for (const c of players.values()) moveReset(c)
   if (predicted) moveReset(predicted)
   players.clear(); roster.clear()
@@ -73636,18 +73636,24 @@ let ticksRun = 0, tickRate = 0, snapsOut = 0, snapOutRate = 0, bytesUpAll = 0, b
 
 const IDLE_INPUT = INPUT_SCHEMA.empty()
 
+function heldInput(id) {
+  holdN.set(id, (holdN.get(id) || 0) + 1)
+  const h = inputs.get(id) || IDLE_INPUT, at = inSeenAt.get(id)
+  if (at === undefined || tickAt - at <= HOLD_MAX_MS || h.released) return h
+  const r = { ...h, f: 0, r: 0, sprint: false, fire: false, alt: false, sh: false, sw: false, use: false, dis: false, pipe: false, car: false, released: true }
+  inputs.set(id, r)
+  return r
+}
 function takeInput(id) {
   const q = inQ.get(id)
   if (!q) return inputs.get(id) || IDLE_INPUT
   if (conns.get(id)?.local) while (q.length > 1 && q[0].s === (inAck.get(id) || 0) + 1 && INPUT_SCHEMA.alike(q[0], q[1])) inAck.set(id, q.shift().s)
-  if (q.length && q[0].s !== (inAck.get(id) || 0) + 1 && q.length < MAX_INQ) {
-    holdN.set(id, (holdN.get(id) || 0) + 1)
-    return inputs.get(id) || IDLE_INPUT
-  }
+  if (q.length && q[0].s !== (inAck.get(id) || 0) + 1 && q.length < MAX_INQ) return heldInput(id)
   let got = null
   if (q.length > MAX_INQ) holdN.set(id, (holdN.get(id) || 0) + 1)
   for (let n = 1 + (q.length > MAX_INQ ? 1 : 0); n > 0 && q.length; n--) got = q.shift()
-  if (!got) { holdN.set(id, (holdN.get(id) || 0) + 1); return inputs.get(id) || IDLE_INPUT }
+  if (!got) return heldInput(id)
+  inSeenAt.set(id, tickAt)
   inAck.set(id, got.s)
   inputs.set(id, got)
   return got
