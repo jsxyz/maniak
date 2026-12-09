@@ -40552,6 +40552,27 @@ function seatPose(a, R) {
   }
   sync()
 }
+function rigBlendStart(R, next, fade, w0) {
+  const seen = new Set(), list = [], outs = []
+  if (R.acts) for (const act of R.acts.values()) if (act) list.push(act)
+  if (R.gaitAct) for (const act of R.gaitAct) if (act) list.push(act)
+  if (R.base) list.push(R.base)
+  for (const act of list) {
+    if (act === next || seen.has(act)) continue
+    seen.add(act)
+    const w = act.getEffectiveWeight()
+    if (w > 0.001) outs.push([act, w])
+  }
+  R.blend = { age: 0, fade, ins: next, outs, w0: w0 || 0 }
+}
+function rigBlendApply(R, step) {
+  const B = R.blend; if (!B) return
+  B.age += step
+  const u = B.fade > 0 ? Math.min(1, B.age / B.fade) : 1, w0 = B.w0 || 0
+  B.ins.setEffectiveWeight(w0 + (1 - w0) * u)
+  for (const [act, w] of B.outs) act.setEffectiveWeight(w * (1 - u))
+  if (u >= 1) R.blend = null
+}
 function rigAnimate(a, want, dt, t) {
   const R = a.rig, M = R.M, K = M.clips, H = 2 * (a.spec.h + a.spec.r), hold = a.hold, v = a.v || 0
   holdTouch(a, t)
@@ -40658,17 +40679,21 @@ function rigAnimate(a, want, dt, t) {
   }
   if (next && R.name !== name) {
     const prev = R.base, gaits = [K.walk, K.run, K.sprint, K.crouchRun]
-    next.reset(); if (name === 'block_throw') next.time = BLOCK_THROW_LEAD
+    const blendW = next.isRunning() ? next.getEffectiveWeight() : 0
+    if (!(blendW > 0.001)) {
+      next.reset(); if (name === 'block_throw') next.time = BLOCK_THROW_LEAD
+      if (name === K.death && a.dying >= 0) next.time = launch ? 0 : LAUNCH.skip
+      if (K.recover && name === K.recover && R.name === K.stagger) next.time = next.getClip().duration * 0.22
+      else if (prev && gaits.includes(R.name) && gaits.includes(name)) next.time = prev.time / prev.getClip().duration * next.getClip().duration
+      else if (name === K.walk && R.name === RIG_GAIT && M.walkPlants) next.time = (R.gph + M.walkPlants[0]) % 1 * next.getClip().duration
+      else if (name === K.walk && R.name === K.idle && M.walkFrom) next.time = M.walkFrom * next.getClip().duration
+    }
     next.setLoop(once ? THREE.LoopOnce : THREE.LoopRepeat, Infinity)
-    if (name === K.death && a.dying >= 0) next.time = launch ? 0 : LAUNCH.skip
     next.clampWhenFinished = once
-    if (K.recover && name === K.recover && R.name === K.stagger) next.time = next.getClip().duration * 0.22
-    else if (prev && gaits.includes(R.name) && gaits.includes(name)) next.time = prev.time / prev.getClip().duration * next.getClip().duration
-    else if (name === K.walk && R.name === RIG_GAIT && M.walkPlants) next.time = (R.gph + M.walkPlants[0]) % 1 * next.getClip().duration
-    else if (name === K.walk && R.name === K.idle && M.walkFrom) next.time = M.walkFrom * next.getClip().duration
     next.play()
-    if (R.name === RIG_GAIT) { if (fade > 0) { next.fadeIn(fade); R.gaitFade = [R.gw || 0, 0, fade, 0] } else { R.gaitFade = null; R.gw = 0 } }
-    else if (prev && prev !== next) { if (fade > 0) next.crossFadeFrom(prev, fade, false); else prev.stop() }
+    const w0 = blendW > 0.001 ? blendW : 0
+    if (R.name === RIG_GAIT) { if (fade > 0) { rigBlendStart(R, next, fade, w0); R.gaitFade = [R.gw || 0, 0, fade, 0] } else { R.gaitFade = null; R.gw = 0 } }
+    else if (prev && prev !== next) { if (fade > 0) { rigBlendStart(R, next, fade, w0); R.gaitFade = null; R.gw = 0 } else { prev.stop(); next.setEffectiveWeight(1) } }
     R.base = next; R.name = name
   } else if (stag && R.base && a.struckAt !== undefined && a.struckAt !== R.stagHit && t - a.struckAt < 120) {
     R.stagHit = a.struckAt; R.base.time = 0.06
@@ -40677,6 +40702,7 @@ function rigAnimate(a, want, dt, t) {
   if (M.boxGuard && R.name === K.idle && R.base) { R.base.timeScale = 0; R.base.time = BOX_GUARD.at + BOX_GUARD.sway * Math.sin(t / 1000 * BOX_GUARD.rate) }
   const step = t < (a.holdTo || 0) ? 0 : dt
   if (M.gaitSet) rigGaitBlend(a, R, M, v, step, dt)
+  rigBlendApply(R, step)
   if (R.lod < 2 || R.frame % 2 === 0) R.mixer.update(R.lod < 2 ? step : step * 2)
   if (R.eyeFire) {
     const mix = a.dying >= 0 ? 0 : clamp(GAME.faustland?.eyesRed?.() ?? 0, 0, 1), rk = activeLook === 'realistic' ? 0.36 : 1
@@ -40962,7 +40988,7 @@ function rigGaitInto(R, fade) {
 function rigGaitBlend(a, R, M, v, step, dt) {
   const G = M.gaitSet, H = 2 * (a.spec.h + a.spec.r), on = R.name === RIG_GAIT, F = R.gaitFade, n = G.length
   if (F) { F[3] += dt; const u = Math.min(1, F[3] / F[2]); R.gw = F[0] + (F[1] - F[0]) * u; if (u >= 1) R.gaitFade = null } else R.gw = on ? 1 : 0
-  if (!on && !(R.gw > 0)) { if (R.gaitAct) { for (const x of R.gaitAct) x.stop(); R.gaitAct = null } R.gw = 0; return }
+  if (!on && !(R.gw > 0)) { if (R.gaitAct && !R.blend) { for (const x of R.gaitAct) x.stop(); R.gaitAct = null } R.gw = 0; return }
   R.gaitAct ||= G.map(g => { const x = rigAction(R, g.clip); x.reset(); x.setLoop(THREE.LoopRepeat, Infinity); x.timeScale = 0; x.play(); return x })
   const w = R.gaitW ||= G.map(() => 0), sp = G.map(g => g.pace * H)
   let i = 0; while (i < n - 2 && v > sp[i + 1]) i++
