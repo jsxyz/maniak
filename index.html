@@ -44458,6 +44458,7 @@ const goreEase = u => u < 0 ? 0 : u >= 1 ? 1 : 1 - (1 - u) * (1 - u)
 function goreFrame(t) {
   if (!goreHeadReg && typeof GORE_LIMBS !== 'undefined') { goreHeadReg = true; GORE_LIMBS.push({ bit: 16, bone: 'Head', hide: true, cap: 0.11 }) }
   if (!goreSt && !goreInit()) return
+  if (slMemBloodQ.length) slMemBloodTry()
   const st = goreSt, dt = Math.min(0.1, Math.max(0, (t - (st.t ?? t)) / 1000))
   st.t = t; st.t0 ??= t
   const T = (t - st.t0) / 1000
@@ -59801,15 +59802,84 @@ function slMemPlace(x, z, y) {
   const fy = y + 0.5, h = []
   let best = null
   for (let k = 0; k < 8; k++) { const a = k * Math.PI / 4, dx = Math.sin(a), dz = Math.cos(a), d = staticRay(x, fy, z, dx, 0, dz, SL_MEM.wall)
-    if (d < SL_MEM.wall && (!best || d < best[0])) best = [d, dx, dz] }
-  if (!best) return [x, z, 0]
+    if (d < SL_MEM.wall && (!best || d < best[0]) && !slMemRoad(x + dx * Math.max(0, d - SL_MEM.off), z + dz * Math.max(0, d - SL_MEM.off))) best = [d, dx, dz] }
+  if (!best) { const q = slMemRoad(x, z); if (!q) return [x, z, 0]
+    const nx = -q.uz, nz = q.ux, sd = (x - q.px) * nx + (z - q.pz) * nz < 0 ? -1 : 1, o = q.w / 2 + 1.2
+    return [q.px + nx * sd * o, q.pz + nz * sd * o, Math.atan2(-nx * sd, -nz * sd)] }
   const r = Math.max(0, best[0] - SL_MEM.off)
   return [x + best[1] * r, z + best[2] * r, Math.atan2(-best[1], -best[2])]
 }
 function slMemOk(ag) { return !!ag && !ag.carrier && !ag.venue && !ag.elev && ag.y === undefined && ag.prison === undefined && ![SL_K.stray, SL_K.cyclist, SL_K.pram].includes(ag.kind) }
 function slMemLive(id, t) { const L = slState?.byId.get(id); if (L) for (const r of L) if (r.kind === 16 && (t - r.t < slMemEnd(null, r) + 1000 || slHeldKeys.has(r.key))) return true; return false }
+const SL_SAVE = { v: 1, tileDead: 300, tileHurt: 128, worldDead: 600, worldHurt: 512, max: 2000 }
+let slMemLoading = false
+const slMemPend = [], slMemSeen = new Set()
+function slMemOld(r) { return (typeof slNow === 'function' ? slNow() : now()) - r.t > 5000 }
+const slMemBloodQ = []
+function slMemBlood(r, ag) {
+  const a = r.a
+  if (ag?.carrier || typeof GORE === 'undefined' || ![3, 4, 5, 6].every(i => Number.isFinite(a[i])) || slMemBloodQ.length >= SL_SAVE.worldDead) return
+  slMemBloodQ.push([a[3], a[4], a[5], a[6], (ag?.y || 0) + 2])
+}
+function slMemBloodTry() {
+  for (let i = slMemBloodQ.length - 1, n = 0; i >= 0 && n < 8; i--, n++) {
+    const [x0, z0, x1, z1, y] = slMemBloodQ[i]
+    if (staticRay(x1, y, z1, 0, -1, 0, y + 4) >= y + 4) continue
+    slMemBloodQ.splice(i, 1)
+    const L = Math.hypot(x1 - x0, z1 - z0)
+    GORE.pool(x1, y, z1, 0.8, 0)
+    if (L > 0.6) GORE.smear(x0, y, z0, x1 - x0, z1 - z0, Math.min(L, 4), 0.45)
+  }
+}
+function slMemRoad(x, z) { let q = null; try { q = typeof storyRoadAt === 'function' ? storyRoadAt(x, z) : null } catch (e) {} return q && q.d < q.w / 2 + 0.4 ? q : null }
+function slMemDirty(r) {
+  if (!isHost || slMemLoading || typeof dsPersist === 'undefined' || !dsPersist.key || !faustState) return
+  if (dsTilesOn()) { const [tx, tz] = dsTileOfPoint(r.x1 ?? r.x, r.z1 ?? r.z); dsTileAt(tx, tz).gen++ }
+  dsPersistLater()
+}
+function slSaveRecs(inTile) {
+  const st = slState; if (!st) return null
+  const t0 = performance.now(), T = tickAt || now(), dead = [], hurt = [], out = []
+  for (const r of st.rec.values()) {
+    if (r.kind === 11) { if (!slGone.has(r.key) && (!inTile || inTile(r.x1 ?? r.x, r.z1 ?? r.z))) dead.push(r) }
+    else if (r.kind === 16) { if (T - r.t < slMemEnd(null, r) && (!inTile || inTile(r.x1, r.z1))) hurt.push(r) }
+  }
+  dead.sort((a, b) => b.t - a.t); hurt.sort((a, b) => b.t - a.t)
+  const aged = r => { const a = r.a.slice(); a[2] = Math.max(0, Math.round(T - r.t)); return a }
+  for (const r of dead.slice(0, inTile ? SL_SAVE.tileDead : SL_SAVE.worldDead)) {
+    if (r.cause & 32) { const kr = (st.byId.get(r.id) || []).filter(q => q.kind === 1 && q.t <= r.t).at(-1); if (kr) out.push(aged(kr)) }
+    out.push(aged(r))
+    const gb = partsGoreOf(r.id); if (gb) out.push([12, r.id, Math.max(0, Math.round(T - r.t)), gb, 0])
+  }
+  for (const r of hurt.slice(0, inTile ? SL_SAVE.tileHurt : SL_SAVE.worldHurt)) { const ex = (st.byId.get(r.id) || []).find(q => q.kind === 4); if (ex) out.push(aged(ex)); out.push(aged(r)) }
+  st.stats.saveMs = (st.stats.saveMs || 0) + performance.now() - t0; st.stats.saves = (st.stats.saves || 0) + 1; st.stats.saveMax = Math.max(st.stats.saveMax || 0, performance.now() - t0)
+  return out.length ? { v: SL_SAVE.v, recs: out } : null
+}
+function slLoadRecs(sec) {
+  if (!isHost || !sec || sec.v !== SL_SAVE.v || !Array.isArray(sec.recs)) return 0
+  if (!slState) { slMemPend.push(sec); return 0 }
+  const st = slState, T = tickAt || now(), remap = new Map(), live = new Set()
+  let n = 0
+  slMemLoading = true
+  try {
+    for (const a of sec.recs.slice(0, SL_SAVE.max)) {
+      if (!Array.isArray(a) || a.length < 5 || a.length > 12 || !a.every(Number.isFinite) || ![1, 4, 11, 12, 16].includes(a[0])) continue
+      const sig = a[0] + ':' + a[1] + ':' + a[3] + ':' + a[4]; if (slMemSeen.has(sig)) continue; slMemSeen.add(sig)
+      let id = a[1]
+      if (id >= 0x200000 && id < 0x200000 + 4096) {
+        if (!remap.has(id)) { let k = 0, nid; do { nid = 0x200000 + (++st.exitN % 4096) } while (st.byId.has(nid) && ++k < 4096); remap.set(id, nid) }
+        id = remap.get(id)
+      } else if (live.has(id) || !remap.has(id) && st.byId.has(id)) { live.add(id); continue }
+      else remap.set(id, id)
+      const b = a.slice(); b[1] = id; b[2] = Math.round(T - Math.max(0, a[2]))
+      if (slAddRec(b)) n++
+    }
+  } finally { slMemLoading = false }
+  return n
+}
 function slMemMake(st, T) {
   if (!isHost) return
+  if (slMemPend.length) for (const sec of slMemPend.splice(0)) slLoadRecs(sec)
   const back = STREET.backS * 1000, H = st.hp
   for (const [id, L] of st.byId) {
     let q = null, mem = null, dead = false
@@ -59901,7 +59971,7 @@ function slAddRec(a, local) {
   if (r.kind === 10) { r.x1 = a[5]; r.z1 = a[6]; r.hold = a[7] || 0 }
   if (r.kind === 11) { r.x1 = a[5]; r.z1 = a[6]; r.cause = a[7]; r.gun = a[8]
     let ag = null; try { ag = partsAgent(r.id) } catch (e) { failN[133]++ }
-    for (const f of slDeathFns) try { f(r, ag) } catch (e) { failN[134]++ } }
+    if (slMemLoading || slMemOld(r)) try { slMemBlood(r, ag) } catch (e) { failN[134]++ } else for (const f of slDeathFns) try { f(r, ag) } catch (e) { failN[134]++ } }
   if (r.kind === 13) { r.x1 = a[5]; r.z1 = a[6]; r.yaw = a[7]; for (const f of slBirdFns) try { f(r) } catch (e) { failN[135]++ } }
   if (r.kind === 15) { r.x1 = a[5]; r.z1 = a[6]; r.yaw = a[7]; r.hold = a[8] }
   if (r.kind === 16) { r.x1 = a[5]; r.z1 = a[6]; r.yaw = a[7]; r.rest = a[8]; r.hp = a[9] }
@@ -59912,6 +59982,7 @@ function slAddRec(a, local) {
   else st.panics.push(r)
   if (!local) st.out.push({ r, n: 0 })
   st.stats.records = st.rec.size
+  if ((r.kind === 11 || r.kind === 16) && !local) slMemDirty(r)
   return r
 }
 function slPrune(t) {
@@ -65261,14 +65332,15 @@ function dsSaveDoc() {
   for (const [chunk, ch] of st.chunks) dsPackChunk(chunk, ch, kinds)
   const kept = [dsPersist.kept, ...[...dsPersist.tiles.values()].map(t => t.kept)]
   for (const K of kept) for (const [kind, chunks] of Object.entries(K || {})) kinds[kind] = { ...chunks, ...kinds[kind] || {} }
-  return { maniak: 'world', v: DS_SAVE.v, seed: F.seed, size: F.S, plan: dsPlanVersion(), saved: new Date().toISOString(), state: { ...dsStateOthers(), destruction: { v: 1, kinds } } }
+  return { maniak: 'world', v: DS_SAVE.v, seed: F.seed, size: F.S, plan: dsPlanVersion(), saved: new Date().toISOString(), state: { ...dsStateOthers(), destruction: { v: 1, kinds }, ...(p => p ? { people: p } : {})(slSaveRecs(null)) } }
 }
 function dsTileDoc(t) {
   const st = dsState, F = faustState, kinds = {}
   for (const [chunk, ch] of st.chunks) { const [tx, tz] = dsTileOfChunk(chunk); if (tx === t.tx && tz === t.tz) dsPackChunk(chunk, ch, kinds) }
   for (const [kind, chunks] of Object.entries(t.kept)) kinds[kind] = { ...chunks, ...kinds[kind] || {} }
-  return { maniak: 'world-tile', v: 1, seed: F.seed, size: F.S, plan: dsPlanVersion(), tile: [t.tx, t.tz], saved: new Date().toISOString(), state: { destruction: { v: 1, kinds } } }
+  return { maniak: 'world-tile', v: 1, seed: F.seed, size: F.S, plan: dsPlanVersion(), tile: [t.tx, t.tz], saved: new Date().toISOString(), state: { destruction: { v: 1, kinds }, ...slTilePeople(t) } }
 }
+function slTilePeople(t) { const p = slSaveRecs((x, z) => { const [a, b] = dsTileOfPoint(x, z); return a === t.tx && b === t.tz }); return p ? { people: p } : {} }
 function dsManifestDoc(state = dsStateOthers()) {
   const F = faustState
   return { maniak: 'world', v: 2, seed: F.seed, size: F.S, plan: dsPlanVersion(), tile: DS_SAVE.tileCells * 96, tiles: [...dsPersist.listed].map(k => k.split(' ').map(Number)).sort((a, b) => a[0] - b[0] || a[1] - b[1]),
@@ -65281,8 +65353,8 @@ function dsLoadDoc(doc) {
   if (!F || !dsCheck()) return 'there is no city to load it into'
   if (doc.seed >>> 0 !== F.seed || doc.size !== F.S) return 'it is for city seed ' + (doc.seed >>> 0) + ' (size ' + doc.size + '), and this city is seed ' + F.seed + ' (size ' + F.S + ')'
   if (doc.plan !== dsPlanVersion()) return 'it is for this city as it was planned before (plan ' + doc.plan + '; it is plan ' + dsPlanVersion() + ' now)'
-  const { destruction, ...others } = doc.state && typeof doc.state === 'object' ? doc.state : {}
-  let n = dsOthersLoad(others)
+  const { destruction, people, ...others } = doc.state && typeof doc.state === 'object' ? doc.state : {}
+  let n = dsOthersLoad(others) + slLoadRecs(people)
   if (destruction?.v === 1 && destruction.kinds && typeof destruction.kinds === 'object') for (const [kind, chunks] of Object.entries(destruction.kinds)) {
     if (!chunks || typeof chunks !== 'object') continue
     if (dsTilesOn()) {
@@ -65330,7 +65402,7 @@ function dsTileLoad(t, doc) {
     const mine = Object.fromEntries(Object.entries(chunks).filter(([c]) => { const [tx, tz] = dsTileOfChunk(+c); return tx === t.tx && tz === t.tz }))
     n += dsKindIn(+kind, mine, t)
   }
-  return n
+  return n + slLoadRecs(doc.state?.people)
 }
 const dsCraterOn = () => typeof craters !== 'undefined' && typeof buildCrater === 'function' && !!GAME.crater?.spec?.()
 const dsCratersSave = () => dsCraterOn() && craters.length ? { v: 1, list: craters.map(e => e.slice()) } : null
