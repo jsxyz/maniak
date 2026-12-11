@@ -49781,12 +49781,12 @@ let sysTap = null, commandContext = null
 const systemKind = kind => kind === 'a' ? commandContext ? commandContext.kind === 'c' ? 'c' : 'b' : 'a' : kind === 'c' ? 'c' : 'b'
 function sysMsg(raw, kind = 'b', reply = null) {
   let text = String(raw)
-  if (sysTap) sysTap.push(text)
-  else if (SIM_WORKER && reply?.to) postMessage(['say', reply.to, text])
   if (reply && kind === 'a') {
     if (reply.kind !== 'a' || reply.replied) kind = reply.kind === 'c' ? 'c' : 'b'
     else { reply.replied = true; text = text.replace(/\s+/g, ' '); if (text.length > 200) text = text.slice(0, 197) + '…' }
   } else kind = systemKind(kind)
+  if (sysTap) { sysTap.push(text); (sysTap.kinds ||= []).push(kind) }
+  else if (SIM_WORKER && reply?.to) postMessage(['say', reply.to, text, kind])
   if (kind === 'a') return pushMsg(mcHtml(text))
   const time = new Date().toISOString()
   for (const line of text.replace(/§./g, '').split(/\r?\n/)) {
@@ -50004,9 +50004,9 @@ function runCommand(line, event) {
   const sp = line.indexOf(' ')
   const name = (sp < 0 ? line.slice(1) : line.slice(1, sp)).toLowerCase()
   const rest = sp < 0 ? '' : line.slice(sp + 1).trim()
-  if (simWorker && !isHost && simRuns(name, rest)) return void simAsk('cmd', line)
+  if (simWorker && !isHost && simRuns(name, rest)) return void simAsk('cmd', line, event?.isTrusted === true && event.target === el('#chatin'))
   const cmd = commandOf(name), previous = commandContext
-  const context = commandContext = { to: simTo, kind: cmd && !PLAYER_COMMANDS.has(name) ? 'c' : event?.isTrusted === true && event.target === el('#chatin') ? 'a' : 'b', replied: false }
+  const context = commandContext = { to: simTo, kind: cmd && !PLAYER_COMMANDS.has(name) ? 'c' : event === SIM_CHAT || event?.isTrusted === true && event.target === el('#chatin') ? 'a' : 'b', replied: false }
   const failed = e => {
     sysMsg('/' + name + ': ' + (e?.message || e), context.kind === 'c' ? 'c' : 'b')
     return commandReply('§cCould not run §f/' + name + '§c.', context)
@@ -51981,8 +51981,9 @@ let viewAt = null, viewLast = -Infinity, viewObjT = NaN, viewObjL = null, viewFx
 const simAsk = (name, ...args) => new Promise(ok => { const id = ++simAskN; simAsks.set(id, ok); simWorker.postMessage(['ask', id, simLocal, name, args]) })
 const SIM_PAGE_CMDS = new Set(['shadercheck', 'sound', 'go', 'drive', 'motion'])
 const simRuns = (name, rest) => { const C = commandOf(name); return !!C && (String(C.help).startsWith('host only') && !SIM_PAGE_CMDS.has(name) || name === 'seed' && !!rest) }
+const SIM_CHAT = Object.freeze({ chat: true })
 const SIM_ASKS = {
-  cmd: line => runCommand(line),
+  cmd: (line, chat) => runCommand(line, chat ? SIM_CHAT : undefined),
   hook: (path, args) => { const p = String(path).split('.'), f = p.pop(); return p.reduce((o, k) => o[k], gameHooks)[f](...args) },
   match: (k, args) => GAME.match[k](...args),
   worldDoc: () => dsWorldDoc(),
@@ -52031,7 +52032,7 @@ function simServe() {
       simActor = simTo = 0
       Promise.resolve(v).catch(x => { ok = false; return String(x?.message || x) }).then(v => setTimeout(() => {
         if (sysTap === said) sysTap = null
-        try { postMessage(['r', m[1], ok, v ?? null, said]) } catch (x) { postMessage(['r', m[1], ok, null, said]) }
+        try { postMessage(['r', m[1], ok, v ?? null, said, said.kinds || []]) } catch (x) { postMessage(['r', m[1], ok, null, said, said.kinds || []]) }
       }, 0))
     }
   }
@@ -52142,8 +52143,8 @@ async function startSimHost() {
     }
     else if (m[0] === 'o') { const c = simLinks.get(m[1]); if (c) { c.open = true; c.emit('open') } }
     else if (m[0] === 'x') { linkGone(m[1]); const rc = simRemote.get(m[1]); if (rc) { simRemote.delete(m[1]); try { rc.close() } catch (x) { failCount('simRelay:swallow3') } } }
-    else if (m[0] === 'r') { const ok = simAsks.get(m[1]); simAsks.delete(m[1]); for (const text of m[4] || []) sysMsg(text, 'c'); ok?.({ ok: m[2], value: m[3], said: m[4] || [] }) }
-    else if (m[0] === 'say') { if (m[1] === simLocal) sysMsg(m[2], 'c') }
+    else if (m[0] === 'r') { const ok = simAsks.get(m[1]); simAsks.delete(m[1]); (m[4] || []).forEach((text, i) => sysMsg(text, m[5]?.[i] === 'a' ? 'a' : 'c')); ok?.({ ok: m[2], value: m[3], said: m[4] || [] }) }
+    else if (m[0] === 'say') { if (m[1] === simLocal) sysMsg(m[2], m[3] === 'a' ? 'a' : 'c') }
     else if (m[0] === 'ready') w.postMessage(['start', { seed, settings: { ...settings } }])
   }
 }
