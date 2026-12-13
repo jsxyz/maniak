@@ -35497,11 +35497,14 @@ float realHash13(vec3 p) {
 }
 float realNoise3(vec3 p) {
   vec3 i = floor(p), f = fract(p); f = f * f * (3.0 - 2.0 * f);
-  float n00 = mix(realHash13(i), realHash13(i + vec3(1.0, 0.0, 0.0)), f.x);
-  float n10 = mix(realHash13(i + vec3(0.0, 1.0, 0.0)), realHash13(i + vec3(1.0, 1.0, 0.0)), f.x);
-  float n01 = mix(realHash13(i + vec3(0.0, 0.0, 1.0)), realHash13(i + vec3(1.0, 0.0, 1.0)), f.x);
-  float n11 = mix(realHash13(i + vec3(0.0, 1.0, 1.0)), realHash13(i + vec3(1.0, 1.0, 1.0)), f.x);
-  return mix(mix(n00, n10, f.y), mix(n01, n11, f.y), f.z);
+  vec3 a = fract(i * 0.1031), b = fract((i + 1.0) * 0.1031);
+  vec4 X = vec4(a.x, b.x, a.x, b.x), Y = vec4(a.y, a.y, b.y, b.y);
+  vec4 D0 = X * (a.z + 31.32) + Y * (Y + 31.32) + a.z * (X + 31.32);
+  vec4 D1 = X * (b.z + 31.32) + Y * (Y + 31.32) + b.z * (X + 31.32);
+  vec4 H0 = fract(((X + D0) + (Y + D0)) * (a.z + D0)), H1 = fract(((X + D1) + (Y + D1)) * (b.z + D1));
+  vec4 m = mix(H0, H1, f.z);
+  vec2 n = mix(m.xz, m.yw, f.x);
+  return mix(n.x, n.y, f.y);
 }
 float realPuddle(vec2 xz, float more) {
   vec2 m = mod(xz, 96.0);
@@ -35563,6 +35566,7 @@ RealK realKind(int k) {
   else if (k == 38) { m.layer = -1.0; m.rough = 0.48; m.metal = 0.22; m.sat = 0.85; m.gain = 1.15; }
   return m;
 }
+bool realCut = false;
 void realFoliageDetail(vec3 w, vec3 N, vec3 tint, float treeRim, inout RealSurf s, inout vec3 nT) {
   float fw = max(length(fwidth(w)), 1e-4);
   float near1 = 1.0 - smoothstep(0.06, 0.26, fw * 11.0);
@@ -35576,7 +35580,7 @@ void realFoliageDetail(vec3 w, vec3 N, vec3 tint, float treeRim, inout RealSurf 
     float leafFine = realNoise3(w * 58.0 + vec3(1.7, 9.2, 4.4));
     float NoV = abs(dot(N, V));
     float edge = 1.0 - smoothstep(0.06, 0.34, NoV);
-    if (edge > 0.02 && bough < edge * 0.62) discard;
+    if (edge > 0.02 && bough < edge * 0.62) realCut = true;
     float gx1 = (realNoise3(w * 10.5 + vec3(3.25, 7.4, 5.2)) - clump) * near1;
     float gy1 = (realNoise3(w * 10.5 + vec3(3.1, 7.55, 5.35)) - clump) * near1;
     float gx2 = (realNoise3(w * 28.0 - vec3(6.32, 2.9, 8.1)) - leaf) * near2;
@@ -35601,18 +35605,18 @@ void realFoliageDetail(vec3 w, vec3 N, vec3 tint, float treeRim, inout RealSurf 
   if (treeRim < -0.05) {
     float capR = clamp(-treeRim - 0.10, 0.0, 1.0);
     float boughArm = 0.72 + 0.18 * sin(ang * 7.0 + treePhase) + 0.10 * cos(ang * 13.0 - treePhase * 1.3);
-    if (capR > boughArm) discard;
+    if (capR > boughArm) realCut = true;
     whorlShelf = 0.22 + 0.24 * capR;
   } else if (treeRim > 0.05) {
     float tierT = clamp(treeRim - 0.10, 0.0, 1.0);
     float skirtEdge = 0.10 * (0.52 + 0.30 * sin(ang * 7.0 + treePhase) + 0.18 * cos(ang * 13.0 - treePhase * 1.4));
-    if (tierT < skirtEdge) discard;
+    if (tierT < skirtEdge) realCut = true;
     vec2 vH = length(V.xz) > 1e-3 ? normalize(V.xz) : vec2(0.0, 1.0);
     float horizNoV = abs(dot(nH, vH));
     float whorlWave = 0.5 + 0.5 * sin(tierT * 18.0 + sin(ang * 5.0 + treePhase) * 0.55);
     whorlShelf = 0.36 + 0.64 * whorlWave;
     float minNoV = 0.32 * (1.0 - whorlWave) * smoothstep(0.95, 0.76, tierT);
-    if (horizNoV < minNoV) discard;
+    if (horizNoV < minNoV) realCut = true;
   }
   float g1x = (realNoise3(w * 20.0 + vec3(5.42, 2.7, 9.1)) - tuft) * near2;
   float g1y = (realNoise3(w * 20.0 + vec3(5.3, 2.82, 9.22)) - tuft) * near2;
@@ -36057,6 +36061,10 @@ RealSurf realSurface() {
     s.albedo *= 0.4 * mix(1.0, 0.6, pud); s.rough = mix(0.85, 0.04, pud); s.reflect = pud * 0.85; nT = normalize(mix(nT, vec3(0, 0, 1), pud));
   } else if (isBox && N.y > -0.5 REAL_WINDOWS_ON) realFacade(N, T, u, hw, y0L, y1L, lod, s, nT);
 #else
+#if defined(REAL_FOLIAGE)
+  realFoliageDetail(vRealW, N, tint, vRealTreeW, s, nT);
+  if (realCut) discard;
+#else
   int k = int(vRealKind + 0.5);
   RealK m = realKind(k);
   realTex(max(m.layer, 0.0), uv / m.scale, s, nT);
@@ -36116,6 +36124,7 @@ RealSurf realSurface() {
   s.albedo *= 0.8 + 0.4 * realNoise(vRealW.xz * 0.19 + vRealW.y * 0.13);
 #if defined(REAL_ORNAMENT) || defined(REAL_FOLIAGE)
   if (k == 32) realFoliageDetail(vRealW, N, tint, vRealTreeW, s, nT);
+  if (realCut) discard;
 #endif
 #if defined(REAL_QUAD)
   {
@@ -36188,6 +36197,7 @@ RealSurf realSurface() {
     s.reflect = max(pud * 0.88, wet * 0.36 * wetOn);
   }
   if (k == 29) { float realWaterNear = 1.0 - smoothstep(12.0, 35.0, distance(vRealW, cameraPosition)); s.reflect = 0.85 * realWaterNear; s.emit = vec3(0.007, 0.009, 0.014); }
+#endif
 #endif
   s.normal = normalize(T * nT.x + B * nT.y + N * nT.z);
   return s;
