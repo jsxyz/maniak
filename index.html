@@ -15113,12 +15113,37 @@ function faustChunkTris(P) {
   faustGroundTris(P, (a, b, c) => out.push(...a, ...b, ...c))
   return new Float32Array(out)
 }
+const CAM_PROXY = { top: 7, floor: 0.5, edge: 8, slice: 2500 }
+function* faustCamProxySteps(c) {
+  if (c.camProxy || c.camBuilding || !c.visual || !c.physics || !world) return
+  c.camBuilding = true
+  const out = [], K = CAM_PROXY, a = new THREE.Vector3(), b = new THREE.Vector3(), d = new THREE.Vector3(), v = [a, b, d], meshes = []
+  c.visual.updateWorldMatrix(true, true)
+  c.visual.traverse(m => { if (m.isMesh && !m.isInstancedMesh && m.geometry?.attributes.position) meshes.push(m) })
+  let seen = 0
+  for (const m of meshes) {
+    const pa = m.geometry.attributes.position, ia = m.geometry.index, n = ia ? ia.count / 3 : pa.count / 3, W = m.matrixWorld
+    for (let t = 0; t < n; t++) {
+      let lo = Infinity, hi = -Infinity
+      for (let k = 0; k < 3; k++) { v[k].fromBufferAttribute(pa, ia ? ia.getX(3 * t + k) : 3 * t + k).applyMatrix4(W); lo = Math.min(lo, v[k].y); hi = Math.max(hi, v[k].y) }
+      if (lo < K.top && hi >= K.floor && Math.max(a.distanceTo(b), b.distanceTo(d), d.distanceTo(a)) <= K.edge) out.push(a.x, a.y, a.z, b.x, b.y, b.z, d.x, d.y, d.z)
+      if (++seen % K.slice === 0) yield
+    }
+  }
+  c.camBuilding = false
+  if (out.length && !c.camProxy && c.physics && c.visual && world && faustState.chunks.get(c.key) === c) c.camProxy = rayMesh([], new Float32Array(out), false, 'cam')
+}
+function faustCamProxy(c) {
+  if (c.camProxy || c.camBuilding || !c.visual || !c.physics || !world) return
+  background.run('camproxy:' + c.key, function* () { yield* faustCamProxySteps(c) }).catch(e => { c.camBuilding = false; frameFailed('city', e) })
+}
 function faustPhysics(c) {
   if (c.physics || !world) return
   const t = performance.now()
   const boxes = [...faustSubwayGround(faustState.seed, faustState.S, dsStanding(c.plan)).map(faustWorldBox), ...(c.plan.plinths || [])], tris = faustChunkTris(c.plan), solid = tris.length > 0
   c.touched = true; c.physics = addChunk(boxes, [c.ci, c.cj], tris, new Set(boxes.filter(b => b.slim)), solid)
   c.physics.tris = tris; c.physics.solid = solid; c.physics.boxList = boxes
+  faustCamProxy(c)
   BOXES.push(...boxes); grown.add(c.key)
   craterRegrow({ a0: c.ci * 96 - ARENA, a1: (c.ci + 1) * 96 - ARENA, b0: c.cj * 96 - ARENA, b1: (c.cj + 1) * 96 - ARENA })
   faustState.stats.maxPhysicsMs = Math.max(faustState.stats.maxPhysicsMs, performance.now() - t)
@@ -15158,6 +15183,7 @@ function faustDrop(c) {
     { let w = 0; for (let r = 0; r < BOXES.length; r++) if (!gone.has(BOXES[r])) BOXES[w++] = BOXES[r]; BOXES.length = w }
     grown.delete(c.key)
   }
+  if (c.camProxy) { dropBody(c.camProxy); A.destroy(c.camProxy.mesh); c.camProxy = null }
   if (c.visual) { scarChunkDrop(c); worldGroup.remove(c.visual); c.visual.traverse(n => n.geometry?.dispose()); faustSkyCell(c, true) }
   faustGroundFirstOff(c)
   faustState.chunks.delete(c.key); faustState.stats.dropped++
@@ -15205,6 +15231,7 @@ function faustPumpVisuals(F) {
     jobs.add(c.key); c.touched = true
     background.run('city:' + c.key, function* () {
       yield* faustVisualSteps(c)
+      yield* faustCamProxySteps(c)
     }, { priority: () => faustNearPriority(c, F.viewPoint, F.spawnPoint), cap: faustNearPriority(c, F.viewPoint, F.spawnPoint) >= 1.15 ? 24 : 0, near: () => faustChunkNear(F, c.ci, c.cj), cell: 96, stream: true, valid: () => faustState === F && F.chunks.get(c.key) === c && !!F.selection?.drawn.has(c.key) })
       .catch(e => frameFailed('city preparation', e))
       .finally(() => { jobs.delete(c.key); if (faustState === F) faustPumpVisuals(F) })
@@ -27639,8 +27666,8 @@ const CAM_RELIEF_TIGHT = [[0.55, 0], [-0.55, 0]]
 const followCam = { at: NaN, t: NaN, x: NaN, z: NaN, holdAt: 0, sr: 0, sy: 0, ss: 0 }, vehFollow = { at: NaN, t: NaN, x: NaN, z: NaN, holdAt: 0, sr: 0, sy: 0, ss: 0 }
 const camPinchHit = []
 function camSideWidth(x, y, z, rx, rz, probe = CAM_SIDE_PROBE) {
-  const l = staticRay(x, y, z, -rx, 0, -rz, probe, camPinchHit)
-  const r = staticRay(x, y, z, rx, 0, rz, probe, camPinchHit)
+  const l = staticRay(x, y, z, -rx, 0, -rz, probe, camPinchHit, CAM_MASK)
+  const r = staticRay(x, y, z, rx, 0, rz, probe, camPinchHit, CAM_MASK)
   return [l, r]
 }
 function camPinch(px, py, pz, footY, ux, uy, uz, yaw, lim, side = null) {
@@ -27677,7 +27704,7 @@ function camPinch(px, py, pz, footY, ux, uy, uz, yaw, lim, side = null) {
     const probe = (a, b, allowSlab) => {
       const dx = fx + a * rx + b * vx, dy = fy + b * vy, dz = fz + a * rz + b * vz
       const sc = Math.hypot(dx, dy, dz), range = best * sc
-      const d = staticRay(cx, cy, cz, dx / sc, dy / sc, dz / sc, range, camPinchHit)
+      const d = staticRay(cx, cy, cz, dx / sc, dy / sc, dz / sc, range, camPinchHit, CAM_MASK)
       if (d >= range - 0.12 || camPinchHit.length < 6) return null
       const dist = best - d / sc
       if (dist < 0.08) return null
@@ -27704,7 +27731,7 @@ function camPinch(px, py, pz, footY, ux, uy, uz, yaw, lim, side = null) {
         if (al <= 0.05) continue
         const sg = Math.sign(lat), tries = al > 1.02 ? [sg * 1.02, lat] : [lat]
         for (const s of tries) {
-          const d = staticRay(px + rx * s, py, pz + rz * s, ux, uy, uz, cut, camPinchHit)
+          const d = staticRay(px + rx * s, py, pz + rz * s, ux, uy, uz, cut, camPinchHit, CAM_MASK)
           if (d > 0.05 && d < inner - 0.04 && camPinchHit.length >= 6 && -(camPinchHit[3] * ux + camPinchHit[4] * uy + camPinchHit[5] * uz) > 0.42) { inner = d; break }
           if (d <= 0.05) break
         }
@@ -27750,7 +27777,7 @@ function camEase(follow, limit, px, pz, len = CAM.back, soft = limit) {
 }
 function camSee(ax, ay, az, bx, by, bz) {
   const dx = bx - ax, dy = by - ay, dz = bz - az, d = Math.hypot(dx, dy, dz)
-  return d <= 1e-3 || castRay(ax, ay, az, dx / d, dy / d, dz / d, d) >= 1 - 1e-3
+  return d <= 1e-3 || castRay(ax, ay, az, dx / d, dy / d, dz / d, d, CAM_MASK) >= 1 - 1e-3
 }
 function camRelief(follow, px, py, pz, eyeY, floor, footY, yaw, ux, uy, uz, len, centerLim) {
   const tf = frameT || now(), fresh = !Number.isFinite(follow.at) || tf < follow.at || Math.hypot(px - follow.x, pz - follow.z) > 5
@@ -27831,15 +27858,20 @@ function camRay(me, yaw, pitch, R = heldR(me), follow = null) {
   const ox = (-dx * CAM.back + Math.sin(yaw) * e) * k
   const oy = Math.min((-dy * CAM.back + top + CAM.up - py) * k, R && pitch > 0 ? top - 0.3 - py : Infinity)
   const oz = (-dz * CAM.back + Math.cos(yaw) * e) * k
-  const len = Math.hypot(ox, oy, oz) || 1, ux = ox / len, uy = oy / len, uz = oz / len
-  const centerLim = camBlock(px, py, pz, ux, uy, uz, len)
+  const len = Math.hypot(ox, oy, oz) || 1, uy = oy / len
+  let ux = ox / len, uz = oz / len, ob = 0, yawU = yaw
+  let centerLim = camBlock(px, py, pz, ux, uy, uz, len)
+  if (follow) {
+    ob = camOrbit(follow, px, py, pz, eyeY, footY, ux, uy, uz, len, centerLim, yaw)
+    if (Math.abs(ob) > 1e-3) { const hl = Math.hypot(ux, uz); yawU = yaw + ob; ux = hl * Math.sin(yawU); uz = hl * Math.cos(yawU); centerLim = camBlock(px, py, pz, ux, uy, uz, len) }
+  }
   let ex = px, ey = py, ez = pz, limit = centerLim, side = null
-  if (follow) [ex, ey, ez, limit, side] = camRelief(follow, px, py, pz, eyeY, floor, footY, yaw, ux, uy, uz, len, centerLim)
-  const softLim = follow ? camPinch(ex, ey, ez, footY, ux, uy, uz, yaw, limit, side) : limit
+  if (follow) [ex, ey, ez, limit, side] = camRelief(follow, px, py, pz, eyeY, floor, footY, yawU, ux, uy, uz, len, centerLim)
+  const softLim = follow ? camPinch(ex, ey, ez, footY, ux, uy, uz, yawU, limit, side) : limit
   let t = follow ? camEase(follow, limit, px, pz, len, softLim) : limit
   let x = ex + ux * t, z = ez + uz * t, cy = Math.max(floor + 0.35, ey + uy * t)
   if (follow && Math.abs(follow.ss || 0) > 1e-3) {
-    const rtX = Math.cos(yaw), rtZ = -Math.sin(yaw), s = follow.ss * Math.min(1, t / 1.05)
+    const rtX = Math.cos(yawU), rtZ = -Math.sin(yawU), s = follow.ss * Math.min(1, t / 1.05)
     const sx = ux * t + rtX * s, sy2 = uy * t, sz = uz * t + rtZ * s, sd = Math.hypot(sx, sy2, sz)
     const sl = camBlock(ex, ey, ez, sx / sd, sy2 / sd, sz / sd, sd + CAM.pad)
     const nx = ex + sx / sd * Math.min(sl, sd), ny = Math.max(floor + 0.35, ey + sy2 / sd * Math.min(sl, sd)), nz = ez + sz / sd * Math.min(sl, sd)
@@ -27853,20 +27885,66 @@ function camRay(me, yaw, pitch, R = heldR(me), follow = null) {
   const target = [me.x + dx * CAM.aim, eyeY + dy * CAM.aim, me.z + dz * CAM.aim]
   const ax = target[0] - x, ay = target[1] - cy, az = target[2] - z, n = Math.hypot(ax, ay, az) || 1
   const fx = ax / n, fy = ay / n, fz = az / n
-  return { x, y: cy, z, dx: fx, dy: fy, dz: fz, t, d: Math.hypot(x - me.x, cy - eyeY, z - me.z), aim: target, near: Math.max(0, (me.x - x) * fx + (eyeY - cy) * fy + (me.z - z) * fz) }
+  const wb = Math.min(1, Math.abs(ob) / CAM_ORB.full) * THREE.MathUtils.smoothstep(Math.hypot(x - me.x, z - me.z), 0.3, 1.0), wbs = wb * wb * (3 - 2 * wb), look = wbs > 1e-3 ? [target[0] + (me.x - target[0]) * wbs, target[1] + (me.y + 0.1 - target[1]) * wbs, target[2] + (me.z - target[2]) * wbs] : target
+  return { x, y: cy, z, dx: fx, dy: fy, dz: fz, t, d: Math.hypot(x - me.x, cy - eyeY, z - me.z), aim: look, near: Math.max(0, (me.x - x) * fx + (eyeY - cy) * fy + (me.z - z) * fz) }
 }
 
+const CAM_ORB = { on: 1.5, off: 1.9, need: 1.3, need2: 0.9, angs: [0.3, 0.5, 0.7, 0.9, 1.1, 1.3, 1.5, 1.65], tau: 0.16, rate: 3.2, full: 0.35 }
+function camInLot(x, z, m = 0) {
+  const ch = faustState?.chunks
+  if (!ch) return false
+  const ci = Math.floor((x + ARENA) / 96), cj = Math.floor((z + ARENA) / 96)
+  for (let i = ci - 1; i <= ci + 1; i++) for (let j = cj - 1; j <= cj + 1; j++) { const lots = ch.get(i + ' ' + j)?.plan?.lots; if (lots) for (const l of lots) if (Math.abs(x - l.x) < l.w + m && Math.abs(z - l.z) < l.d + m) return true }
+  return false
+}
+function camOrbit(follow, px, py, pz, eyeY, footY, ux, uy, uz, len, lim0, yaw) {
+  const tf = frameT || now(), fresh = !Number.isFinite(follow.at) || tf < follow.at || Math.hypot(px - follow.x, pz - follow.z) > 5
+  const dt = fresh ? 0 : clamp((tf - follow.at) / 1000, 1 / 240, 0.1), ob0 = follow.ob || 0
+  let want = 0
+  if (lim0 < Math.min(Math.abs(ob0) > 0.02 ? CAM_ORB.off : CAM_ORB.on, len)) {
+    let need = Math.min(len, CAM_ORB.need)
+    const hl = Math.hypot(ux, uz), rtX = Math.cos(yaw), rtZ = -Math.sin(yaw)
+    const [l0, r0] = camSideWidth(px, Math.min(py, footY + 0.85), pz, rtX, rtZ, 3)
+    let best = null, most = null
+    for (let pass = 0; pass < 2 && best === null; pass++) {
+    if (pass) need = Math.min(len, CAM_ORB.need2)
+    for (const a of CAM_ORB.angs) {
+      const c = []
+      for (const sg of [1, -1]) {
+        const y2 = yaw + sg * a, vx = hl * Math.sin(y2), vz = hl * Math.cos(y2), lim = camBlock(px, py, pz, vx, uy, vz, len)
+        if (!most || lim > most[1]) most = [sg * a, lim]
+        if (lim < need - 0.05) continue
+        const cx = px + vx * lim, cy = py + uy * lim, cz = pz + vz * lim
+        let ok = (cx - px) * ux + (cz - pz) * uz <= lim0 + 0.1 && camSee(px, eyeY, pz, cx, cy, cz) && camSee(px, py, pz, cx, cy, cz)
+        for (const hy of [footY + 0.4, footY + 1.6]) { if (!ok) break; const ddx = cx - px, ddy = cy - hy, ddz = cz - pz, dl = Math.hypot(ddx, ddy, ddz) || 1; ok = staticRay(px, hy, pz, ddx / dl, ddy / dl, ddz / dl, dl, null, CAM_MASK) >= dl - 0.05 }
+        if (ok && camInLot(cx, cz, 0.4) && !camInLot(px, pz, 0.4)) ok = false
+        if (ok) c.push([sg * a, lim])
+      }
+      if (c.length) {
+        const pref = Math.abs(ob0) > 0.05 ? Math.sign(ob0) : r0 >= l0 ? 1 : -1
+        c.sort((p, q) => Math.abs(q[1] - p[1]) > 0.15 ? q[1] - p[1] : (Math.sign(q[0]) === pref) - (Math.sign(p[0]) === pref))
+        best = c[0][0]; break
+      }
+    }
+    }
+    want = best !== null ? best : most && most[1] > lim0 + 0.3 ? most[0] : 0
+  }
+  const ob = fresh ? want : ob0 + clamp((want - ob0) * -Math.expm1(-dt / CAM_ORB.tau), -CAM_ORB.rate * dt, CAM_ORB.rate * dt)
+  follow.ob = ob
+  return ob
+}
 let camBall = null, camCb = null
 function camBlock(px, py, pz, nx, ny, nz, len) {
   if (!camCb) {
     camBall = new A.btSphereShape(CAM.pad); camCb = new A.ClosestConvexResultCallback(rayFrom, rayTo)
-    camCb.set_m_collisionFilterGroup(RAY_CAST); camCb.set_m_collisionFilterMask(RAY_GROUP)
+    camCb.set_m_collisionFilterGroup(RAY_CAST); camCb.set_m_collisionFilterMask(CAM_MASK)
   }
   const far = Math.max(0, len - CAM.pad)
   tmpTrans.setIdentity(); posVec.setValue(px, py, pz); tmpTrans.setOrigin(posVec)
   scratchTr.setIdentity(); posVec.setValue(px + nx * far, py + ny * far, pz + nz * far); scratchTr.setOrigin(posVec)
   camCb.set_m_closestHitFraction(1)
   world.convexSweepTest(camBall, tmpTrans, scratchTr, camCb, 0)
+  if (camCb.get_m_closestHitFraction() === 0) { camCb.set_m_collisionFilterMask(RAY_GROUP); camCb.set_m_closestHitFraction(1); world.convexSweepTest(camBall, tmpTrans, scratchTr, camCb, 0); camCb.set_m_collisionFilterMask(CAM_MASK) }
   return far * camCb.get_m_closestHitFraction()
 }
 
@@ -28031,7 +28109,7 @@ function camGroundY(x, z, top, reach) {
 function camClearTo(p, me) {
   const fx = me.x, fy = me.y + 1, fz = me.z, dx = p.x - fx, dy = p.y - fy, dz = p.z - fz, L = Math.hypot(dx, dy, dz)
   if (!(L > 0.5)) return
-  const t = staticRay(fx, fy, fz, dx / L, dy / L, dz / L, L)
+  const t = staticRay(fx, fy, fz, dx / L, dy / L, dz / L, L, null, CAM_MASK)
   if (t < L) { const k = Math.max(0.3, t - 0.3) / L; p.set(fx + dx * k, fy + dy * k, fz + dz * k) }
 }
 function camAboveGround(p, me) {
@@ -28295,7 +28373,7 @@ function inWorld(o) {
   o.away = false; o.body.clearForces(); world.addRigidBody(o.body, ...collideFor(o.K)); awaySig = ''
 }
 
-const RAY_GROUP = 256, RAY_CAST = 512
+const RAY_GROUP = 256, RAY_CAST = 512, CAM_GROUP = 8192, CAM_MASK = RAY_GROUP | CAM_GROUP
 const CROWN_GROUP = 4096
 const RAY_TRIS = [0, 1, 2].flatMap(k => [1, -1].flatMap(s => {
   const c = (a, b) => { const p = [0, 0, 0]; p[k] = s; p[(k + 1) % 3] = a; p[(k + 2) % 3] = b; return p }
@@ -28691,7 +28769,7 @@ function inSight(c, o) {
 }
 const G_STATIC = 2, G_CAPSULE = 32, G_OBJ = 64
 const COLLIDE = { capsule: [G_CAPSULE, -2], object: [G_OBJ, -1], vehicle: [G_OBJ, -1 ^ 1], static: [G_STATIC, -1 ^ G_STATIC ^ 1], pad: [G_PAD, PAD_ASK],
-  ray: [RAY_GROUP, RAY_CAST | 1], solid: [RAY_GROUP | G_STATIC, -1 ^ G_STATIC ^ RAY_GROUP], crown: [CROWN_GROUP, RAY_CAST], hub: [0, 0] }
+  ray: [RAY_GROUP, RAY_CAST | 1], solid: [RAY_GROUP | G_STATIC, -1 ^ G_STATIC ^ RAY_GROUP], crown: [CROWN_GROUP, RAY_CAST], cam: [CAM_GROUP, RAY_CAST], hub: [0, 0] }
 let vehicleWrecks = null
 const vehicleBody = K => !!K && (!!K.drive || (vehicleWrecks ??= new Set(VEHICLES.map(V => V.wreck).filter(Boolean))).has(K.name))
 const collideFor = K => vehicleBody(K) ? COLLIDE.vehicle : K.cover || K.limb?.bare ? [G_OBJ, -1 ^ G_CAPSULE] : COLLIDE.object
