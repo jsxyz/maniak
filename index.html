@@ -59836,16 +59836,18 @@ function slLineEval(L, t) {
   if (L._at === t) return
   L._at = t
   const P = L._period, lv = L.v || STREET.ride[0], ts = t / 1000, ev = L._eval, ord = L._ord, gap = 4.5
+  const wall = performance.now()
+  if (!(wall - L._seen < 3000)) for (const e of ev) e.r._en = undefined
+  L._seen = wall
   let act = 0
   for (let i = 0; i < ev.length; i++) {
     const e = ev[i], r = e.r, lap = r._lap
     let u = (ts - r._off) % P; if (u < 0) u += P
     e.u = u
-    if (u >= lap.T) {
-      e.hidden = true
-      if (u < lap.T + 12) { e.s = L.len + (u - lap.T) * lv; e.mode = 3; e.v = lv; ord[act++] = e }
-      continue
-    }
+    const cyc = Math.floor((ts - r._off) / P)
+    e.exit = false; e.tail = u >= lap.T; e.cyc = cyc
+    if (!e.tail && r._xc === cyc - 1 && r._gone !== cyc - 1) { e.tail = true; e.cyc = cyc - 1; e.u = u += P }
+    if (e.tail) { e.hidden = true; e.s = L.len + (u - lap.T) * lv; e.mode = 3; e.v = lv; ord[act++] = e; continue }
     let lo = 0, hi = lap.legs.length - 1
     while (hi > lo) { const m = (lo + hi + 1) >> 1; if (lap.legs[m][0] <= u) lo = m; else hi = m - 1 }
     const g = lap.legs[lo], f = g[2] > g[0] ? Math.min(1, (u - g[0]) / (g[2] - g[0])) : 0
@@ -59867,15 +59869,99 @@ function slLineEval(L, t) {
     if (cur.s > cap) {
       cur.s = cap
       if (cur.s < 0) cur.hidden = true
-      else if (!cur.hidden) { cur.mode = lead.mode; cur.v = lead.v }
+      else { if (cur.hidden && cur.s < L.len) cur.hidden = false
+        if (!cur.hidden) { cur.mode = lead.mode; cur.v = lead.v } }
     }
   }
+  const X = slLineExit(L), N = slLinePath(L, -1), lane = L.laneOff * L.dir
+  for (let i = 0; i < act; i++) {
+    const e = ord[i], r = e.r
+    if (r._en === undefined) r._en = e.cyc
+    if (!e.tail) {
+      if (e.hidden || r._en === e.cyc) continue
+      const along = L.dir > 0 ? L.from + e.s : L.to - e.s
+      if (slRideUnseen(L.axis === 'x' ? along : L.c - lane, L.axis === 'x' ? L.c + lane : along)) r._en = e.cyc; else e.hidden = true
+      continue
+    }
+    if (e.u < P && r._en !== e.cyc) { e.hidden = true; r._gone = e.cyc }
+    if (!e.hidden) continue
+    if (X && r._gone !== e.cyc) {
+      const d = e.s - L.len
+      slExitAt(X, Math.min(d, X.len), e)
+      if (slRideUnseen(e.x, e.z)) r._gone = e.cyc
+      else { e.hidden = false; e.exit = true; r._xc = e.cyc; if (d > X.len) { e.mode = 4; e.v = 0 } continue }
+    }
+    if (e.u >= P || !N) continue
+    const q = (P - e.u) * lv
+    if (q > N.len) continue
+    slExitAt(N, N.len - q, e)
+    if (r._en !== e.cyc + 1) { if (!slRideUnseen(e.x, e.z)) continue; r._en = e.cyc + 1 }
+    e.hidden = false; e.exit = true
+  }
+}
+const slLineExit = L => slLinePath(L, 1)
+function slLinePath(L, sg) {
+  const key = sg > 0 ? '_exit' : '_entry'
+  if (L[key] !== undefined) return L[key]
+  L[key] = null
+  if (!FAUST_NET.version) return null
+  const net = faustNet(slState.seed, slState.S), H = slState.S / 2, endA = (L.dir > 0) === (sg > 0) ? L.to : L.from, lane = L.laneOff * L.dir
+  const fx = L.axis === 'x' ? L.dir * sg : 0, fz = L.axis === 'x' ? 0 : L.dir * sg, ex = L.axis === 'x' ? endA : L.c - lane, ez = L.axis === 'x' ? L.c + lane : endA
+  let gx = Math.round((L.axis === 'x' ? endA : L.c) / 96), gz = Math.round((L.axis === 'x' ? L.c : endA) / 96), hx = fx, hz = fz, tot = 0
+  const segW = (dx, dz) => {
+    if (Math.abs(gx + dx) > H || Math.abs(gz + dz) > H) return 0
+    const w = dx ? net.wOf(1, gz, dx > 0 ? gx : gx - 1) : net.wOf(0, gx, dz > 0 ? gz : gz - 1)
+    const mx = (gx + dx / 2) * 96, mz = (gz + dz / 2) * 96
+    return w && !net.circles.some(c => Math.hypot(c.x - mx, c.z - mz) < 80) ? w : 0
+  }
+  const pts = [[ex, ez]], meet = (p, u, q, v) => { const c = u[0] * v[1] - u[1] * v[0]; if (Math.abs(c) < 0.2) return [(p[0] + q[0]) / 2, (p[1] + q[1]) / 2]
+    const t = ((q[0] - p[0]) * v[1] - (q[1] - p[1]) * v[0]) / c; return [p[0] + u[0] * t, p[1] + u[1] * t] }
+  let lp = [ex, ez], lu = [fx, fz], end = null
+  for (let leg = 0; leg < 10 && tot < 400; leg++) {
+    let d = null, w = 0
+    for (const o of leg ? [[hx, hz], [hz, -hx], [-hz, hx]] : [[hz * sg, -hx * sg], [hx, hz], [-hz * sg, hx * sg]]) if ((w = segW(o[0], o[1]))) { d = o; break }
+    if (!d) break
+    const A = net.vtx(gx, gz), B = net.vtx(gx + d[0], gz + d[1]), off = w >= 20 ? Math.min(w / 4, 7) : 2, l = Math.hypot(B[0] - A[0], B[1] - A[1]), u = [(B[0] - A[0]) / l, (B[1] - A[1]) / l]
+    const p = [A[0] - u[1] * off * sg, A[1] + u[0] * off * sg], c = meet(lp, lu, p, u)
+    if (leg || (c[0] - ex) * fx + (c[1] - ez) * fz > 1) pts.push(c)
+    else pts.push([ex + fx * 6, ez + fz * 6], [p[0] + u[0] * 12, p[1] + u[1] * 12])
+    lp = p; lu = u; end = [B[0] - u[1] * off * sg, B[1] + u[0] * off * sg]
+    tot += l; gx += d[0]; gz += d[1]; hx = d[0]; hz = d[1]
+  }
+  if (!end) return null
+  pts.push(end)
+  if (sg < 0) pts.reverse()
+  const Pt = [pts[0]], n = pts.length
+  for (let i = 1; i < n - 1; i++) {
+    const a = pts[i - 1], V = pts[i], b = pts[i + 1], li = Math.hypot(V[0] - a[0], V[1] - a[1]), lo = Math.hypot(b[0] - V[0], b[1] - V[1])
+    if (li < 0.05 || lo < 0.05) continue
+    const ai = Math.min(6, i === 1 ? li : li / 2), ao = Math.min(6, i === n - 2 ? lo : lo / 2)
+    const p = [V[0] + (a[0] - V[0]) / li * ai, V[1] + (a[1] - V[1]) / li * ai], q = [V[0] + (b[0] - V[0]) / lo * ao, V[1] + (b[1] - V[1]) / lo * ao]
+    for (let k = 0; k <= 10; k++) { const t = k / 10, w0 = (1 - t) * (1 - t), w1 = 2 * t * (1 - t), w2 = t * t; Pt.push([p[0] * w0 + V[0] * w1 + q[0] * w2, p[1] * w0 + V[1] * w1 + q[1] * w2]) }
+  }
+  Pt.push(pts[n - 1])
+  const P = [Pt[0]], cum = [0]
+  for (const p of Pt) { const q = P.at(-1), l = Math.hypot(p[0] - q[0], p[1] - q[1]); if (l > 0.05) { P.push(p); cum.push(cum.at(-1) + l) } }
+  return (L[key] = { P, cum, len: cum.at(-1) })
+}
+function slRideUnseen(x, z) {
+  const R = STREET.draw.bike + 15
+  for (const p of players.values()) if (!p.bot && p.id < BOT_ID0 && Math.hypot(x - p.x, z - p.z) < R) return false
+  return !slVw.ok || Math.hypot(x - slVw.x, z - slVw.z) >= R
+}
+function slExitAt(X, d, o) {
+  const { P, cum } = X
+  let lo = 0, hi = cum.length - 1
+  while (hi - lo > 1) { const m = (lo + hi) >> 1; if (cum[m] <= d) lo = m; else hi = m }
+  const a = P[lo], b = P[hi], f = Math.min(1, Math.max(0, (d - cum[lo]) / (cum[hi] - cum[lo])))
+  o.x = a[0] + (b[0] - a[0]) * f; o.z = a[1] + (b[1] - a[1]) * f; o.yaw = Math.atan2(b[0] - a[0], b[1] - a[1])
 }
 function slRider(L, R, t, o) {
   slLineEval(L, t)
   const e = L._eval[R._li]
   if (!e || e.hidden) { o.hidden = true; return o }
   o.hidden = false; o.s = e.s; o.mode = e.mode; o.v = e.v
+  if (e.exit) { o.x = e.x; o.z = e.z; o.yaw = e.yaw; return o }
   const along = L.dir > 0 ? L.from + o.s : L.to - o.s, lane = L.laneOff * L.dir
   if (L.axis === 'x') { o.x = along; o.z = L.c + lane; o.yaw = L.dir > 0 ? Math.PI / 2 : -Math.PI / 2 }
   else { o.x = L.c - lane; o.z = along; o.yaw = L.dir > 0 ? 0 : Math.PI }
@@ -60943,7 +61029,7 @@ function slHostGridBuild(st, T, nowMs, uMinX, uMinZ, uMaxX, uMaxZ, warmKeys, ful
         slLineEval(L, T); const e = ag._li !== undefined && ag._lapL === L ? L._eval[ag._li] : null
         if (e) {
           if (e.hidden) continue
-          const along = L.dir > 0 ? L.from + e.s : L.to - e.s, lane = L.laneOff * L.dir, x = L.axis === 'x' ? along : L.c - lane, z = L.axis === 'x' ? L.c + lane : along, box = slHostRiderBox
+          const along = L.dir > 0 ? L.from + e.s : L.to - e.s, lane = L.laneOff * L.dir, x = e.exit ? e.x : L.axis === 'x' ? along : L.c - lane, z = e.exit ? e.z : L.axis === 'x' ? L.c + lane : along, box = slHostRiderBox
           box[0] = x - 2; box[1] = z - 2; box[2] = x + 2; box[3] = z + 2
           if (!slHostBoxWanted(G, box, false) && !slHostBoxWanted(G, box, true)) continue
         }
@@ -63001,7 +63087,7 @@ function slFrame(t, dt, obl) {
       if (le) {
         if (le.hidden) { ag._av = null; continue }
         const along = L.dir > 0 ? L.from + le.s : L.to - le.s, lane = L.laneOff * L.dir
-        const rx = L.axis === 'x' ? along : L.c - lane, rz = L.axis === 'x' ? L.c + lane : along, d2 = (rx - cx) * (rx - cx) + (rz - cz) * (rz - cz)
+        const rx = le.exit ? le.x : L.axis === 'x' ? along : L.c - lane, rz = le.exit ? le.z : L.axis === 'x' ? L.c + lane : along, d2 = (rx - cx) * (rx - cx) + (rz - cz) * (rz - cz)
         if (d2 > rideCut2 || d2 > 196 && !seen(rx, faustGroundY(rx, rz) + 1, rz, d2 <= rideAv2 ? 15 : 4)) { ag._av = null; continue }
       }
       ag.line = L; lineR.push(ag)
