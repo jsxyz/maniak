@@ -30985,7 +30985,7 @@ function trafficThink(o, dt, people) {
       if (id !== undefined && id !== o.id && (!ow || !objs.includes(ow) || !ow.traffic || ow.traffic.lock !== key && ow.traffic.lockHeld?.key !== key || ow.traffic.wait > ROUND.lockStale)) trafficState.locks.delete(key) }
     const owner = trafficState.locks.get(key), green = !trafficSignalled(junction) || trafficSignal(junction.x, junction.z, e.dx ? 'x' : 'z') === 'green'
     const stopLine = trafficStop(e)
-    const crossing = trafficJunction(junction), blockedExit = !a.urgent && crossing && a.next && !o.kin && (trafficExitBlocked(o, a.next) || trafficYieldBlocked(o, e, a.next) || trafficWalkersBlock(e, a.next)
+    const crossing = trafficJunction(junction), blockedExit = !a.urgent && crossing && a.next && (o.kin ? left < stopLine + o.V.l / 2 + 4 && trafficYieldBlocked(o, e, a.next) : trafficExitBlocked(o, a.next) || trafficYieldBlocked(o, e, a.next) || trafficWalkersBlock(e, a.next)
       || green && owner === undefined && !a.lock && trafficOlderWaiting(o, e))
     if (blockedExit && !a.lock && !a.route && a.wait > ROUND.exit && trafficExitBlocked(o, a.next)) {
       const alt = trafficOtherExit(a, n => !trafficExitBlocked(o, n))
@@ -31383,6 +31383,21 @@ function trafficKinLane(T) {
   }
   return lane
 }
+function trafficKinGate(o, a, e, along) {
+  if (TRAFFIC.kinGate === false || a.urgent) return Infinity
+  const n = e.to, left = e.length - along, line = trafficStop(e) + o.V.l / 2, past = left < line - 0.05
+  if (!a.next) return a.goal ? Infinity : past ? along : e.length - line
+  if (!trafficJunction(n)) return Infinity
+  const key = n.key
+  if (a.lock === key) {
+    if (left >= trafficTrim(e) + 1) return Infinity
+    trafficTurnFree(o, a); trafficTurn(a)
+    return null
+  }
+  const green = !trafficSignalled(n) || trafficSignal(n.x, n.z, e.dx ? 'x' : 'z') === 'green'
+  if (trafficState.locks.get(key) === undefined && (past || green && left < line + 2) && !trafficYieldBlocked(o, e, a.next)) { trafficState.locks.set(key, o.id); a.lock = key; return Infinity }
+  return past ? along : e.length - line
+}
 function trafficKinStep(o, a, dt, lane) {
   const e = a.edge
   let v = a.kv, want = a.kd ?? 0, x = o.x, z = o.z, yawT = a.kYaw
@@ -31403,8 +31418,12 @@ function trafficKinStep(o, a, dt, lane) {
   } else {
     const px = e.from.x + e.ox, pz = e.from.z + e.oz, along = (x - px) * e.dx + (z - pz) * e.dz
     for (const q of lane.get(e) || []) if (q.o !== o && q.s > along) want = Math.min(want, Math.sqrt(Math.max(0, q.s - along - (q.l + o.V.l) / 2 - 3) * 6))
+    const gate = trafficKinGate(o, a, e, along)
+    if (gate === null) return trafficKinStep(o, a, dt, lane)
+    if (gate < Infinity) want = Math.min(want, Math.sqrt(Math.max(0, gate - along) * 6))
     v += clamp(want - v, -6 * dt, 2.2 * dt)
-    const s = Math.min(e.length - 0.5, along + v * dt)
+    const s = Math.min(e.length - 0.5, Math.max(along, gate), along + v * dt)
+    if (along + v * dt > s) v = Math.max(0, (s - along) / Math.max(dt, 1e-3))
     a.kLat -= Math.sign(a.kLat) * Math.min(Math.abs(a.kLat), 0.5 * dt)
     x = px + e.dx * s - e.dz * a.kLat; z = pz + e.dz * s + e.dx * a.kLat; yawT = Math.atan2(-e.dx, -e.dz)
   }
@@ -60831,10 +60850,74 @@ function slLine(axis, c, dir, runIdx = 0, from = -slState.S * 48, to = slState.S
   st.lines.set(key, L)
   return L
 }
+const SL_PATH = { trim: 12, stop: 17, ease: 16, clear: 36, pause: 0.5 }, slPathG = { d: 0, stop: false }
+const slLineEnd = L => L.len - (FAUST_NET.version ? SL_PATH.trim : 0)
+const slPathSignal = (jx, jz) => slJunction(jx, jz) || faustStreets(slState.seed, slState.S).signal(jx, jz)
+function slPathRun(legs, t, d0, d1, v, rest0, rest1) {
+  const L = d1 - d0, E = SL_PATH.ease
+  if (L < 1e-6) return t
+  if (rest0 && rest1 && L < 2 * E) { const D = 1.5 * L / v; legs?.push([t, d0, t + D, d1, 1, true]); return t + D }
+  const a = rest0 ? Math.min(E, L) : 0, b = rest1 ? Math.min(E, L - a) : 0
+  if (a > 0) { const D = Math.PI / 2 * a / v; legs?.push([t, d0, t + D, d0 + a, 1, false]); t += D }
+  if (L - a - b > 1e-6) { const D = (L - a - b) / v; legs?.push([t, d0 + a, t + D, d1 - b, 0, false]); t += D }
+  if (b > 0) { const D = Math.PI / 2 * b / v; legs?.push([t, d1 - b, t + D, d1, 0, true]); t += D }
+  return t
+}
+function slPathLegs(C, len, t0, v, phase, end, due, hold = -1) {
+  if (!(len > 1e-6)) return [[t0, 0, t0, 0, 0, false]]
+  const legs = [], E = SL_PATH.ease; let t = t0, d = 0, rest = false, p0 = 0
+  for (const [sd, jx, jz, ax] of C) {
+    if (sd < d - 0.05 || sd >= len) continue
+    const at = Math.max(d, sd), tA = slPathRun(null, t, d, at, v, rest, false)
+    const tGo = slPathSignal(jx, jz) ? slGreenAt(jx, jz, ax, (tA + phase) * 1000) / 1000 - phase : tA, stop = tGo > tA + 0.05
+    t = slPathRun(legs, t, d, at, v, rest, stop)
+    if (stop && tGo > t + 0.05) { legs.push([t, at, tGo, at, 4]); t = tGo }
+    d = at; rest = stop; p0 = at + SL_PATH.clear
+  }
+  if (due === undefined) { slPathRun(legs, t, d, len, v, rest, end); return legs }
+  const free = slPathRun(null, 0, d, len, v, rest, false), S = due - t - free
+  if (S < -1e-6) return null
+  p0 = Math.min(len, Math.max(p0, d + (rest ? E : 0)))
+  if (hold - E >= p0 && hold < len && S >= slPathRun(null, 0, d, hold, v, rest, true) + slPathRun(null, 0, hold, len, v, true, false) - free + SL_PATH.pause) {
+    t = slPathRun(legs, t, d, hold, v, rest, true)
+    const go = due - slPathRun(null, 0, hold, len, v, true, false)
+    if (go > t + 1e-6) { legs.push([t, hold, go, hold, 4]); t = go }
+    slPathRun(legs, t, hold, len, v, true, false)
+    return legs
+  }
+  t = slPathRun(legs, t, d, p0, v, rest, false)
+  if (S > 1e-6 && len - p0 > 1e-6) { const D = (len - p0) / v, k = Math.min(1, S / D); legs.push([t, p0, t + D * (1 + k), len, 2, false, k]); t += D * (1 + k) }
+  else t = slPathRun(legs, t, p0, len, v, false, false)
+  if (due > t + 1e-6) legs.push([t, len, due, len, 4])
+  if (!legs.length) legs.push([t0, 0, t0, 0, 0, false])
+  return legs
+}
+function slLegAt(legs, u, o) {
+  let lo = 0, hi = legs.length - 1
+  while (hi > lo) { const m = (lo + hi + 1) >> 1; if (legs[m][0] <= u) lo = m; else hi = m - 1 }
+  const g = legs[lo], f = g[2] > g[0] ? Math.min(1, Math.max(0, (u - g[0]) / (g[2] - g[0]))) : 0
+  if (g[4] === 4) { o.d = g[1]; o.stop = true; return o }
+  const ee = g[4] === 2 ? f + g[6] * Math.sin(2 * Math.PI * f) / (2 * Math.PI) : g[4] && g[5] ? f * f * (3 - 2 * f) : g[4] ? 1 - Math.cos(f * Math.PI / 2) : g[5] ? Math.sin(f * Math.PI / 2) : f
+  o.d = g[1] + (g[3] - g[1]) * ee; o.stop = f >= 1 && lo === legs.length - 1; return o
+}
+function slPathPlan(L, r, lv, P) {
+  if (r._pp && r._ppL === L && r._ppT === r._lap && r._ppV === lv && r._ppP === P) return r._pp
+  const X = slLinePath(L, 1), N = slLinePath(L, -1), ph = ((r._off % 24) + 24) % 24
+  const pp = { x: X ? slPathLegs(X.C, X.len, r._lap.T, lv, ph, true) : null, n: null, n0: Infinity }
+  if (N) {
+    const plan = u => slPathLegs(N.C, N.len, u, lv, ph, false, P, N.W)
+    let us = P - N.len / lv, legs = plan(us), k = 0
+    while (!legs && k++ < 240) legs = plan(us -= 0.5)
+    if (legs && k) for (let i = 0, hi = us + 0.5; i < 8; i++) { const m = (us + hi) / 2, g = plan(m); if (g) { us = m; legs = g } else hi = m }
+    if (legs) { pp.n = legs; pp.n0 = us }
+  }
+  r._ppL = L; r._ppT = r._lap; r._ppV = lv; r._ppP = P
+  return (r._pp = pp)
+}
 function slLap(L, v, phase = 0) {
   const lkey = v + ':' + phase
   let lap = L.laps.get(lkey); if (lap) return lap
-  const legs = [], dir = L.dir; let t = 0, s = 0
+  const legs = [], dir = L.dir, E = slLineEnd(L); let t = 0, s = L.len - E
   for (let j = 1; j * 96 < L.len; j++) {
     const sStop = j * 96 - 20.5, tArrive = t + (sStop - s) / v, along = dir > 0 ? L.from + j * 96 : L.to - j * 96
     const jx = L.axis === 'x' ? along : L.c, jz = L.axis === 'x' ? L.c : along
@@ -60844,7 +60927,7 @@ function slLap(L, v, phase = 0) {
     if (stop) legs.push([tArrive, sStop, tGo, sStop, 4])
     t = tGo; s = sStop
   }
-  const tEnd = t + (L.len - s) / v; legs.push([t, s, tEnd, L.len, legs.at(-1)?.[4] === 4 ? 1 : 0, false])
+  const tEnd = t + (E - s) / v; legs.push([t, s, tEnd, E, legs.at(-1)?.[4] === 4 ? 1 : 0, false])
   lap = { legs, T: tEnd, period: Math.ceil(tEnd / 24 + 0.5) * 24 }
   L.laps.set(lkey, lap)
   return lap
@@ -60887,7 +60970,7 @@ function slLineEval(L, t) {
     const cyc = Math.floor((ts - r._off) / P)
     e.exit = false; e.tail = u >= lap.T; e.cyc = cyc
     if (!e.tail && r._xc === cyc - 1 && r._gone !== cyc - 1) { e.tail = true; e.cyc = cyc - 1; e.u = u += P }
-    if (e.tail) { e.hidden = true; e.s = L.len + (u - lap.T) * lv; e.mode = 3; e.v = lv; ord[act++] = e; continue }
+    if (e.tail) { e.hidden = true; e.s = slLineEnd(L) + (u - lap.T) * lv; e.mode = 3; e.v = lv; ord[act++] = e; continue }
     let lo = 0, hi = lap.legs.length - 1
     while (hi > lo) { const m = (lo + hi + 1) >> 1; if (lap.legs[m][0] <= u) lo = m; else hi = m - 1 }
     const g = lap.legs[lo], f = g[2] > g[0] ? Math.min(1, (u - g[0]) / (g[2] - g[0])) : 0
@@ -60909,7 +60992,7 @@ function slLineEval(L, t) {
     if (cur.s > cap) {
       cur.s = cap
       if (cur.s < 0) cur.hidden = true
-      else { if (cur.hidden && cur.s < L.len) cur.hidden = false
+      else { if (cur.hidden && cur.s < slLineEnd(L)) cur.hidden = false
         if (!cur.hidden) { cur.mode = lead.mode; cur.v = lead.v } }
     }
   }
@@ -60926,18 +61009,18 @@ function slLineEval(L, t) {
     }
     if (e.u < P && r._en !== e.cyc) { e.hidden = true; r._gone = e.cyc }
     if (!e.hidden) continue
+    const pp = slPathPlan(L, r, lv, P)
     if (X && r._gone !== e.cyc) {
-      const d = e.s - L.len
-      slExitAt(X, Math.min(d, X.len), e)
+      const g = slLegAt(pp.x, e.u, slPathG)
+      slExitAt(X, g.d, e)
       if (unseen(e.x, e.z)) r._gone = e.cyc
-      else { e.hidden = false; e.exit = true; r._xc = e.cyc; if (d > X.len) { e.mode = 4; e.v = 0 } continue }
+      else { e.hidden = false; e.exit = true; r._xc = e.cyc; e.s = slLineEnd(L) + g.d; if (g.stop) { e.mode = 4; e.v = 0 } continue }
     }
-    if (e.u >= P || !N) continue
-    const q = (P - e.u) * lv
-    if (q > N.len) continue
-    slExitAt(N, N.len - q, e)
+    if (e.u >= P || !N || e.u < pp.n0) continue
+    const g = slLegAt(pp.n, e.u, slPathG)
+    slExitAt(N, g.d, e)
     if (r._en !== e.cyc + 1) { if (!unseen(e.x, e.z)) continue; r._en = e.cyc + 1 }
-    e.hidden = false; e.exit = true
+    e.hidden = false; e.exit = true; e.s = L.len - slLineEnd(L) - (N.len - g.d); if (g.stop) { e.mode = 4; e.v = 0 }
   }
 }
 const slLineExit = L => slLinePath(L, 1)
@@ -60946,7 +61029,7 @@ function slLinePath(L, sg) {
   if (L[key] !== undefined) return L[key]
   L[key] = null
   if (!FAUST_NET.version) return null
-  const net = faustNet(slState.seed, slState.S), H = slState.S / 2, endA = (L.dir > 0) === (sg > 0) ? L.to : L.from, E0 = slLineXZ(L, endA, {})
+  const net = faustNet(slState.seed, slState.S), H = slState.S / 2, endA = (L.dir > 0) === (sg > 0) ? L.to : L.from, E0 = slLineXZ(L, endA + (endA === L.to ? -1 : 1) * (L.len - slLineEnd(L)), {})
   const fx = L.axis === 'x' ? L.dir * sg : 0, fz = L.axis === 'x' ? 0 : L.dir * sg, ex = E0.x, ez = E0.z, rx = Math.sin(E0.yaw) * sg, rz = Math.cos(E0.yaw) * sg
   let gx = Math.round((L.axis === 'x' ? endA : L.c) / 96), gz = Math.round((L.axis === 'x' ? L.c : endA) / 96), hx = fx, hz = fz, tot = 0
   const segW = (dx, dz) => {
@@ -60958,11 +61041,14 @@ function slLinePath(L, sg) {
   const pts = [[ex, ez]], meet = (p, u, q, v) => { const c = u[0] * v[1] - u[1] * v[0]; if (Math.abs(c) < 0.2) return [(p[0] + q[0]) / 2, (p[1] + q[1]) / 2]
     const t = ((q[0] - p[0]) * v[1] - (q[1] - p[1]) * v[0]) / c; return [p[0] + u[0] * t, p[1] + u[1] * t] }
   let lp = [ex, ez], lu = [rx, rz], end = null
+  const C = [], J0 = net.vtx(gx, gz)
   for (let leg = 0; leg < 10 && tot < 400; leg++) {
     let d = null, w = 0
-    for (const o of leg ? [[hx, hz], [hz, -hx], [-hz, hx]] : [[hz * sg, -hx * sg], [hx, hz], [-hz * sg, hx * sg]]) if ((w = segW(o[0], o[1]))) { d = o; break }
+    const near = [-hz * sg, hx * sg]
+    for (const o of leg ? [[hx, hz], near, [hz * sg, -hx * sg]] : [near, [hx, hz], [hz * sg, -hx * sg]]) if ((w = segW(o[0], o[1]))) { d = o; break }
     if (!d) break
-    const A = net.vtx(gx, gz), B = net.vtx(gx + d[0], gz + d[1]), off = w >= 20 ? Math.min(w / 4, 7) : 2, l = Math.hypot(B[0] - A[0], B[1] - A[1]), u = [(B[0] - A[0]) / l, (B[1] - A[1]) / l]
+    if (d !== near) { const J = net.vtx(gx, gz); C.push([J[0], J[1], gx * 96, gz * 96, (sg > 0 ? hx : d[0]) ? 'x' : 'z']) }
+    const A = net.vtx(gx, gz), B = net.vtx(gx + d[0], gz + d[1]), off = w >= 26 ? 8.3 : w >= 20 ? 5.6 : 2, l = Math.hypot(B[0] - A[0], B[1] - A[1]), u = [(B[0] - A[0]) / l, (B[1] - A[1]) / l]
     const p = [A[0] - u[1] * off * sg, A[1] + u[0] * off * sg], c = meet(lp, lu, p, u)
     if (leg || (c[0] - ex) * rx + (c[1] - ez) * rz > 1) pts.push(c)
     else pts.push([ex + rx * 6, ez + rz * 6], [p[0] + u[0] * 12, p[1] + u[1] * 12])
@@ -60983,7 +61069,13 @@ function slLinePath(L, sg) {
   Pt.push(pts[n - 1])
   const P = [Pt[0]], cum = [0]
   for (const p of Pt) { const q = P.at(-1), l = Math.hypot(p[0] - q[0], p[1] - q[1]); if (l > 0.05) { P.push(p); cum.push(cum.at(-1) + l) } }
-  return (L[key] = { P, cum, len: cum.at(-1) })
+  const stopAt = (x, z, d0 = 0) => { let b = 0, bd = Infinity
+    for (let i = 1; i < P.length; i++) { if (cum[i] < d0) continue
+      const A = P[i - 1], sx = P[i][0] - A[0], sz = P[i][1] - A[1], l2 = sx * sx + sz * sz, f = l2 > 0 ? Math.min(1, Math.max(0, ((x - A[0]) * sx + (z - A[1]) * sz) / l2)) : 0, q = Math.hypot(A[0] + sx * f - x, A[1] + sz * f - z)
+      if (q < bd) { bd = q; b = cum[i - 1] + (cum[i] - cum[i - 1]) * f } }
+    return Math.max(0, b - SL_PATH.stop) }
+  const Cs = C.map(([x, z, jx, jz, ax]) => [stopAt(x, z), jx, jz, ax]).sort((a, b) => a[0] - b[0])
+  return (L[key] = { P, cum, len: cum.at(-1), C: Cs, W: sg < 0 ? stopAt(J0[0], J0[1], cum.at(-1) - 60) : -1 })
 }
 function slRideUnseen(x, z) {
   const R = STREET.draw.bike + 15
