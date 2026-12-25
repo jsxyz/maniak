@@ -43064,6 +43064,7 @@ function periodSetup(gltf) {
   }
   periodInstInit(F)
   F.ready = true
+  periodDoorsPost()
   if (typeof objGroup !== 'undefined' && objGroup) {
     for (const m of Object.values(F.wheels)) if (m.parent !== objGroup) objGroup.add(m)
     for (const m of F.inst?.meshes.values() || []) if (m.parent !== objGroup) objGroup.add(m)
@@ -43206,22 +43207,34 @@ function periodPaint(paint) {
   }
   return F.paints.get(key)
 }
+function periodPlan(K, o) {
+  const V = K.drive ? vehicleOf(K) : VEHICLES.find(v => v.wreck === K.name), row = V && VEHICLE_STYLES[V.name]
+  if (!row) return null
+  const v = row[variantAt(V, o.seed, o.id)] || row[0], h = Math.imul((o.seed || (o.id ?? 0) + 1) ^ 0x5bd1e995, 0x27d4eb2d) >>> 0
+  const cab = !!v.taxi && (h >>> 12) % 100 < v.taxi * 100, style = cab ? 'taxi' : v.style, paints = cab ? v.taxiPaints : v.paints, paint = paints[h % paints.length]
+  return K.drive ? { key: style + ':' + paint.join(','), style, paint, wheels: v.wheels, shape: V.name } : { key: 'wreck:' + PERIOD.wreck[style], style: PERIOD.wreck[style], wreck: true }
+}
 function periodLook(K, o) {
   if (!periodFleet) periodLoad()
   if (!periodFleet?.ready) return null
   const id = o.id ?? -1, c = periodOf.get(id)
   if (c && c.k === o.k && c.seed === o.seed && c.sq === squadIds.has(id)) return c.P
-  const V = K.drive ? vehicleOf(K) : VEHICLES.find(v => v.wreck === K.name), row = V && VEHICLE_STYLES[V.name]
-  let P = null
-  if (row) {
-    const v = row[variantAt(V, o.seed, o.id)] || row[0], h = Math.imul((o.seed || (o.id ?? 0) + 1) ^ 0x5bd1e995, 0x27d4eb2d) >>> 0
-    const cab = !!v.taxi && (h >>> 12) % 100 < v.taxi * 100, style = cab ? 'taxi' : v.style, paints = cab ? v.taxiPaints : v.paints, paint = paints[h % paints.length]
-    P = K.drive ? { key: style + ':' + paint.join(','), style, paint, wheels: v.wheels, shape: V.name } : { key: 'wreck:' + PERIOD.wreck[style], style: PERIOD.wreck[style], wreck: true }
-    if (!periodFleet.geo[P.style + (P.wreck ? '_wreck' : '_lod0')]) P = null
-  }
+  let P = periodPlan(K, o)
+  if (P && !periodFleet.geo[P.style + (P.wreck ? '_wreck' : '_lod0')]) P = null
   periodOf.set(id, { k: o.k, seed: o.seed, sq: squadIds.has(id), P })
   return P
 }
+let periodDoorTable = null
+function periodDoorsOut() {
+  const F = periodFleet; if (!F?.ready) return null
+  const out = {}
+  for (const k of Object.keys(F.geo)) {
+    const s = /^(\w+?)_lod0$/.exec(k)?.[1]; if (!s || s === 'wheel' || k.startsWith('wheel_')) continue
+    const g = periodBody({ style: s }, 0, false); out[s] = g?.index ? carTriInfo(carSrc(g)).doors : {}
+  }
+  return out
+}
+function periodDoorsPost() { if (simWorker && periodFleet?.ready) simWorker.postMessage(['doors', periodDoorsOut()]) }
 function periodBody(P, lod, wheels) {
   const F = periodFleet, key = P.style + ':' + lod + (wheels ? ':' + P.wheels + ':' + P.shape : '')
   if (!F.whole.has(key)) {
@@ -43440,10 +43453,10 @@ function carPeriodGeo(P) { const root = periodModel(P, false); return root.child
 function carDoorsOf(o) {
   const name = vehicleOf(o.K)?.name
   if (!name || !o.V) return []
-  const m = carPartOf(o)?.m || 0, P = carPeriod(o), has = id => OBJECTS.some(K => K.doorOf === name && K.door === id)
+  const m = carPartOf(o)?.m || 0, P = carPeriod(o) || !periodFleet?.ready && periodDoorTable && periodPlan(o.K, o), has = id => OBJECTS.some(K => K.doorOf === name && K.door === id)
+  const D = !P || P.wreck ? null : periodFleet?.ready ? (g => g?.index && carTriInfo(carSrc(g)).doors || {})(carPeriodGeo(P)) : periodDoorTable?.[P.style]
   let list
-  if (P) {
-    const g = carPeriodGeo(P), D = g?.index && carTriInfo(carSrc(g)).doors || {}
+  if (D) {
     list = Object.entries(D).map(([bit, b]) => { const id = Object.keys(CAR_DOOR_BITS).find(k => CAR_DOOR_BITS[k] === +bit), mid = b.lo.map((v, i) => (v + b.hi[i]) / 2), s = Math.sign(mid[0]) || 1
       return { id, bit: +bit, s, mid, top: b.hi[1], seat: id === 'fl' ? 0 : id === 'fr' ? 1 : -1 } })
   } else list = vehicleDoors(name)
@@ -51978,6 +51991,7 @@ function simServe() {
     else if (m[0] === 'x') linkGone(m[1])
     else if (m[0] === 'start') { Object.assign(settings, m[1].settings); landingSeed = m[1].seed; serveCode = m[1].code || ''; startServer() }
     else if (m[0] === 'set') Object.assign(settings, m[1])
+    else if (m[0] === 'doors') periodDoorTable = m[1] && typeof m[1] === 'object' ? m[1] : null
     else if (m[0] === 'ask') {
       let ok = true, v
       const said = sysTap = []
@@ -52099,7 +52113,7 @@ async function startSimHost() {
     else if (m[0] === 'x') { linkGone(m[1]); const rc = simRemote.get(m[1]); if (rc) { simRemote.delete(m[1]); try { rc.close() } catch (x) { failCount('simRelay:swallow3') } } }
     else if (m[0] === 'r') { const ok = simAsks.get(m[1]); simAsks.delete(m[1]); (m[4] || []).forEach((text, i) => sysMsg(text, m[5]?.[i] === 'a' ? 'a' : 'c')); ok?.({ ok: m[2], value: m[3], said: m[4] || [] }) }
     else if (m[0] === 'say') { if (m[1] === simLocal) sysMsg(m[2], m[3] === 'a' ? 'a' : 'c') }
-    else if (m[0] === 'ready') w.postMessage(['start', { seed, settings: { ...settings } }])
+    else if (m[0] === 'ready') { w.postMessage(['start', { seed, settings: { ...settings } }]); periodDoorsPost() }
   }
 }
 
