@@ -60188,14 +60188,15 @@ function slLineEval(L, t) {
         if (!cur.hidden) { cur.mode = lead.mode; cur.v = lead.v } }
     }
   }
-  const X = slLineExit(L), N = slLinePath(L, -1), lane = L.laneOff * L.dir
+  const X = slLineExit(L), N = slLinePath(L, -1)
   for (let i = 0; i < act; i++) {
     const e = ord[i], r = e.r
     if (r._en === undefined) r._en = e.cyc
     if (!e.tail) {
       if (e.hidden || r._en === e.cyc) continue
       const along = L.dir > 0 ? L.from + e.s : L.to - e.s
-      if (unseen(L.axis === 'x' ? along : L.c - lane, L.axis === 'x' ? L.c + lane : along)) r._en = e.cyc; else e.hidden = true
+      slLineXZ(L, along, slLineV)
+      if (unseen(slLineV.x, slLineV.z)) r._en = e.cyc; else e.hidden = true
       continue
     }
     if (e.u < P && r._en !== e.cyc) { e.hidden = true; r._gone = e.cyc }
@@ -60220,8 +60221,8 @@ function slLinePath(L, sg) {
   if (L[key] !== undefined) return L[key]
   L[key] = null
   if (!FAUST_NET.version) return null
-  const net = faustNet(slState.seed, slState.S), H = slState.S / 2, endA = (L.dir > 0) === (sg > 0) ? L.to : L.from, lane = L.laneOff * L.dir
-  const fx = L.axis === 'x' ? L.dir * sg : 0, fz = L.axis === 'x' ? 0 : L.dir * sg, ex = L.axis === 'x' ? endA : L.c - lane, ez = L.axis === 'x' ? L.c + lane : endA
+  const net = faustNet(slState.seed, slState.S), H = slState.S / 2, endA = (L.dir > 0) === (sg > 0) ? L.to : L.from, E0 = slLineXZ(L, endA, {})
+  const fx = L.axis === 'x' ? L.dir * sg : 0, fz = L.axis === 'x' ? 0 : L.dir * sg, ex = E0.x, ez = E0.z, rx = Math.sin(E0.yaw) * sg, rz = Math.cos(E0.yaw) * sg
   let gx = Math.round((L.axis === 'x' ? endA : L.c) / 96), gz = Math.round((L.axis === 'x' ? L.c : endA) / 96), hx = fx, hz = fz, tot = 0
   const segW = (dx, dz) => {
     if (Math.abs(gx + dx) > H || Math.abs(gz + dz) > H) return 0
@@ -60231,15 +60232,15 @@ function slLinePath(L, sg) {
   }
   const pts = [[ex, ez]], meet = (p, u, q, v) => { const c = u[0] * v[1] - u[1] * v[0]; if (Math.abs(c) < 0.2) return [(p[0] + q[0]) / 2, (p[1] + q[1]) / 2]
     const t = ((q[0] - p[0]) * v[1] - (q[1] - p[1]) * v[0]) / c; return [p[0] + u[0] * t, p[1] + u[1] * t] }
-  let lp = [ex, ez], lu = [fx, fz], end = null
+  let lp = [ex, ez], lu = [rx, rz], end = null
   for (let leg = 0; leg < 10 && tot < 400; leg++) {
     let d = null, w = 0
     for (const o of leg ? [[hx, hz], [hz, -hx], [-hz, hx]] : [[hz * sg, -hx * sg], [hx, hz], [-hz * sg, hx * sg]]) if ((w = segW(o[0], o[1]))) { d = o; break }
     if (!d) break
     const A = net.vtx(gx, gz), B = net.vtx(gx + d[0], gz + d[1]), off = w >= 20 ? Math.min(w / 4, 7) : 2, l = Math.hypot(B[0] - A[0], B[1] - A[1]), u = [(B[0] - A[0]) / l, (B[1] - A[1]) / l]
     const p = [A[0] - u[1] * off * sg, A[1] + u[0] * off * sg], c = meet(lp, lu, p, u)
-    if (leg || (c[0] - ex) * fx + (c[1] - ez) * fz > 1) pts.push(c)
-    else pts.push([ex + fx * 6, ez + fz * 6], [p[0] + u[0] * 12, p[1] + u[1] * 12])
+    if (leg || (c[0] - ex) * rx + (c[1] - ez) * rz > 1) pts.push(c)
+    else pts.push([ex + rx * 6, ez + rz * 6], [p[0] + u[0] * 12, p[1] + u[1] * 12])
     lp = p; lu = u; end = [B[0] - u[1] * off * sg, B[1] + u[0] * off * sg]
     tot += l; gx += d[0]; gz += d[1]; hx = d[0]; hz = d[1]
   }
@@ -60271,15 +60272,39 @@ function slExitAt(X, d, o) {
   const a = P[lo], b = P[hi], f = Math.min(1, Math.max(0, (d - cum[lo]) / (cum[hi] - cum[lo])))
   o.x = a[0] + (b[0] - a[0]) * f; o.z = a[1] + (b[1] - a[1]) * f; o.yaw = Math.atan2(b[0] - a[0], b[1] - a[1])
 }
+const SL_BEND = 8, slLineV = { x: 0, z: 0, yaw: 0 }
+function slLineNodes(L) {
+  if (L._nd) return L._nd
+  const net = faustNet(slState.seed, slState.S), g = Math.round(L.c / 96), j0 = Math.floor(L.from / 96) - 1, j1 = Math.ceil(L.to / 96) + 1, P = []
+  for (let j = j0; j <= j1; j++) P.push(L.axis === 'x' ? net.vtx(j, g) : net.vtx(g, j))
+  return (L._nd = { j0, P })
+}
+function slLineXZ(L, along, o) {
+  const lane = L.laneOff * L.dir
+  if (!FAUST_NET.version) {
+    if (L.axis === 'x') { o.x = along; o.z = L.c + lane; o.yaw = L.dir > 0 ? Math.PI / 2 : -Math.PI / 2 } else { o.x = L.c - lane; o.z = along; o.yaw = L.dir > 0 ? 0 : Math.PI }
+    return o
+  }
+  const N = slLineNodes(L), j = Math.min(Math.max(Math.floor(along / 96), N.j0 + 1), N.j0 + N.P.length - 3), d = along - j * 96, sm = t => t * t * (3 - 2 * t)
+  let x = 0, z = 0, ux = 0, uz = 0
+  const seg = (k, w) => {
+    if (w <= 0) return
+    const A = N.P[k - N.j0], B = N.P[k + 1 - N.j0], dx = B[0] - A[0], dz = B[1] - A[1], l = Math.hypot(dx, dz) || 1, f = (along - k * 96) / 96
+    x += (A[0] + dx * f - dz / l * lane) * w; z += (A[1] + dz * f + dx / l * lane) * w; ux += dx / l * w; uz += dz / l * w
+  }
+  const b = d < SL_BEND ? 0.5 * (1 - sm(Math.max(0, d) / SL_BEND)) : 0, a = d > 96 - SL_BEND ? 0.5 * (1 - sm(Math.max(0, 96 - d) / SL_BEND)) : 0
+  seg(j, 1 - a - b); seg(j - 1, b); seg(j + 1, a)
+  o.x = x; o.z = z; o.yaw = Math.atan2(ux * L.dir, uz * L.dir)
+  return o
+}
 function slRider(L, R, t, o) {
   slLineEval(L, t)
   const e = L._eval[R._li]
   if (!e || e.hidden) { o.hidden = true; return o }
   o.hidden = false; o.s = e.s; o.mode = e.mode; o.v = e.v
   if (e.exit) { o.x = e.x; o.z = e.z; o.yaw = e.yaw; return o }
-  const along = L.dir > 0 ? L.from + o.s : L.to - o.s, lane = L.laneOff * L.dir
-  if (L.axis === 'x') { o.x = along; o.z = L.c + lane; o.yaw = L.dir > 0 ? Math.PI / 2 : -Math.PI / 2 }
-  else { o.x = L.c - lane; o.z = along; o.yaw = L.dir > 0 ? 0 : Math.PI }
+  const along = L.dir > 0 ? L.from + o.s : L.to - o.s
+  slLineXZ(L, along, o)
   if (!FAUST_NET.version && Math.abs(L.c) < 192 && Math.abs(along) < 183.5) o.hidden = true
   return o
 }
@@ -61084,11 +61109,11 @@ function slAround(x, z, R, T, fn, skip, warm = false, sink = null) {
 const slAroundPose = SL_POSE()
 function slLinesNear(x, z, R) {
   const st = slState, A = st.S * 48, out = []
-  for (let k = Math.ceil((x - R - 9) / 96); k * 96 <= x + R + 9; k++) {
+  for (let k = Math.ceil((x - R - 32) / 96); k * 96 <= x + R + 32; k++) {
     const c = k * 96; if (Math.abs(c) >= A) continue
     slBikeRuns('z', k).forEach(([s0, s1, w], ri) => { if (z + R >= s0 && z - R <= s1) out.push(slLine('z', c, 1, ri, s0, s1, w), slLine('z', c, -1, ri, s0, s1, w)) })
   }
-  for (let k = Math.ceil((z - R - 9) / 96); k * 96 <= z + R + 9; k++) {
+  for (let k = Math.ceil((z - R - 32) / 96); k * 96 <= z + R + 32; k++) {
     const c = k * 96; if (Math.abs(c) >= A) continue
     slBikeRuns('x', k).forEach(([s0, s1, w], ri) => { if (x + R >= s0 && x - R <= s1) out.push(slLine('x', c, 1, ri, s0, s1, w), slLine('x', c, -1, ri, s0, s1, w)) })
   }
@@ -61382,8 +61407,9 @@ function slHostGridBuild(st, T, nowMs, uMinX, uMinZ, uMaxX, uMaxZ, warmKeys, ful
   const cx = (uMinX + uMaxX) / 2, cz = (uMinZ + uMaxZ) / 2, cr = Math.max(uMaxX - cx, uMaxZ - cz)
   const lines = slLinesNear(cx, cz, cr)
   for (let li = 0; li < lines.length; li++) {
-    const L = lines[li], riders = L.riders, laneCoord = L.axis === 'x' ? L.c + L.laneOff * L.dir : L.c - L.laneOff * L.dir, tile = Math.floor(laneCoord / 8)
-    const laneWanted = L.axis === 'x' ? (G.wantZ.has(tile) || G.fastZ.has(tile)) : (G.wantX.has(tile) || G.fastX.has(tile))
+    const L = lines[li], riders = L.riders, laneCoord = L.axis === 'x' ? L.c + L.laneOff * L.dir : L.c - L.laneOff * L.dir, wX = L.axis === 'x' ? G.wantZ : G.wantX, fX = L.axis === 'x' ? G.fastZ : G.fastX
+    let laneWanted = false
+    for (let tile = Math.floor((laneCoord - 23) / 8); tile <= Math.floor((laneCoord + 23) / 8) && !laneWanted; tile++) laneWanted = wX.has(tile) || fX.has(tile)
     for (let ri = 0; ri < riders.length; ri++) {
       const ag = riders[ri]
       if (!laneWanted && !st.byId.has(ag.id)) continue
@@ -61392,7 +61418,7 @@ function slHostGridBuild(st, T, nowMs, uMinX, uMinZ, uMaxX, uMaxZ, warmKeys, ful
         slLineEval(L, T); const e = ag._li !== undefined && ag._lapL === L ? L._eval[ag._li] : null
         if (e) {
           if (e.hidden) continue
-          const along = L.dir > 0 ? L.from + e.s : L.to - e.s, lane = L.laneOff * L.dir, x = e.exit ? e.x : L.axis === 'x' ? along : L.c - lane, z = e.exit ? e.z : L.axis === 'x' ? L.c + lane : along, box = slHostRiderBox
+          const along = L.dir > 0 ? L.from + e.s : L.to - e.s, V = e.exit ? null : slLineXZ(L, along, slLineV), x = e.exit ? e.x : V.x, z = e.exit ? e.z : V.z, box = slHostRiderBox
           box[0] = x - 2; box[1] = z - 2; box[2] = x + 2; box[3] = z + 2
           if (!slHostBoxWanted(G, box, false) && !slHostBoxWanted(G, box, true)) continue
         }
@@ -61549,6 +61575,8 @@ function slHostTick() {
       if (still) {
         if (p.v < 2.5) return
         const pf = hl - Math.abs(al), ps = hw - Math.abs(ac), sa = al >= 0 ? 1 : -1
+        if (ag.kind === SL_K.cyclist) { const [ex, ez] = slCarExtent(o.K), sy = Math.sin(p.yaw || 0), cy = Math.cos(p.yaw || 0)
+          if ((Math.abs(sy * fx + cy * fz) < Math.abs(cy * fx - sy * fz) ? ez + 1.1 - Math.abs(al) : ex + 0.3 + SL_NUDGE.clear - Math.abs(ac)) <= SL_NUDGE.max - 0.2) return }
         const pHit = px === p.x && pz === p.z ? p : Object.assign(slAroundPose, p, { x: px, z: pz })
         return ps <= pf ? slKnock(ag, pHit, -fz * side, fx * side, 1.5, null, T, ps + 0.6) : slKnock(ag, pHit, fx * sa, fz * sa, 1.5, null, T, pf + 0.6)
       }
@@ -63334,19 +63362,20 @@ function slNudge(ag, p, pushers, cell, dt) {
     } else {
       const B = c.r + N.hold
       if (dx > B || dx < -B || dz > B || dz < -B) continue
-      const al = dx * c.fx + dz * c.fz, ac = dz * c.fx - dx * c.fz
+      const al = dx * c.fx + dz * c.fz, ac = dz * c.fx - dx * c.fz, la = ag.kind === SL_K.cyclist && c.still && pv > 1 ? Math.min(pv * N.look, N.lookMax) / pv : 0
+      const va = (pvx * c.fx + pvz * c.fz) * la, alLo = Math.min(al, al + va), alHi = Math.max(al, al + va)
       const vn = pvz * c.fx - pvx * c.fz, cross = c.still && Math.abs(pvx * c.fx + pvz * c.fz) < Math.abs(vn)
       const wl = cross && ac * vn < 0 ? c.w + Math.min(1.5, Math.abs(vn) * 0.8) : c.w
-      if (al < -c.back - N.hold || al > c.ahead + N.hold || Math.abs(ac) > wl + N.hold) continue
+      if (alHi < -c.back - N.hold || alLo > c.ahead + N.hold || Math.abs(ac) > wl + N.hold) continue
       near = true; if (c.prop) prop = true; else car = true
-      if (al < -c.back || al > c.ahead || Math.abs(ac) >= wl) continue
+      if (alHi < -c.back || alLo > c.ahead || Math.abs(ac) >= wl) continue
       const ck = c.prop ? blk : wBlk
       if (cross) {
         const end = al >= 0 ? 1 : -1, pad = c.prop ? 0.15 : 0.8
         let needA = end * ((end > 0 ? c.ahead : c.back) + pad) - al
         if (ck(p.x + tx + c.fx * needA, p.z + tz + c.fz * needA)) {
           const alt = -end * ((-end > 0 ? c.ahead : c.back) + pad) - al
-          if (!ck(p.x + tx + c.fx * alt, p.z + tz + c.fz * alt)) needA = alt
+          if (!ck(p.x + tx + c.fx * alt, p.z + tz + c.fz * alt) && !(ag.kind === SL_K.cyclist && !c.prop && Math.abs(alt) > N.max - 0.2)) needA = alt
           else if (c.prop) car = true
         }
         tx += c.fx * needA; tz += c.fz * needA; continue
@@ -63355,7 +63384,7 @@ function slNudge(ag, p, pushers, cell, dt) {
       let need = side * c.w - ac
       if (ck(p.x + tx - c.fz * need, p.z + tz + c.fx * need)) {
         const alt = -side * c.w - ac
-        if (!ck(p.x + tx - c.fz * alt, p.z + tz + c.fx * alt)) need = alt
+        if (!ck(p.x + tx - c.fz * alt, p.z + tz + c.fx * alt) && !(ag.kind === SL_K.cyclist && !c.prop && Math.abs(alt) > N.max - 0.2)) need = alt
         else if (c.prop) car = true
       }
       tx -= c.fz * need; tz += c.fx * need
@@ -63450,8 +63479,8 @@ function slFrame(t, dt, obl) {
       const le = !st.byId.has(ag.id) && ag._lapL === L && L._eval?.[ag._li]
       if (le) {
         if (le.hidden) { ag._av = null; continue }
-        const along = L.dir > 0 ? L.from + le.s : L.to - le.s, lane = L.laneOff * L.dir
-        const rx = le.exit ? le.x : L.axis === 'x' ? along : L.c - lane, rz = le.exit ? le.z : L.axis === 'x' ? L.c + lane : along, d2 = (rx - cx) * (rx - cx) + (rz - cz) * (rz - cz)
+        const along = L.dir > 0 ? L.from + le.s : L.to - le.s, V = le.exit ? null : slLineXZ(L, along, slLineV)
+        const rx = le.exit ? le.x : V.x, rz = le.exit ? le.z : V.z, d2 = (rx - cx) * (rx - cx) + (rz - cz) * (rz - cz)
         if (d2 > rideCut2 || d2 > 196 && !seen(rx, faustGroundY(rx, rz) + 1, rz, d2 <= rideAv2 ? 15 : 4)) { ag._av = null; continue }
       }
       ag.line = L; lineR.push(ag)
@@ -68769,11 +68798,17 @@ function festLines(out) {
   const st = slState
   if (!st || !festMemo) return out
   const plan = festPlan(st.seed, st.S)
-  const lines = [...plan.parades.map(p => [p.pts, false]), ...plan.diwali.map(f => [f.cor.pts.map(p => [p[0], p[1]]), true])]
-  return lines.length ? out.filter(L => !lines.some(([P, open]) => { const a = L.axis === 'z' ? [L.c, L.from] : [L.from, L.c], b = L.axis === 'z' ? [L.c, L.to] : [L.to, L.c]
-    const n = Math.max(2, Math.ceil(Math.hypot(b[0] - a[0], b[1] - a[1]) / 16))
-    for (let k = 0; k <= n; k++) { const u = k / n; if (festSegDist(a[0] + (b[0] - a[0]) * u, a[1] + (b[1] - a[1]) * u, P, open) < 3) return true }
-    return false })) : out
+  let lines = null
+  return out.filter(L => {
+    if (L._festP !== plan) {
+      lines ||= [...plan.parades.map(p => [p.pts, false]), ...plan.diwali.map(f => [f.cor.pts.map(p => [p[0], p[1]]), true])]
+      L._festP = plan
+      L._fest = lines.some(([P, open]) => { const n = Math.max(2, Math.ceil(L.len / 16))
+        for (let k = 0; k <= n; k++) { const V = slLineXZ(L, L.from + L.len * k / n, slLineV); if (festSegDist(V.x + Math.cos(V.yaw) * L.laneOff, V.z - Math.sin(V.yaw) * L.laneOff, P, open) < 3) return true }
+        return false })
+    }
+    return !L._fest
+  })
 }
 const festGeo = (build, cap) => drain(festGeoSteps(build, cap))
 function* festGeoSteps(build, cap = 262144) {
