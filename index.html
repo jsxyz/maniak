@@ -24783,6 +24783,16 @@ const background = (() => {
   const leasePost = ms => { try { if (typeof peerChan !== 'undefined' && peerChan) peerChan.postMessage({ k: ms ? 'lease' : 'free', id: PEER.id, ms }) } catch (e) {} }
   let yielding = false, yieldUntil = -Infinity, gpuWaiting = 0, yieldAccMs = 0, yieldAccKB = 0
   const YIELD_BATCH_MS = 1.5, YIELD_BATCH_KB = 256
+  const BG_DUTY = 0.05, BUSY_FRAME_MS = 25, BUSY_JS_MS = 11, DUTY_WINDOW_MS = 1000, FRAME_SLICE_MS = 0.7, FRAME_SLICE_URGENT_MS = 2, FRAME_STEP_MS = 2, FRAME_KIND_MS = 16
+  const bgKindMax = new Map(), bgKindOf = j => j.kind ??= j.key.split(/[: ]/, 1)[0]
+  const bgFrameOk = j => (j.n ? j.maxMs : kindFirst.get(bgKindOf(j))) <= FRAME_STEP_MS && !((bgKindMax.get(bgKindOf(j)) || 0) >= FRAME_KIND_MS)
+  const busyPump = () => {
+    const fr = frameLog.at(-1)
+    if (!fr || !(fr.ms >= BUSY_FRAME_MS) || !(fr.js >= BUSY_JS_MS)) return false
+    let bg = 0, ms = 0
+    for (let k = frameLog.length - 1; k >= 0 && ms < DUTY_WINDOW_MS; k--) { bg += frameLog[k].bg || 0; ms += frameLog[k].ms || 0 }
+    return bg < BG_DUTY * ms
+  }
   const gpuWork = () => gpuOpen.links + gpuOpen.shaders + (gpuOpen.uploads || 0)
   const gpuNow = j => j.gpu || yielding && GPU_PHASE.test(j.phase || '')
   let lookPumpSet = false, slicedAt = -1, scheduled = false, order = 0, current = null, gpuPause = false, fairTurn = false, fairSkip = false, fairLeft = Infinity
@@ -24852,31 +24862,31 @@ const background = (() => {
     scheduled = false
     try { slice(deadline) } finally { if ([...jobs.values()].some(j => !j.waiting)) schedule() }
   }
-  function slice(deadline, onlyLook = false) {
+  function slice(deadline, onlyLook = false, inFrame = false) {
     const rush = typeof startingGame !== 'undefined' && startingGame
     const hidden = typeof document !== 'undefined' && document.hidden, lastFr = frameLog.at(-1)
     let slow = false
     if ((lastFr?.ms || 0) >= 40) for (const k of jobs.keys()) if (k.startsWith('rig:') || k === 'street-kit') { slow = true; break }
     const play = livePlay() && !hostLoading && !hidden && !slow
     const start = realNow(), deferred = new Set()
-    slicedAt = frameNo
+    if (!inFrame) slicedAt = frameNo
     if (onlyLook) for (const j of jobs.values()) if (j.key !== 'look' && j.key !== 'real-textures') deferred.add(j)
     let steps = 0
     const soft = paceOff(), upCap = uploadCapKB()
     const rest = (!rush || !document.hasFocus()) && !soft && (gpuLast.links || gpuLast.upKB > upCap)
-    if (rest) { stats.rests = (stats.rests || 0) + 1; gpuLast = gpuNone }
+    if (rest && !inFrame) { stats.rests = (stats.rests || 0) + 1; gpuLast = gpuNone }
     const gated = !rest && !soft && fenceOn && signaledFrame < gateFrame && gateHeld < 120 && realNow() - gateAt < 100
-    if (gated) { gateHeld++; stats.gated = (stats.gated || 0) + 1 }
-    else if (!rest) gateHeld = 0
+    if (gated) { if (!inFrame) gateHeld++; stats.gated = (stats.gated || 0) + 1 }
+    else if (!rest && !inFrame) gateHeld = 0
     const yieldGpu = typeof peerPlaying === 'function' && peerPlaying()
     strict = yieldGpu && typeof peerStrict === 'function' && peerStrict()
     yielding = yieldGpu
     if (yieldGpu) heldAt = realNow()
     gpuPause = rest || gated || yieldGpu && (realNow() < yieldUntil || gpuWaiting >= (strict ? PEND_YIELD_MAX : SIB_BATCH) || leaseBusy())
-    const fair = !onlyLook && !rush && !hostLoading && !hidden && livePlay() && fairTurn && (lastFr?.js || 0) >= 11
-    let lookOpen = !rush && !hostLoading && !hidden && livePlay() && !!lookPending
+    const fair = !inFrame && !onlyLook && !rush && !hostLoading && !hidden && livePlay() && fairTurn && (lastFr?.js || 0) >= 11
+    let lookOpen = !inFrame && !rush && !hostLoading && !hidden && livePlay() && !!lookPending
     lookTurned = lookOpen
-    if (!fair) fairTurn = true
+    if (!fair && !inFrame) fairTurn = true
     try {
       let extraCap = 0, maxRunP = -Infinity, fairOpen = fair, fairMs = 0, fairN = 0
       jobListTmp.length = 0; for (const j of jobs.values()) jobListTmp.push(j)
@@ -24887,7 +24897,7 @@ const background = (() => {
       }
       const urgent = maxRunP >= 0.16
       const away = yieldGpu || (rush || hidden || hostLoading) && !document.hasFocus()
-      const cap = away ? LOAD_AWAY_MS : hostLoading ? 4 : rush ? 30 : hidden ? 50 : slow ? 10 : (play && !urgent) ? ((lastFr?.js || 0) >= 11 ? 0.7 : Math.min(1.6, Math.max(0.7, (deadline?.timeRemaining() || 2) * 0.5))) : Math.min(4, Math.max(urgent ? 2 : 1, deadline?.timeRemaining() || 4))
+      const cap = inFrame ? (urgent ? FRAME_SLICE_URGENT_MS : FRAME_SLICE_MS) : away ? LOAD_AWAY_MS : hostLoading ? 4 : rush ? 30 : hidden ? 50 : slow ? 10 : (play && !urgent) ? ((lastFr?.js || 0) >= 11 ? 0.7 : Math.min(1.6, Math.max(0.7, (deadline?.timeRemaining() || 2) * 0.5))) : Math.min(4, Math.max(urgent ? 2 : 1, deadline?.timeRemaining() || 4))
       while (realNow() - start < Math.max(cap, extraCap) || !steps || fairOpen || lookOpen) {
         if (jobListTmp.length !== jobs.size) { jobListTmp.length = 0; for (const j of jobs.values()) jobListTmp.push(j) }
         jobListTmp.sort(yielding ? (a, b) => ((b._p ??= prio(b)) >= 1 || (a._p ??= prio(a)) >= 1 ? b._p - a._p : 0) || a.ranAt - b.ranAt : (a, b) => (b._p ??= prio(b)) - (a._p ??= prio(a)) || a.order - b.order)
@@ -24901,11 +24911,11 @@ const background = (() => {
           const j = jobListTmp[ji]
           if (jobs.get(j.key) !== j) continue
           if (!alive(j)) { finish(j, false); continue }
-          if (!j.waiting && !deferred.has(j) && !(gpuNow(j) && (gpuPause || graphics.state === 'lost' || renderer?.getContext().isContextLost()))) { next = j; break }
+          if (!j.waiting && !deferred.has(j) && !(inFrame && !bgFrameOk(j)) && !(gpuNow(j) && (gpuPause || graphics.state === 'lost' || renderer?.getContext().isContextLost()))) { next = j; break }
         }
         if (!next && lookOpen) { lookOpen = false; next = lookTurn(deferred); lookPick = !!next }
         if (!next) break
-        if (next.cap > extraCap && !hostLoading && !slow && !away) extraCap = next.cap
+        if (next.cap > extraCap && !hostLoading && !slow && !away && !inFrame) extraCap = next.cap
         const j = next, t = realNow(), progs0 = renderer?.info.programs?.length || 0, w0 = gpuWork(), l0 = gpuOpen.links + gpuOpen.shaders, k0 = gpuOpen.upKB; current = j; j.stepAt = t; j.n = (j.n || 0) + 1
         if (fairPick) { stats.fair = (stats.fair || 0) + 1; fairTurn = false }
         j.ranAt = t
@@ -24929,6 +24939,8 @@ const background = (() => {
         }
         const stepMs = realNow() - t; j.lastMs = stepMs; open.bgMs = (open.bgMs || 0) + stepMs; const linked = (renderer?.info.programs?.length || 0) - progs0; current = null
         if (j.n === 1) { j.kind ??= j.key.split(/[: ]/, 1)[0]; kindFirst.set(j.kind, Math.max(kindFirst.get(j.kind) || 0, stepMs)) }
+        if (!(stepMs <= j.maxMs)) j.maxMs = stepMs
+        if (!(stepMs <= bgKindMax.get(bgKindOf(j)))) bgKindMax.set(j.kind, stepMs)
         if (fairPick) { fairMs += stepMs; if (urgent || fairMs >= FAIR_BUDGET_MS || ++fairN >= FAIR_GATE_STEPS) fairOpen = false }
         if (linked > 0 && !soft) { stats.last = j.key; stats.steps++; open.steps.push((fairPick ? '~' : '') + j.key + (j.phase ? '/' + j.phase : '') + ' ' + Math.round(stepMs) + ' +' + linked + 'p'); break }
         if ((stepMs >= 1 || linked > 0) && open.steps.length < 40) open.steps.push((fairPick ? '~' : '') + j.key + (j.phase ? '/' + j.phase : '') + ' ' + Math.round(stepMs) + (linked > 0 ? ' +' + linked + 'p' : ''))
@@ -24955,6 +24967,7 @@ const background = (() => {
     phase(key) { const j = jobs.get(key); return j ? j.phase || '' : null },
     over(ms) { return !!current && realNow() - current.stepAt > ms },
     wake: schedule,
+    framePump() { if (!jobs.size || document.hidden || !busyPump()) return false; stats.busyPumps = (stats.busyPumps || 0) + 1; slice(null, false, true); return true },
     noteProgram(name) { if (open.programs.length < 40) open.programs.push(name) },
     acc(name) { const t = performance.now(); if (name) accMap.set(name, (accMap.get(name) || 0) + t - accT); else accMap.clear(); accT = t },
     accFlush(prefix) { for (const [k, v] of accMap) if (v >= 3 && open.parts.length < 40) open.parts.push((current ? current.key + '/' : '') + prefix + '/' + k + ' ' + Math.round(v)); accMap.clear() },
@@ -84300,6 +84313,7 @@ class Arena extends ENABLE3D.Scene3D {
     const drawMs = drawT0 ? now() - drawT0 : 0
     try { const r = renderer.info.render; infoLog.push([pageLife.frames, r.calls, r.triangles, renderer.info.programs?.length || 0]); if (infoLog.length > 400) infoLog.shift() } catch (e) { failN[192]++ }
     try { background.frameEnd(pageLife.frames, drawMs, phase + (startingGame ? ' start' : ''), gpuQueueTick(pageLife.frames)); gpuTimerPoll() } catch (e) { failN[193]++ }
+    if (phase === 'playing' && !startingGame) try { background.framePump() } catch (e) { frameFailed('background pump', e) }
     try { govern() } catch (e) { failN[194]++ }
     if (drawT0) { msDraw = msDraw * 0.9 + drawMs * 0.1; drawT0 = 0 }
     if (blackbox.on) try { blackbox.frame() } catch (e) { blackbox.on = false; console.warn('blackbox', e) }
