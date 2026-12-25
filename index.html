@@ -35269,9 +35269,9 @@ function* inkPrepSteps(w, h) {
   }
   const into = t => () => { const old = renderer.getRenderTarget(); renderer.setRenderTarget(t); return () => renderer.setRenderTarget(old) }
   for (const r of [P.aaScene, P.aoScene, P.scene, P.composeScene]) if (r) inkPrepare(r)
-  yield* compileObjects(P.aaScene, P.camera, P.aaScene, into(P.outlines ? P.aaTarget : null))
+  yield* compileObjects(P.aaScene, P.camera, P.aaScene, into(P.field ? P.aaTarget : null))
   if (P.outlines) yield* compileObjects(P.aoScene, P.camera, P.aoScene, into(P.aoTarget))
-  if (P.outlines) yield* compileObjects(P.scene, P.camera, P.scene, into(P.field ? P.lineTarget : null))
+  if (P.outlines) yield* compileObjects(P.scene, P.camera, P.scene, into(P.field ? P.lineTarget : P.aaTarget))
   if (P.composeScene) yield* compileObjects(P.composeScene, P.camera, P.composeScene, into(null))
 }
 const realPostTarget = (k, T, tier) =>
@@ -35318,7 +35318,7 @@ function* realPrepSteps(w, h, ratio) {
 function* inkPostDrawOnce() {
   const P = inkPost
   if (renderHeadless || !renderer || !P || !rawRender || document.hidden) return
-  for (const [sc, tg] of [[P.aaScene, P.outlines ? P.aaTarget : null], [P.outlines ? P.aoScene : null, P.aoTarget], [P.outlines ? P.scene : null, P.field ? P.lineTarget : null], [P.composeScene, null]]) {
+  for (const [sc, tg] of [[P.field ? P.aaScene : null, P.aaTarget], [P.outlines ? P.aoScene : null, P.aoTarget], [P.outlines ? P.scene : null, P.field ? P.lineTarget : P.aaTarget], [P.composeScene, null], [P.field ? null : P.aaScene, null]]) {
     if (!sc) continue
     for (let k = 0; k < 30 && !background.gate.open; k++) yield 'frame'
     const old = { rt: renderer.getRenderTarget(), sc: renderer.getScissorTest(), box: renderer.getScissor(new THREE.Vector4()), reset: renderer.info.autoReset, check: renderer.debug.checkShaderErrors }
@@ -35824,7 +35824,7 @@ function inkTarget(width, height, outlines, displayWidth = width, displayHeight 
     const normalMaterial = separateNormals ? new THREE.MeshNormalMaterial({ toneMapped: false }) : null
     const aoTarget = new THREE.WebGLRenderTarget(Math.ceil(width / 2), Math.ceil(height / 2), { depthBuffer: false, minFilter: THREE.LinearFilter, magFilter: THREE.LinearFilter })
     const material = new THREE.ShaderMaterial({ depthTest: false, depthWrite: false, toneMapped: false,
-      uniforms: { fieldOnly: { value: field }, aoTex: { value: aoTarget.texture }, aoK: { value: INK_AO.strength * 0.82 }, aoTexel: { value: new THREE.Vector2() }, inkFog: { value: new THREE.Vector3(0, 1, 0) }, colour: { value: aaTarget.texture }, normals: { value: separateNormals ? normalTarget.texture : target.textures[1] }, depth: { value: normalTarget?.depthTexture },
+      uniforms: { fieldOnly: { value: field }, aoTex: { value: aoTarget.texture }, aoK: { value: INK_AO.strength * 0.82 }, aoTexel: { value: new THREE.Vector2() }, inkFog: { value: new THREE.Vector3(0, 1, 0) }, colour: { value: field ? aaTarget.texture : target.texture }, normals: { value: separateNormals ? normalTarget.texture : target.textures[1] }, depth: { value: normalTarget?.depthTexture },
         texel: { value: new THREE.Vector2() }, nearFar: { value: new THREE.Vector2() }, projection: { value: new THREE.Vector2() }, geometryTexel: { value: new THREE.Vector2() }, up: { value: new THREE.Vector3() } },
       vertexShader: `varying vec2 vUv; void main() { vUv = uv; gl_Position = vec4(position.xy, 0.0, 1.0); }`,
       fragmentShader: `uniform sampler2D colour, normals, depth, aoTex; uniform bool fieldOnly; uniform float aoK; uniform vec2 aoTexel; uniform vec3 inkFog;
@@ -35876,8 +35876,6 @@ function inkTarget(width, height, outlines, displayWidth = width, displayHeight 
           vec3 shaded = sceneColour.rgb * (1.0 - aoK * aoAt(vUv, z) * smoothstep(0.92, 0.98, sceneColour.a));
           gl_FragColor = vec4(mix(shaded, vec3(0.004), edge * (1.0 - 0.9 * fogLine)), 1.0);
           #include <colorspace_fragment>
-          float inkDither = fract(52.9829189 * fract(dot(floor(gl_FragCoord.xy), vec2(0.06711056, 0.00583715)))) - 0.5;
-          gl_FragColor.rgb = clamp(gl_FragColor.rgb + inkDither / 255.0, 0.0, 1.0);
         }` })
     const mesh = new THREE.Mesh(new THREE.PlaneGeometry(2, 2), material), postScene = new THREE.Scene()
     mesh.frustumCulled = false; postScene.add(mesh)
@@ -35916,7 +35914,7 @@ function inkTarget(width, height, outlines, displayWidth = width, displayHeight 
     const aoMesh = new THREE.Mesh(mesh.geometry, aoMaterial), aoScene = new THREE.Scene()
     aoMesh.frustumCulled = false; aoScene.add(aoMesh)
     const aaMaterial = new THREE.ShaderMaterial({ depthTest: false, depthWrite: false, toneMapped: false,
-      uniforms: { colour: { value: target.texture }, texel: { value: new THREE.Vector2() } },
+      uniforms: { colour: { value: outlines && !field ? aaTarget.texture : target.texture }, texel: { value: new THREE.Vector2() } },
       vertexShader: material.vertexShader,
       fragmentShader: `uniform sampler2D colour; uniform vec2 texel; varying vec2 vUv;
         float luma(vec3 c) { return dot(sqrt(max(c, vec3(0.0))), vec3(0.299, 0.587, 0.114)); }
@@ -35953,6 +35951,8 @@ function inkTarget(width, height, outlines, displayWidth = width, displayHeight 
           }
           gl_FragColor = vec4(result, centre.a);
           #include <colorspace_fragment>
+          ${outlines && !field ? `float inkDither = fract(52.9829189 * fract(dot(floor(gl_FragCoord.xy), vec2(0.06711056, 0.00583715)))) - 0.5;
+          gl_FragColor.rgb = clamp(gl_FragColor.rgb + inkDither / 255.0, 0.0, 1.0);` : ''}
         }` })
     const aaMesh = new THREE.Mesh(mesh.geometry, aaMaterial), aaScene = new THREE.Scene()
     aaMesh.frustumCulled = false; aaScene.add(aaMesh)
@@ -35970,10 +35970,19 @@ function inkTarget(width, height, outlines, displayWidth = width, displayHeight 
             float lo = mode >= 2.0 ? -1.0 : 0.0, hi = mode == 2.0 ? 0.0 : 1.0;
             return clamp(min(distance + 0.5, hi) - max(distance - 0.5, lo), 0.0, 1.0);
           }
+          float lineAt(vec2 q) {
+            vec4 m = floor(texture2D(lines, q) * 3.0 + 0.5), on = step(0.5, m) * (1.0 - step(1.5, m) * step(m, vec4(2.5)));
+            return max(max(on.x, on.y), max(on.z, on.w));
+          }
           void main() {
             vec4 sides = texture2D(lines, vUv); vec2 p = fract(vUv * geometrySize) * cellPixels;
             float edge = max(max(coverage(sides.r, cellPixels.x - p.x), coverage(sides.g, cellPixels.y - p.y)),
                              max(coverage(sides.b, p.x), coverage(sides.a, p.y)));
+            if (edge < 0.5 && cellPixels.x < 1.5) {
+              vec2 t = 1.0 / geometrySize;
+              float l = lineAt(vUv - vec2(t.x, 0.0)), r = lineAt(vUv + vec2(t.x, 0.0)), u = lineAt(vUv + vec2(0.0, t.y)), d = lineAt(vUv - vec2(0.0, t.y));
+              edge = max(edge, 0.5 * max(max(l * d, l * u), max(r * d, r * u)));
+            }
             vec4 sceneColour = texture2D(colour, vUv);
             vec3 shaded = sceneColour.rgb * (1.0 - aoK * aoAt(vUv) * smoothstep(0.92, 0.98, sceneColour.a));
             gl_FragColor = vec4(mix(shaded, vec3(0.004), edge), 1.0);
@@ -35990,6 +35999,7 @@ function inkTarget(width, height, outlines, displayWidth = width, displayHeight 
     inkPost.target.setSize(width, height); inkPost.aaTarget.setSize(width, height); inkPost.lineTarget?.setSize(width, height); inkPost.aoTarget.setSize(Math.ceil(width / 2), Math.ceil(height / 2))
   }
   if (inkPost.separateNormals && (inkPost.normalTarget.width !== displayWidth || inkPost.normalTarget.height !== displayHeight)) inkPost.normalTarget.setSize(displayWidth, displayHeight)
+  if (inkPost.outlines && !inkPost.field && (inkPost.aaTarget.width !== displayWidth || inkPost.aaTarget.height !== displayHeight)) inkPost.aaTarget.setSize(displayWidth, displayHeight)
   return inkPost
 }
 function inkNormals(render, s, cam, post) {
@@ -36054,7 +36064,7 @@ function inkRender(render, s, cam) {
       renderer.autoClear = true
       post.aaMesh.material.uniforms.texel.value.set(1 / size.x, 1 / size.y)
       if (post.outlines) {
-        renderer.setRenderTarget(post.aaTarget); render(post.aaScene, post.camera)
+        if (post.field) { renderer.setRenderTarget(post.aaTarget); render(post.aaScene, post.camera) }
         inkUniforms.inkWriteNormals.value = false
         if (post.separateNormals) inkNormals(render, s, cam, post)
         const u = post.mesh.material.uniforms
@@ -36071,9 +36081,13 @@ function inkRender(render, s, cam) {
           c.geometrySize.value.copy(size); c.cellPixels.value.set(display.x / size.x, display.y / size.y)
         }
       }
+      if (post.outlines && !post.field) {
+        renderer.setRenderTarget(post.aaTarget); render(post.scene, post.camera)
+        post.aaMesh.material.uniforms.texel.value.set(1 / display.x, 1 / display.y)
+      }
       renderer.setRenderTarget(target)
       renderer.setViewport(0, 0, display.x / renderer.getPixelRatio(), display.y / renderer.getPixelRatio())
-      render(post.field ? post.composeScene : post.outlines ? post.scene : post.aaScene, post.camera)
+      render(post.field ? post.composeScene : post.aaScene, post.camera)
       if (words?.length) {
         wordScene ||= new THREE.Scene()
         for (const m of words) { m.visible = true; wordScene.add(m) }
