@@ -1279,6 +1279,8 @@ const TEXT = {
   blast: 'was caught in a {vehicle}\'s blast',
   planeShot: 'was strafed by a Faust biplane',
   shellShot: 'was shelled by Faust',
+  bledOut: 'bled out',
+  tornadoed: 'was torn apart by a tornado',
   death: '§f{victim} §7{how}',
   enemyTag: 'enemy',
   loading: { build: 'Building Faustland…', view: 'Preparing the view…', streets: 'Bringing the streets to life…', compile: 'Compiling shaders…', start: 'Starting…',
@@ -3835,7 +3837,7 @@ const rageOn = c => !!c && ((c.cap | 0) & RAGE.bit) !== 0
 const rageMul = (c, k) => (k === 'give' || k === 'take') && rageOn(c) ? RAGE[k] : 1
 const rageViewOn = c => rageOn(c) && !(c.dead > 0)
 const rageCan = c => CHARS[c.cid]?.side === 'maniak'
-const rageHold = c => rageOn(c) && (c.hp = 0, true)
+const rageHold = c => rageOn(c) && (c.hp = 1, true)
 function rageToggle(c) {
   c.cap = (c.cap | 0) ^ RAGE.bit
   if (rageOn(c)) {
@@ -29099,6 +29101,7 @@ function dropCar(o) {
   o.car = null
 }
 const fell = (c, how, what) => {
+  dmgHit(c, null, what)
   announce(gameText('death', { victim: (roster.get(c.id) || {}).name || '?', how }), 'b')
   if (hooked.death) hookEmit('death', { victim: hookWho(c), weapon: what })
 }
@@ -31326,6 +31329,7 @@ function strike(c, h, G, ux, uy, uz, rode) {
   if (h.bot?.prison && h.ai) { const tH = tickAt || now(); if (c && !c.bot && c.id < BOT_ID0) { h.ai.hitHuman = c.id; h.ai.hitHumanAt = tH } else if (c && (c.bot || c.id >= BOT_ID0)) h.ai.hitBotAt = tH }
   if (G.lethal && (!fBoss || fMortal)) h.hp = 0
   else h.hp -= stat(h, 'take', stat(c, 'give', G.dmg * profDmg(c, G.name) * (c.bot?.haunt ? HAUNT.dmg[G.name] ?? 1 : 1) * (c.bot?.box?.dmg ?? 1)))
+  dmgHit(h, c, G.name)
   if (fBoss) {
     if (fMortal) { h.faustMortalAt = tickAt || now(); h.faustKillGun = G?.name || '' }
     else h.hp = Math.max(FAUST_DISROBE_HP, h.hp)
@@ -31409,7 +31413,7 @@ function mountLand(dt) {
     mountLanding.splice(i, 1)
     const { c, obj, victim, best } = s, [x, y, z, dx, dy, dz] = s.at, G = GUNS[MOUNT_GUN], px = x + dx * best, py = y + dy * best, pz = z + dz * best
     if (!obj && !victim && LV.faust) dsShot(x, y, z, dx, dy, dz, best, s.R, G)
-    if (obj && objs.includes(obj)) { carBlow(c, obj, G, [px, py, pz], [dx, dy, dz]); strikeObject(c, obj, G, dx, dy, dz, px, py, pz) }
+    if (obj && objs.includes(obj)) { const thru = carBlow(c, obj, G, [px, py, pz], [dx, dy, dz]); strikeObject(c, obj, G, dx, dy, dz, px, py, pz); if (thru && downed(thru) && s.onKill) s.onKill(thru, G, profRoll(c, G)) }
     const hit = victim && (victim.live || victim)
     if (!hit || hit.dead > 0) continue
     strike(c, hit, G, dx, dy, dz)
@@ -50970,6 +50974,7 @@ Object.defineProperty(globalThis, 'gameHooks', { value: Object.freeze({
     : new Promise(ok => { const p = String(path).split('.'), f = p.pop(); ok({ ok: true, value: p.reduce((o, k) => o[k], gameHooks)[f](...args), said: [] }) }),
   mapPerf: { trace: on => (mapTrace = on ? [] : null), log: () => mapTrace, low: on => { mapLow = !!on; mapCache = null }, get isLow() { return mapLowOn() }, get fails() { return mapWFails }, worker: on => { if (on === undefined) return !!(mapWorker && mapWReady); if (on) mapWorkerStart(); else mapWorkerKill() } },
   log: () => gameLog.map(line => ({ ...line })),
+  dmgLog: (n = 40) => n === 'trace' || n === 'untrace' ? (DMG_LOG.trace = n === 'trace') : DMG_LOG.rows.slice(-Math.max(1, Math.min(DMG_LOG.max, n | 0))).map(r => JSON.parse(JSON.stringify(r))),
   look: name => GAME.look.set(name),
   shaderCheck,
   compileTimes: () => compileTimes,
@@ -53436,6 +53441,47 @@ const hostHooks = { preIntent: [], postIntent: [], before: [], preAfter: [], aft
 const onHostIntent = (fn, pre = false) => { (pre ? hostHooks.preIntent : hostHooks.postIntent).push(fn) }
 const onHostBefore = fn => { hostHooks.before.push(fn) }
 const onHostAfter = (fn, pre = false) => { (pre ? hostHooks.preAfter : hostHooks.after).push(fn) }
+const DMG_LOG = { max: 120, rows: [], hp: new WeakMap(), tag: new WeakMap(), src: new WeakMap(), at: 0, trace: false }
+const dmgR = v => Math.round(v * 10) / 10
+const dmgName = c => !c ? null : c.bot ? enemyName(rowOf(c).name ?? '?') : roster.get(c.id)?.name ?? '?'
+function dmgHit(h, by, weapon) { if (h && !h.bot) DMG_LOG.tag.set(h, [by ? by.id : null, dmgName(by), weapon ?? null, tickAt || now()]) }
+function dmgTrace(c) {
+  const L = DMG_LOG
+  let hp = c.hp
+  L.src.set(c, null)
+  Object.defineProperty(c, 'hp', { configurable: true, enumerable: true, get: () => hp, set: v => {
+    if (v < hp && !(c.dead > 0)) L.src.set(c, String(new Error().stack).split('\n').slice(2).map(s => (/at (?:Object\.)?([\w$.]+) \(/.exec(s) || /^([\w$.]+)@/.exec(s) || [])[1]).filter(s => s && s !== 'set').slice(0, 4).join(' < '))
+    hp = v } })
+}
+function dmgRow(c, T, o) {
+  const L = DMG_LOG, tg = L.tag.get(c), s = seatOf(c)
+  let car = null, cd = 8
+  if (!o.death) for (const v of objs) {
+    if (!v.V || !v.body || s && s[0] === v) continue
+    const d = Math.hypot(v.x - c.x, v.z - c.z)
+    if (d >= cd) continue
+    const lv = v.body.getLinearVelocity(), sp = Math.hypot(lv.x(), lv.y(), lv.z())
+    if (sp > 1) { cd = d; car = { kind: v.K.name, speed: dmgR(sp), d: dmgR(d), driver: v.traffic ? 'traffic' : dmgName(players.get(v.riders.find(r => r !== undefined))) } }
+  }
+  L.rows.push({ t: Math.round(T), wall: new Date().toISOString().slice(11, 23), id: c.id, who: dmgName(c), ...o,
+    by: tg && T - tg[3] < (o.death ? 6000 : 400) ? { id: tg[0], name: tg[1], weapon: tg[2], ago: Math.round(T - tg[3]) } : null,
+    car, seat: s ? s[0].K.name : null, rage: rageOn(c), bleed: c.bleedT > 0, at: [dmgR(c.x), dmgR(c.y), dmgR(c.z)], ...L.trace && { src: L.src.get(c) } })
+  if (L.rows.length > L.max) L.rows.shift()
+}
+function dmgWatch(all) {
+  const L = DMG_LOG, T = tickAt || now(), real = realNow(), gap = L.at ? Math.round(real - L.at) : 0
+  L.at = real
+  for (const c of all) {
+    if (c.bot) continue
+    if (L.trace && !L.src.has(c)) dmgTrace(c)
+    else if (!L.trace && L.src.has(c)) { const v = c.hp; delete c.hp; c.hp = v; L.src.delete(c) }
+    const was = L.hp.get(c), dead = c.dead > 0
+    if (was && !was[1] && c.hp < was[0] - 0.05) dmgRow(c, T, { hp: [dmgR(was[0]), dmgR(c.hp)], dmg: dmgR(was[0] - c.hp), gap })
+    if (was && !was[1] && dead) dmgRow(c, T, { death: true, gap })
+    if (was) { was[0] = c.hp; was[1] = dead } else L.hp.set(c, [c.hp, dead])
+  }
+}
+onHostAfter(t => dmgWatch(t.all))
 const HOST_PHASES = {
   beforeTick: t => {
     const { dt } = t
@@ -53491,6 +53537,7 @@ const HOST_PHASES = {
   },
   beforePhysics: t => { const { dt, all, cur } = t
   const credit = (id, c) => (victim, G, up) => {
+    dmgHit(victim, c, G.name)
     if (rowOf(c).gib) emit(id, gibFx(victim, c.gun))
     if (resultsLeft > 0) return
     const k = c.owner !== undefined && players.get(c.owner) || c
@@ -53513,6 +53560,7 @@ const HOST_PHASES = {
   stepTornado(dt, all, (v, byId) => {
     const by = players.get(byId)
     if (by) credit(byId, by)(v, { name: 'Tornado' })
+    else fell(v, gameText('tornadoed'), 'Tornado')
   })
   const volley = (id, fire) => {
     const hp = all.map(c => c.hp), fx = fire(), until = now() + TIER_HOT_S * 1000
@@ -55992,20 +56040,25 @@ function goreRipHost(c, held, credit) {
   if (canLift(c, o)) { liftUp(o, c); Object.assign(S, { act: 0, age: 0, done: true, grip: 'scruff', R: o.R }) }
   partsEmit('rip', o, { kind: 'limb', bit }, c)
 }
+function goreBledOut(h, credit) {
+  const by = players.get(h.bleedBy)
+  if (by && credit) credit(by.id, by)(h, h.bleedG)
+  else fell(h, gameText('bledOut'), h.bleedG?.name || 'Bleeding')
+}
 function goreAfter(all, dt, credit) {
   if (!isHost) return
   const T = tickAt || now(), loose = []
   for (const h of all) {
     if (h.gm) {
       if (h.dead > 0) h.goreDead = true
-      else if (h.goreDead) { h.gm = 0; h.goreDead = false; h.bleedT = 0; h.upperDone = false; if (h.still?.hp === -1e9) h.still = undefined }
-      else if ((h.gm & 12) === 12) { h.hp = 0; downed(h) }
+      else if (h.goreDead) { h.gm = 0; h.goreDead = false; h.bleedT = 0; h.bleedBy = h.bleedG = undefined; h.upperDone = false; if (h.still?.hp === -1e9) h.still = undefined }
+      else if ((h.gm & 12) === 12) { h.hp = 0; if (downed(h)) goreBledOut(h, credit) }
     } else if (h.goreDead) { h.goreDead = false; h.upperDone = false }
     if (!(h.bleedT > 0)) continue
     if (h.dead > 0) { h.bleedT = 0; continue }
     h.bleedT -= dt; h.hp -= LIMB_CFG.bleed.hp * dt
     if ((h.bleedPain -= dt) <= 0 && h.hp > 0) { h.bleedPain = 0.45; const by = players.get(h.bleedBy); if (by) strike(by, h, { ...h.bleedG, dmg: 0.5, knock: 0 }, 0, 0.1, 0) }
-    if (h.hp <= 0 && downed(h) && credit) { const by = players.get(h.bleedBy); if (by) credit(by.id, by)(h, h.bleedG) }
+    if (h.hp <= 0 && downed(h)) goreBledOut(h, credit)
   }
   for (const o of objs) {
     if (!o.K.limb) continue
@@ -56298,7 +56351,7 @@ function goreCovers(all, credit) {
       const waist = Math.abs((was[1] + here[1]) / 2 - (c.y + 0.1 * (c.h + c.r))) <= HAMMER.cut
       const G = { ...GUNS[gunNamed('Punt')], name: o.K.name, dmg: waist ? 9999 : partsImpact(o.K.mass, sp, o.K), knock: clamp(sp * 0.6, 6, 22), special: true, lethal: waist }
       strike(by, c, G, dir[0], 0.3, dir[2])
-      if (waist) { goreCut(c, o, dir, by); cutN++; if (!(c.dead > 0)) { c.hp = 0; downed(c) } }
+      if (waist) { goreCut(c, o, dir, by); cutN++; if (!(c.dead > 0)) c.hp = 0 }
       else goreFx(0, c.x, c.y + 0.3, c.z, dir[0], 0.2, dir[2], 2)
       if (downed(c) && credit) credit(by.id, by)(c, G)
     }
