@@ -35752,8 +35752,10 @@ vec3 realRoom(vec3 p, vec3 rd, vec3 size, vec3 seed, vec3 lamp, float lit, bool 
   vec3 lp = h - vec3(size.x * 0.5, size.y - 0.3, size.z * 0.45);
   return c * lamp * (0.18 + 2.6 / (1.0 + 0.35 * dot(lp, lp))) * lit + c * 0.06 * (1.0 - lit);
 }
+float realBand(float d, float hw, float a) { return clamp(min(d + 0.5 * a, hw) - max(d - 0.5 * a, -hw), 0.0, a) / a; }
 void realFacade(vec3 N, vec3 T, float u, float hw, float y0, float y1, float lod, inout RealSurf s, inout vec3 nT) {
   vec2 lot = vRealBox.xy;
+  lod = max(lod, smoothstep(0.113, 0.31, dsAA));
   vec2 g = floor(lot / 96.0); vec2 cc = g * 96.0 + 48.0; float d2 = dot(cc, cc);
   int district = dsDist(g);
   float wyL = vRealW.y - vRealBaseY;
@@ -35770,16 +35772,17 @@ void realFacade(vec3 N, vec3 T, float u, float hw, float y0, float y1, float lod
   vec2 wy = deco ? vec2(0.14, 0.86) : district == 3 ? vec2(0.3, 0.85) : vec2(0.24, 0.78);
   float wu = (fu - wx.x) / (wx.y - wx.x), wv = (fv - wy.x) / (wy.y - wy.x);
   bool inX = wu > 0.0 && wu < 1.0, win = bay && storey && inX && wv > 0.0 && wv < 1.0;
+  float winW = (wx.y - wx.x) * bw, winH = (wy.y - wy.x) * fh, aU = dsAA / winW, aV = dsAA / winH;
   if (bay && storey && deco && inX && !win) {
-    float c = abs(fract(wu * 3.0) - 0.5) * 2.0, v = fract(fv + 0.5);
+    float c = abs(fract(wu * 3.0) - 0.5) * 2.0, v = fract(fv + 0.5), ridge = 1.0 - smoothstep(0.25, 0.5, 3.0 * aU);
     s.albedo = vec3(0.1, 0.1, 0.105); s.metal = 0.85; s.rough = 0.38; s.ao *= 0.9;
-    nT = normalize(vec3(sign(fract(wu * 3.0) - 0.5) * 0.35 * step(abs(v - 0.5 - c * 0.15), 0.08), 0.25 * sign(v - 0.5), 1.0));
+    nT = normalize(vec3(sign(fract(wu * 3.0) - 0.5) * 0.35 * ridge * step(abs(v - 0.5 - c * 0.15), 0.08), 0.25 * sign(v - 0.5), 1.0));
     return;
   }
-  if (!deco && bay && storey && inX) {
-    if (wv < 0.0 && wv > -0.09) { s.albedo = vec3(0.3); s.rough = 0.8; nT = vec3(0, 0.5, 1); }
-    else if (wv > 1.0 && wv < 1.12) { s.albedo = vec3(0.26); s.ao *= 0.8; }
-    else if (wv > 1.12 && wv < 1.3) s.ao *= 0.7;
+  if (!deco && bay && storey) {
+    float stX = realBand(wu - 0.5, 0.5, aU), stS = stX * realBand(wv + 0.045, 0.045, aV), stL = stX * realBand(wv - 1.06, 0.06, aV), stA = stX * realBand(wv - 1.21, 0.09, aV);
+    s.albedo = mix(mix(s.albedo, vec3(0.3), stS), vec3(0.26), stL); s.rough = mix(s.rough, 0.8, stS);
+    nT = normalize(mix(nT, vec3(0.0, 0.447, 0.894), stS)); s.ao *= mix(1.0, 0.8, stL) * mix(1.0, 0.7, stA);
   }
   if (!win) return;
   uint dsKeyR; vec2 dsQ, dsSz; float dsShareR;
@@ -35796,14 +35799,20 @@ void realFacade(vec3 N, vec3 T, float u, float hw, float y0, float y1, float lod
   vec3 inside = realRoom(vec3(fu * bw, fv * fh, 0.0), rd, vec3(bw, fh, depth), seed, lamp, lit, false);
   if (dsGone) inside *= mix(1.0, lit > 0.5 ? 0.85 : 0.45, dsHoleR);
   float blind = seed.y > 0.55 && !dsGone ? 1.0 - fract(seed.z * 17.0) * 0.75 : 2.0;
-  if (wv > blind) inside = lamp * lit * (0.32 + 0.3 * smoothstep(0.35, 0.5, abs(fract(wv * 22.0) - 0.5))) * (0.8 + 0.2 * wu) + vec3(0.05, 0.052, 0.057) * (1.0 - lit);
+  if (wv > blind) inside = lamp * lit * (0.32 + 0.3 * mix(0.15, smoothstep(0.35, 0.5, abs(fract(wv * 22.0) - 0.5)), 1.0 - smoothstep(0.25, 0.5, 22.0 * aV))) * (0.8 + 0.2 * wu) + vec3(0.05, 0.052, 0.057) * (1.0 - lit);
   inside = mix(inside, lamp * lit * 0.9 + mix(vec3(0.52, 0.47, 0.4), vec3(0.4, 0.44, 0.47), seed.y) * 0.05 * (1.0 - lit), lod);
-  float fr = step(wu, 0.03) + step(0.97, wu) + step(wv, 0.035) + step(0.965, wv) + step(abs(wu - 0.5), 0.012) + step(abs(wv - 0.7), 0.012);
-  if (fr > 0.0 && lod < 0.8) { s.albedo = vec3(0.03, 0.028, 0.025); s.metal = 0.6; s.rough = 0.45; nT = vec3(0, 0, 1); return; }
+  float frX = max(realBand(min(wu, 1.0 - wu), 0.03, aU), realBand(wu - 0.5, 0.012, aU));
+  float frY = max(realBand(min(wv, 1.0 - wv), 0.035, aV), realBand(wv - 0.7, 0.012, aV));
+  float fr = (1.0 - (1.0 - frX) * (1.0 - frY)) * (1.0 - smoothstep(0.55, 0.8, lod));
+  float frAo = s.ao;
   s.albedo = vec3(0.012); s.metal = 0.0; s.rough = 0.05; s.ao = 1.0; nT = vec3(0, 0, 1);
   s.emit = inside * 2.4;
   if (dsGone) { s.albedo = mix(mix(vec3(0.06, 0.07, 0.075), vec3(0.5, 0.55, 0.58), dsHoleK), vec3(0.0), dsHoleR); s.rough = mix(0.12, 1.0, dsHoleR); s.reflect = mix(s.reflect, 0.0, dsHoleR); s.ao = mix(s.ao, 0.15, dsHoleR);
     nT = normalize(mix(vec3(0.06, 0.04, 1.0), vec3(0.0, 0.0, 1.0), dsHoleR)); s.emit = inside * mix(2.4, 1.9, dsHoleR); }
+  if (fr > 0.0) {
+    s.albedo = mix(s.albedo, vec3(0.03, 0.028, 0.025), fr); s.metal = mix(s.metal, 0.6, fr); s.rough = mix(s.rough, 0.45, fr);
+    s.ao = mix(s.ao, frAo, fr); s.emit *= 1.0 - fr; nT = normalize(mix(nT, vec3(0, 0, 1), fr));
+  }
 }
 `
 
@@ -51458,8 +51467,7 @@ function takeHeld(h) {
   if (!flatList(h, 2, OBJ_MAX * 2, true)) return
   for (let i = 0; i < h.length; i += 2) {
     const o = h[i], c = h[i + 1]
-    if (o < 0 || o >= OBJ_MAX || objHeld.has(o) || [...objHeld.values()].includes(c) || c !== myId && !tracks.has(c))
-      return objHeld.clear()
+    if (o < 0 || o >= OBJ_MAX || c < 0 || objHeld.has(o) || [...objHeld.values()].includes(c)) continue
     objHeld.set(o, c)
   }
 }
@@ -51471,8 +51479,7 @@ function takeSeats(s) {
   const who = new Set()
   for (let i = 0; i < s.length; i += 3) {
     const [o, k, c] = s.slice(i, i + 3)
-    if (o < 0 || o >= OBJ_MAX || k < 0 || k > 7 || objSeats.has(o * 8 + k) || who.has(c) || c !== myId && !tracks.has(c))
-      return objSeats.clear()
+    if (o < 0 || o >= OBJ_MAX || k < 0 || k > 7 || c < 0 || objSeats.has(o * 8 + k) || who.has(c)) continue
     objSeats.set(o * 8 + k, c); who.add(c)
   }
 }
