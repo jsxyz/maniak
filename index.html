@@ -18287,6 +18287,7 @@ function faustRender(render, s, cam) {
   skyCam.copy(cam, false); skyCam.near = clamp(gap * 0.5, 0.1, 10); skyCam.far = FAUST.skyFar; skyCam.updateProjectionMatrix(); skyCam.updateMatrixWorld(true)
   faustHeadLodPick(skyCam)
   F.skyScene.background = background
+  if (F.inkSky) { F.inkSky.visible = activeLook === 'ink'; F.inkSky.position.copy(cam.position) }
   if (F.globeCut) {
     const G = FAUST.globe, p = cam.position, far = activeLook === 'ink' && Math.hypot(p.x - G.x, p.y - G.y, p.z - G.z) > G.radius + FAUST.globeShut
     for (const m of F.globeShells) m.geometry = far ? F.globeCut.userData.shut : F.globeCut
@@ -18387,7 +18388,7 @@ function faustDisposeSky() {
   for (const geometry of geometries) geometry.dispose()
   for (const texture of textures) texture.dispose()
   for (const pool of F.beamPools || []) pool.removeFromParent()
-  F.skyScene.clear(); F.skyScene = null; F.skyCamera = null; F.skyBeams = []; F.roofBeams = null; F.beamPools = []; F.headMesh = F.shellFlash = null; F.beamAt = F.beamFocus = 0; F.skyTurn = F.skyOccTurn = F.headBound = F.globeShells = F.globeCut = null; F.skyHorizon = F.skyHorizonU = F.skyHorizonGround = F.beamFog = null
+  F.skyScene.clear(); F.skyScene = null; F.skyCamera = null; F.skyBeams = []; F.roofBeams = null; F.beamPools = []; F.headMesh = F.shellFlash = null; F.beamAt = F.beamFocus = 0; F.skyTurn = F.skyOccTurn = F.headBound = F.globeShells = F.globeCut = null; F.skyHorizon = F.skyHorizonU = F.skyHorizonGround = F.beamFog = F.inkSky = null
   F.skyHead?.geometry.dispose(); F.skyStand?.dispose(); F.skyOccluder = F.skyStand = F.skyHead = F.skyBounds = null
 }
 function faustGlobeShader(real) {
@@ -18823,9 +18824,9 @@ function faustSkyHorizon(far) {
       float horWin = (1.0 - step(0.5, abs(horN.y))) * smoothstep(14.0, 32.0, vSkyHorP.y) * step(0.84, horHash) * horWvis;
       float horLow = smoothstep(54.0, 6.0, vSkyHorP.y) * (1.0 - smoothstep(1050.0, 1750.0, max(abs(vSkyHorP.x), abs(vSkyHorP.z))));
       if (uSkyHorInk > 0.5) {
-        float horInk = mix(0.032, 0.11, horSh) * (1.0 - 0.25 * smoothstep(2800.0, 11000.0, horDist));
-        vec3 horCol = mix(vec3(horInk), vec3(0.82, 0.52, 0.18), horWin * 0.28);
-        diffuseColor.rgb = mix(horCol * (1.0 - 0.85 * uSkyHorFog), uSkyHorHaze, horMatch);
+        vec3 horCol = mix(uSkyHorHaze * mix(0.50, 0.78, horSh), vec3(0.82, 0.52, 0.18), horWin * 0.28);
+        float horAir = max(max(horMatch, 0.65 * smoothstep(1800.0, 10000.0, horDist)), 0.85 * uSkyHorFog);
+        diffuseColor.rgb = mix(horCol, uSkyHorHaze, horAir);
       } else {
         vec3 horBody = mix(vec3(0.005, 0.008, 0.015), vec3(0.003, 0.005, 0.010), uSkyHorReal) + diffuseColor.rgb * horSh * mix(0.11, 0.08, uSkyHorReal);
         vec3 horGlow = vec3(0.76, 0.48, 0.18) * (horWin * 0.34 + horLow * 0.035 * (1.0 - 0.45 * smoothstep(3500.0, 10500.0, horDist)));
@@ -18850,6 +18851,23 @@ function faustSkyHorizon(far) {
   const ground = F.skyHorizonGround = new THREE.Mesh(gg, mat)
   ground.castShadow = ground.receiveShadow = false; ground.frustumCulled = false; ground.matrixAutoUpdate = false; ground.name = 'sky-horizon ground'
   far.add(ground)
+}
+function faustInkSky(far) {
+  const K = INK_SKY, v = h => { const c = new THREE.Color(h); return 'vec3(' + [c.r, c.g, c.b].map(x => x.toFixed(4)).join(', ') + ')' }
+  const mat = new THREE.MeshBasicMaterial({ side: THREE.BackSide, fog: false, depthWrite: false, depthTest: false, toneMapped: false })
+  mat.onBeforeCompile = shader => {
+    shader.vertexShader = 'varying vec3 vInkSkyDir;\n' + shader.vertexShader.replace('#include <begin_vertex>', '#include <begin_vertex>\n vInkSkyDir = position;')
+    shader.fragmentShader = 'varying vec3 vInkSkyDir;\n' + shader.fragmentShader.replace('#include <color_fragment>', `#include <color_fragment>
+      vec3 inkSkyD = normalize(vInkSkyDir);
+      float inkSkyUp = smoothstep(-0.02, 0.62, inkSkyD.y), inkSkyAz = atan(inkSkyD.x, inkSkyD.z);
+      float inkSkyWash = 0.04 * sin(inkSkyAz * 3.0 + inkSkyD.y * 7.0) * sin(inkSkyAz * 2.0 - 1.3) * (1.0 - 0.6 * inkSkyUp);
+      vec3 inkSkyC = mix(${v(K.horizon)}, ${v(K.zenith)}, pow(inkSkyUp, 0.8));
+      diffuseColor.rgb = mix(inkSkyC, ${v(K.ground)}, 1.0 - smoothstep(-0.08, 0.0, inkSkyD.y)) * (1.0 + inkSkyWash);`)
+  }
+  mat.customProgramCacheKey = () => 'ink-sky-1'
+  const dome = faustState.inkSky = new THREE.Mesh(new THREE.SphereGeometry(1, 32, 16), mat)
+  dome.scale.setScalar(K.radius); dome.renderOrder = -1000; dome.frustumCulled = false; dome.visible = false; dome.name = 'ink sky'
+  far.add(dome)
 }
 function faustMonument() {
   faustDisposeSky()
@@ -18929,6 +18947,7 @@ function faustMonument() {
   }
   faustSkyWeather(far)
   faustSkyHorizon(far)
+  faustInkSky(far)
   F.skyOccluder = new THREE.Scene(); F.skyStand = new THREE.MeshBasicMaterial({ colorWrite: false })
   const G = FAUST.globe, occTurn = F.skyOccTurn = new THREE.Group(); occTurn.position.set(G.x, G.y, G.z); F.skyOccluder.add(occTurn)
   const globeOcc = new THREE.Mesh(globeGeometry, F.skyStand); globeOcc.position.set(-G.x, -G.y, -G.z); occTurn.add(globeOcc)
@@ -29071,28 +29090,32 @@ function exitSpot(c, o, ex, ey, ez) {
   const b = o.body.getWorldTransform().getOrigin(), bx = b.x(), bz = b.z(), l = Math.hypot(ex - bx, ez - bz)
   const drop = (x, z) => [x, ey - Math.min(staticRay(x, ey, z, 0, -1, 0, 3), 1.5) + c.h + c.r + 0.02, z]
   const p = drop(ex, ez), R = Math.hypot(o.V.w ?? 0, o.V.l ?? 0) / 2 + c.r + EXIT_CLEAR.reach
-  if (l < 1e-3 || l >= R) return [p, false]
+  if (l < 1e-3) return [p, false, 0]
   const ux = (ex - bx) / l, uz = (ez - bz) / l, me = A.getPointer(o.body)
-  const H = sweepHits(c, bx + ux * R, p[1], bz + uz * R, ex, p[1], ez, G_OBJ), F = H.get_m_hitFractions(), B = H.get_m_hitCollisionObjects()
-  let at = 2
-  for (let k = 0; k < F.size(); k++) if (A.getPointer(B.at(k)) === me) at = Math.min(at, F.at(k))
-  if (at > 1) return [p, false]
-  const clear = (1 - at) * (R - l) + EXIT_CLEAR.gap
-  let out = clear, wall = 1
-  const W = sweepHits(c, ex, p[1], ez, ex + ux * out, p[1], ez + uz * out, G_STATIC | G_OBJ), WF = W.get_m_hitFractions(), WN = W.get_m_hitNormalWorld(), WB = W.get_m_hitCollisionObjects()
+  let out = 0
+  if (l < R) {
+    const H = sweepHits(c, bx + ux * R, p[1], bz + uz * R, ex, p[1], ez, G_OBJ), F = H.get_m_hitFractions(), B = H.get_m_hitCollisionObjects()
+    let at = 2
+    for (let k = 0; k < F.size(); k++) if (A.getPointer(B.at(k)) === me) at = Math.min(at, F.at(k))
+    if (at <= 1) out = (1 - at) * (R - l) + EXIT_CLEAR.gap
+  }
+  const back = Math.min(EXIT_CLEAR.reach, l), span = back + out
+  let wall = 1
+  const W = sweepHits(c, ex - ux * back, p[1], ez - uz * back, ex + ux * out, p[1], ez + uz * out, G_STATIC | G_OBJ), WF = W.get_m_hitFractions(), WN = W.get_m_hitNormalWorld(), WB = W.get_m_hitCollisionObjects()
   for (let k = 0; k < WF.size(); k++) {
     const ptr = A.getPointer(WB.at(k)), q = ptr !== me && objs.find(q => q.body && A.getPointer(q.body) === ptr)
     if (ptr === me || q && !q.V || Math.abs(WN.at(k).y()) >= WALL_NY) continue
     wall = Math.min(wall, WF.at(k))
   }
-  if (wall < 1) out = Math.max(0, wall * out - EXIT_CLEAR.gap)
-  return [drop(ex + ux * out, ez + uz * out), out < clear]
+  if (wall >= 1) return [drop(ex + ux * out, ez + uz * out), false, out]
+  const d = Math.max(0, wall * span - EXIT_CLEAR.gap) - back
+  return [drop(ex + ux * d, ez + uz * d), true, d]
 }
 function leave(c, o, i) {
   if (!isHost && c === predicted && !seatSeq) { seatClaim = null; seatLeft = { o: o.id, seq: outSeq + 1, at: now() } }
   const [x, y, z] = o.V.exit[i] || o.V.exit[0], [ex, ey, ez] = seatAt(o, [x, y + 1.5, z])
-  let [p, blocked] = exitSpot(c, o, ex, ey, ez)
-  if (blocked && x) { const [mx, my, mz] = seatAt(o, [-x, y + 1.5, z]), [q, still] = exitSpot(c, o, mx, my, mz); if (!still) p = q }
+  let [p, blocked, room] = exitSpot(c, o, ex, ey, ez)
+  if (blocked && x) { const [mx, my, mz] = seatAt(o, [-x, y + 1.5, z]), [q, still, qRoom] = exitSpot(c, o, mx, my, mz); if (!still || qRoom > room) p = q }
   const v = o.body.getLinearVelocity()
   o.riders[i] = undefined
   if (!i) o.V.wheels.at.forEach((w, k) => { o.car.applyEngineForce(0, k); o.car.setBrake(o.K.mass * drive(o.V, 'bail') * TICK / o.V.wheels.at.length, k) })
@@ -34895,7 +34918,8 @@ function lookRender(render, s, cam) {
   Object.assign(lookStats, { look: activeLook, calls: renderer.info.render.calls, triangles: renderer.info.render.triangles,
     passes: activeLook === 'realistic' ? realStats.passes : activeLook === 'ink' && inkPost ? inkPost.outlines ? inkPost.field ? 3 : 2 : 1 : 0, targetBytes: activeLook === 'realistic' ? realStats.targetMB * 1048576 : activeLook === 'ink' && inkPost ? inkPost.target.width * inkPost.target.height * (inkPost.outlines ? inkPost.field ? 20 : inkPost.separateNormals ? 12 : 16 : 8) + (inkPost.separateNormals ? inkPost.normalTarget.width * inkPost.normalTarget.height * 8 : 0) : 0 })
 }
-const inkOne = [null]
+const INK_SKY = { zenith: 0x24262a, horizon: 0x5e6064, ground: 0x4a4c50, cloud: [0x75777b, 0xa3a5a9], radius: 30000 }
+const inkOne = [null], INK_CLOUD = INK_SKY.cloud.map(h => new THREE.Color(h).r.toFixed(4))
 function inkPrepare(root, inSky = root === faustState?.skyScene) {
   root?.traverse(o => {
     if (!o.material) return
@@ -35005,9 +35029,10 @@ function inkPrepare(root, inSky = root === faustState?.skyScene) {
           light = max(light, 0.10 + 0.55 * keyLight);
           float lum = pow(clamp(light / 0.8, 0.0, 1.0), 0.8);
           float inkRedK = inkRed(diffuseColor.rgb);
-          float alb = mix(inkAlbedo(base, 0.30, 0.04), 0.7, inkRedK);
+          float alb = mix(inkAlbedo(base, 0.30, 0.09), 0.7, inkRedK);
+          float formK = clamp(0.55 + 0.30 * dot(normal, normalize(mat3(viewMatrix) * vec3(0.0, 1.0, 0.0))) + 0.35 * keyLight, 0.3, 1.25);
           float facing = abs(dot(normal, normalize(-inkViewPosition)));
-          float tone0 = lum * alb * 0.78;
+          float tone0 = lum * alb * 0.78 * formK;
           float keyEdge = smoothstep(0.30, 0.75, keyLight) * (1.0 - smoothstep(0.18, 0.46, facing));
           tone0 = mix(tone0, 0.92, keyEdge * 0.85${capeKey});
           float tone = 0.96 * inkRamp(tone0);
@@ -35090,14 +35115,11 @@ function inkPrepare(root, inSky = root === faustState?.skyScene) {
           float body = mass + lump * smoothstep(0.03, 0.22, mass);
           float bw = max(fwidth(body) * 1.6, 0.02);
           if (body < 0.17 - bw) discard;
-          float rim = 1.0 - smoothstep(bw, 2.0 * bw, body - (0.17 - bw));
           float lowRim = clamp((texture2D(map, vMapUv + vec2(0.0, 0.05)).a - mass) * 6.0, 0.0, 1.0);
           float under = lowRim * (1.0 - smoothstep(0.2, 0.5, body));
-          vec2 pen = inkPoint.xy * 256.0;
-          float hatch = inkStroke((pen.x + 0.45 * pen.y) / 9.0, 0.15) * step(0.3, under);
-          float tone = 0.94 - 0.3 * under;
-          tone = mix(tone, 0.006, max(rim, hatch));
-          outgoingLight = vec3(tone); diffuseColor.a = 0.96;
+          float lit = clamp((texture2D(map, vMapUv - vec2(0.0, 0.05)).a - mass) * 6.0, 0.0, 1.0) * (1.0 - smoothstep(0.2, 0.5, body));
+          float tone = mix(${INK_CLOUD[0]}, ${INK_CLOUD[1]}, smoothstep(0.17, 0.6, body)) * (1.0 - 0.35 * under) + 0.14 * lit;
+          outgoingLight = vec3(tone); diffuseColor.a = 0.92 * smoothstep(0.17 - bw, 0.17 + 2.0 * bw, body);
         ` : `
           float grey = inkLuma(outgoingLight);
           ${m.userData?.inkHardGlow ? 'diffuseColor.a = smoothstep(0.33, 0.37, diffuseColor.a) * 0.9;' : ''}
@@ -35131,7 +35153,11 @@ function inkPrepare(root, inSky = root === faustState?.skyScene) {
           if (inkEnabled) {
             float edgeFade = smoothstep(inkExtent - 288.0, inkExtent - 96.0, max(abs(inkWorldPoint.x), abs(inkWorldPoint.z)))
               * smoothstep(90.0, 260.0, distance(inkWorldPoint.xz, cameraPosition.xz)) * (1.0 - smoothstep(4.0, 22.0, inkWorldPoint.y));
-            gl_FragColor.rgb *= 1.0 - edgeFade;
+            #ifdef USE_FOG
+              gl_FragColor.rgb = mix(gl_FragColor.rgb, fogColor, edgeFade);
+            #else
+              gl_FragColor.rgb *= 1.0 - edgeFade;
+            #endif
           }`)
       }
       m.onBeforeCompile.inkHook = true
@@ -35416,8 +35442,8 @@ function inkRender(render, s, cam) {
   const size = renderer.getDrawingBufferSize(new THREE.Vector2()), css = renderer.getSize(new THREE.Vector2())
   const outlines = settings.quality !== 'low', display = outlines && !target ? inkDisplaySize(css) : size
   inkUniforms.inkExtent.value = ARENA
-  s.background = new THREE.Color(0x050607)
-  if (s.fog) s.fog.color.setHex(0x050607).lerp(FOG.paper, weatherInkK())
+  s.background = new THREE.Color(INK_SKY.horizon)
+  if (s.fog) s.fog.color.setHex(INK_SKY.horizon).lerp(FOG.paper, weatherInkK())
   const field = outlines && (IS_TOUCH || settings.quality === 'medium')
   const separate = outlines && !IS_TOUCH && settings.quality === 'high' && (size.x !== display.x || size.y !== display.y)
   const post = !target ? inkTarget(size.x, size.y, outlines, display.x, display.y, separate, field) : null
@@ -35433,7 +35459,7 @@ function inkRender(render, s, cam) {
       inkUniforms.inkWriteNormals.value = post.outlines && !post.separateNormals
       renderer.setRenderTarget(post.target)
       if (inkUniforms.inkWriteNormals.value) {
-        s.background = null; renderer.setClearColor(0x050607, 1); renderer.clear()
+        s.background = null; renderer.setClearColor(INK_SKY.horizon, 1); renderer.clear()
         const gl = renderer.getContext(); gl.clearBufferfv(gl.COLOR, 1, post.zeroNormal)
         renderer.autoClearColor = false
       }
@@ -39690,6 +39716,7 @@ function drawRunTrail(a, moving, t, id = 0, ticked) {
 }
 
 const LAND_MS = 600
+const HARD_LAND = { from: 20, full: 45 }
 const HOLD_TILT = { dive: -Math.PI, hover: 0, ascend: 0, descend: 0, fly: FLY_TILT }
 const SKIN_DIRS = [[1, 0, 0], [-1, 0, 0], [0, 1, 0], [0, -1, 0], [0, 0, 1], [0, 0, -1], ...[1, -1].flatMap(x => [1, -1].flatMap(y => [1, -1].map(z => [x, y, z])))]
 const skinPicks = new WeakMap()
@@ -40890,9 +40917,17 @@ function rigAnimate(a, want, dt, t) {
     name = K[R.gait]; rate = clamp(v / (P[R.gait] * H), lo, hi)
   }
   if (M.dances && name === K.idle && !(a.dying >= 0)) { name = perfDance(a); fade = 0.35 }
-  if (airborne && !R.wasAir) R.airAt = t
+  if (airborne && !R.wasAir) { R.airAt = t; R.airVyMin = 0 }
+  if (airborne) R.airVyMin = Math.min(R.airVyMin || 0, a.airVy || 0)
+  const hardK = R.wasAir && !airborne && -(R.airVyMin || 0) > HARD_LAND.from ? clamp((-R.airVyMin - HARD_LAND.from) / (HARD_LAND.full - HARD_LAND.from), 0, 1) : -1
   if (R.wasAir && !airborne && t - (R.charged ?? -Infinity) < 4000 && want !== 'crouch') { R.charged = -Infinity; R.over = { clip: rigClip(M, K.land), t0: 0.08, at: t, full: true }
     if (a === avatars.get(myId)) kick(landDepth(), a.mesh.position.x, a.mesh.position.y, a.mesh.position.z, 1e4, 300, now(), 'bounce') }
+  else if (hardK >= 0 && want !== 'crouch' && a.dying < 0 && rigClip(M, K.land)) {
+    const going = want === 1 || !standCarry && v > 0.6
+    R.over = { clip: rigClip(M, K.land), t0: 0.08, at: t, full: true, speed: going ? 2 : 1.6 - 0.6 * hardK, w: going ? 0.8 : 1 }
+    rigHopLand(a, R, t - (R.airAt ?? t))
+    if (a === avatars.get(myId)) kick(landDepth() * (1 + hardK), a.mesh.position.x, a.mesh.position.y, a.mesh.position.z, 1e4, 300 + 300 * hardK, now(), 'bounce')
+  }
   else if (K.hopLand && R.wasAir && !airborne && t - (R.airAt ?? t) > 250 && want !== 'crouch' && a.dying < 0) {
     const clip = rigClip(M, K.hopLand), going = want === 1 || !standCarry && v > 0.6
     if (clip) R.over = { clip, t0: 0.04, at: t, full: true, speed: going ? 2.2 : 1.5, w: going ? 0.65 : 1 }
@@ -41045,6 +41080,7 @@ function rigAnimate(a, want, dt, t) {
     seatPose(a, R)
   } else R.inst.position.y = R.inst.userData.y - R.boatDrop
   if (swimReq && a.dying < 0 && !(K[want] && rigClip(M, K[want]))) rigSwimFallback(a, R, want, t, H)
+  rigFallPose(a, R, airborne && name === K.fall && !swimReq && !(a.chainState?.[0] > 0) && a.moveState < 2, dt, t, H)
   rigMovePose(a, R, want, t)
   rigReach(a, R, t)
   rigBoxPose(a, R, down, dt, t)
@@ -41332,6 +41368,44 @@ function rigSwimFallback(a, R, want, t, H) {
     turn('upperarm_l', [0, 0, 1], 0.28 + 0.12 * s); turn('upperarm_r', [0, 0, 1], -0.28 + 0.12 * s)
   }
 }
+const FALL_POSE = { from: 14, full: 30, tilt: 1.15, flip: [0.3, 0.75], start: 1.1, rise: 4, drop: 3.5 }
+function rigFallPose(a, R, on, dt, t, H) {
+  let want = 0
+  if (on && bodyOf(a.spec.model) === 'maniak' && a.dying < 0) {
+    const vy = -(a.airVy || 0), p = a.mesh.position, feet = p.y - a.spec.h - a.spec.r
+    const fast = swRamp(vy, FALL_POSE.from, FALL_POSE.full)
+    if (fast > 0) {
+      const reach = vy * FALL_POSE.start + 1, ttg = staticRay(p.x, feet, p.z, 0, -1, 0, reach) / Math.max(vy, 1)
+      if ((R.fallK || 0) >= 0.01 || ttg > FALL_POSE.start) want = fast * swRamp(ttg, ...FALL_POSE.flip)
+    }
+  }
+  const k0 = R.fallK || 0, rate = want > k0 ? FALL_POSE.rise : FALL_POSE.drop
+  const k = R.fallK = k0 + clamp(want - k0, -rate * (dt || 0.016), rate * (dt || 0.016))
+  if (k < 0.01) return
+  const S = R.moveSaved ||= { bones: MOVE_BONES.map(n => R.bones.get(n)).filter(Boolean).map(b => [b, b.quaternion.clone()]),
+    v: Array.from({ length: 12 }, () => new THREE.Vector3()), q: Array.from({ length: 5 }, () => new THREE.Quaternion()) }
+  if (!S.active) {
+    for (const [b, q] of S.bones) q.copy(b.quaternion)
+    S.x = R.inst.position.x; S.y = R.inst.position.y; S.z = R.inst.position.z; (S.root ||= new THREE.Quaternion()).copy(R.inst.quaternion); S.active = true
+  }
+  const [axis] = S.v, [rootQ, parentQ, delta] = S.q, ang = FALL_POSE.tilt * k, piv = 0.5 * H, ph = t * 0.021 + (a.id || 0) * 1.7, w = Math.sin(ph) * k, w2 = Math.sin(ph * 1.37 + 1) * k
+  const turn = (name, xyz, angle) => {
+    const b = R.bones.get(name); if (!b || !angle) return
+    b.parent.getWorldQuaternion(parentQ)
+    axis.set(...xyz).applyQuaternion(rootQ).applyQuaternion(parentQ.invert())
+    b.quaternion.premultiply(delta.setFromAxisAngle(axis, angle))
+  }
+  R.inst.position.y += piv * (1 - Math.cos(ang))
+  R.inst.position.z += piv * Math.sin(ang)
+  R.inst.rotateX(ang)
+  a.mesh.updateMatrixWorld(true); R.inst.getWorldQuaternion(rootQ)
+  turn('neck_01', [1, 0, 0], -0.3 * k); turn('Head', [1, 0, 0], -0.45 * k)
+  turn('upperarm_l', [0, 0, 1], 0.75 * k + 0.08 * w); turn('upperarm_r', [0, 0, 1], -0.75 * k - 0.08 * w2)
+  turn('lowerarm_l', [1, 0, 0], -0.35 * k); turn('lowerarm_r', [1, 0, 0], -0.35 * k)
+  turn('thigh_l', [1, 0, 0], 0.3 * k + 0.06 * w2); turn('thigh_r', [1, 0, 0], 0.22 * k - 0.06 * w)
+  turn('calf_l', [1, 0, 0], 0.55 * k); turn('calf_r', [1, 0, 0], 0.7 * k)
+  a.mesh.updateMatrixWorld(true)
+}
 function rigMovePose(a, R, want, t) {
   if (bodyOf(a.spec.model) !== 'maniak' || a.dying >= 0) return
   const smk = a.smk || 0, chg = a.chgAt !== undefined ? (t - a.chgAt) / (DIS_S * 1000) : 2
@@ -41345,8 +41419,8 @@ function rigMovePose(a, R, want, t) {
   }
   const S = R.moveSaved ||= { bones: MOVE_BONES.map(n => R.bones.get(n)).filter(Boolean).map(b => [b, b.quaternion.clone()]),
     v: Array.from({length: 12}, () => new THREE.Vector3()), q: Array.from({length: 5}, () => new THREE.Quaternion()) }
-  for (const [b,q] of S.bones) q.copy(b.quaternion)
-  S.x = R.inst.position.x; S.y = R.inst.position.y; S.z = R.inst.position.z; (S.root ||= new THREE.Quaternion()).copy(R.inst.quaternion); S.active = true
+  if (!S.active) { for (const [b,q] of S.bones) q.copy(b.quaternion)
+  S.x = R.inst.position.x; S.y = R.inst.position.y; S.z = R.inst.position.z; (S.root ||= new THREE.Quaternion()).copy(R.inst.quaternion); S.active = true }
   const [sh,el,hand,target,pole,dir,hinge,from,to,axis,leftFoot,rightFoot] = S.v, [rootQ,parentQ,delta,rotation,inverse] = S.q
   a.mesh.updateMatrixWorld(true); R.inst.getWorldQuaternion(rootQ)
   if (a.moveState === 4 && !(R.ml && R.ml.end === undefined)) { axis.set(0, 0, 1).applyQuaternion(rootQ); dir.set(1, 0, 0).applyQuaternion(rootQ); R.ml = mantleHands(a, t, axis.x, axis.z, dir.x, dir.z) }
@@ -81283,7 +81357,7 @@ function mapWorkerSource() {
   for (const n in fns) addFn(n, fns[n])
   for (const n in cs) addConst(n, cs[n])
   for (let pass = 0; pass < 4; pass++) {
-    const text = parts.join('\n'), want = new Set(text.match(/\b(?:map[A-Z]\w*|MAP_\w+|faust[A-Z]\w*|FAUST_\w+|city[A-Z]\w*)\b/g) || []); let added = 0
+    const text = parts.join('\n'), want = new Set(Array.from(text.matchAll(/(^|[^\w$".]|\.\.\.)(map[A-Z]\w*|MAP_\w+|faust[A-Z]\w*|FAUST_\w+|city[A-Z]\w*)\b(?!")/g), m => m[2])); let added = 0
     for (const n of want) {
       if (own.has(n)) continue
       let v; try { v = eval(n) } catch (e) { if (!new RegExp('\\b(?:const|let|var)\\s+' + n + '\\b').test(text)) failCount('addConst:swallow1'); continue }
