@@ -34957,7 +34957,7 @@ function lookRender(render, s, cam) {
   Object.assign(lookStats, { look: activeLook, calls: renderer.info.render.calls, triangles: renderer.info.render.triangles,
     passes: activeLook === 'realistic' ? realStats.passes : activeLook === 'ink' && inkPost ? inkPost.outlines ? inkPost.field ? 3 : 2 : 1 : 0, targetBytes: activeLook === 'realistic' ? realStats.targetMB * 1048576 : activeLook === 'ink' && inkPost ? inkPost.target.width * inkPost.target.height * (inkPost.outlines ? inkPost.field ? 20 : inkPost.separateNormals ? 12 : 16 : 8) + (inkPost.separateNormals ? inkPost.normalTarget.width * inkPost.normalTarget.height * 8 : 0) : 0 })
 }
-const INK_SKY = { zenith: 0x24262a, horizon: 0x5e6064, ground: 0x4a4c50, cloud: [0x75777b, 0xa3a5a9], radius: 30000 }
+const INK_SKY = { zenith: 0x24262a, horizon: 0x5e6064, ground: 0x4a4c50, cloud: [0x4a4c50, 0x6a6c70], radius: 30000 }
 const inkOne = [null], INK_CLOUD = INK_SKY.cloud.map(h => new THREE.Color(h).r.toFixed(4))
 function inkPrepare(root, inSky = root === faustState?.skyScene) {
   root?.traverse(o => {
@@ -35017,6 +35017,7 @@ function inkPrepare(root, inSky = root === faustState?.skyScene) {
         before.call(this, shader, r)
         if (shader.fragmentShader.includes('inkNormalOutput')) return
         Object.assign(shader.uniforms, inkUniforms)
+        if (cloud) shader.uniforms.inkSkyFog = faustState?.inkSkyFog || { value: new THREE.Vector4() }
         shader.vertexShader = 'varying vec3 inkViewPosition; varying vec3 inkPoint; varying vec3 inkWorldPoint;\n' + shader.vertexShader
         shader.vertexShader = shader.vertexShader.replace('#include <project_vertex>', `#include <project_vertex>
  inkViewPosition = mvPosition.xyz;
@@ -35033,7 +35034,7 @@ function inkPrepare(root, inSky = root === faustState?.skyScene) {
         if (m.isSpriteMaterial) shader.vertexShader = shader.vertexShader.replace('gl_Position = projectionMatrix * mvPosition;', 'inkViewPosition = mvPosition.xyz; inkPoint = position; inkWorldPoint = (modelMatrix * vec4(position, 1.0)).xyz;\n gl_Position = projectionMatrix * mvPosition;')
         shader.fragmentShader = `layout(location = 1) out highp vec4 inkNormalOutput;
           uniform bool inkScreenLines, inkWriteNormals; uniform bool inkEnabled;
-          uniform float inkExtent; uniform vec4 inkDark;
+          uniform float inkExtent; uniform vec4 inkDark;${cloud ? ' uniform vec4 inkSkyFog;' : ''}
           varying vec3 inkViewPosition, inkPoint, inkWorldPoint;
           float inkLuma(vec3 c) { return dot(c, vec3(0.2126, 0.7152, 0.0722)); }
           float inkRed(vec3 albedo) {
@@ -35140,7 +35141,7 @@ function inkPrepare(root, inSky = root === faustState?.skyScene) {
           float glow = inkLuma(totalEmissiveRadiance);
           vec3 emission = totalEmissiveRadiance;
           float warm = step(emission.b * 1.3 + 0.015, emission.r) * step(emission.b * 1.15, emission.g);
-          ink = mix(ink, mix(vec3(0.94), vec3(1.0, 0.66, 0.28), warm * (1.0 - smoothstep(0.85, 0.95, ny))), smoothstep(0.08, 0.5, glow));
+          ink = mix(ink, mix(vec3(0.94), vec3(1.0, 0.66, 0.28), warm * (1.0 - smoothstep(0.85, 0.95, ny) * smoothstep(0.00001, 0.00004, fwidth(glow)))), smoothstep(0.08, 0.5, glow));
           ${inside ? `float lampFace = step(distance(vInLight, vec3(2.6)), 0.02) * smoothstep(0.30, 0.65, -(vec4(normal, 0.0) * viewMatrix).y);
           float lampWarm = step(diffuseColor.b * 1.3 + 0.015, diffuseColor.r) * step(diffuseColor.b * 1.15, diffuseColor.g);
           ink = mix(ink, mix(vec3(0.94), vec3(1.0, 0.66, 0.28), lampWarm), lampFace);` : ''}
@@ -35157,8 +35158,8 @@ function inkPrepare(root, inSky = root === faustState?.skyScene) {
           float lowRim = clamp((texture2D(map, vMapUv + vec2(0.0, 0.05)).a - mass) * 6.0, 0.0, 1.0);
           float under = lowRim * (1.0 - smoothstep(0.2, 0.5, body));
           float lit = clamp((texture2D(map, vMapUv - vec2(0.0, 0.05)).a - mass) * 6.0, 0.0, 1.0) * (1.0 - smoothstep(0.2, 0.5, body));
-          float tone = mix(${INK_CLOUD[0]}, ${INK_CLOUD[1]}, smoothstep(0.17, 0.6, body)) * (1.0 - 0.35 * under) + 0.14 * lit;
-          outgoingLight = vec3(tone); diffuseColor.a = 0.92 * smoothstep(0.17 - bw, 0.17 + 2.0 * bw, body);
+          float tone = mix(${INK_CLOUD[0]}, ${INK_CLOUD[1]}, smoothstep(0.17, 0.6, body)) * (1.0 - 0.35 * under) + 0.05 * lit;
+          outgoingLight = mix(vec3(tone), inkSkyFog.rgb, 0.85 * inkSkyFog.a); diffuseColor.a = 0.92 * smoothstep(0.17 - bw, 0.17 + 2.0 * bw, body);
         ` : `
           float grey = inkLuma(outgoingLight);
           ${m.userData?.inkHardGlow ? 'diffuseColor.a = smoothstep(0.33, 0.37, diffuseColor.a) * 0.9;' : ''}
@@ -59828,14 +59829,15 @@ function slRider(L, R, t, o) {
 }
 const slRideHostOnly = () => false
 const SL_RIDE_ABC = '0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ!#$%&()*+-./:;<=>?@[]^_{|}~'
-const SL_RIDE_NET = { reach: 60, every: 500, refresh: 2000, repeat: 3, stale: 6000, lines: 512 }
+const SL_RIDE_NET = { reach: 60, every: 500, refresh: 2000, repeat: 3, stale: 6000, lines: 512, cold: 4 }
 function slRideTrack(st, T) {
+  let cold = SL_RIDE_NET.cold
   if (!(T - (st.rideAt ?? -Infinity) < SL_RIDE_NET.every)) {
-    st.rideAt = T
+    st.rideAt = T; cold = 0
     const set = st.rideLines ||= new Set(); set.clear()
     for (const p of players.values()) if (!p.bot && p.id < BOT_ID0) for (const L of slLinesNear(p.x, p.z, STREET.draw.bike + SL_RIDE_NET.reach)) if (L.riders.length && set.size < SL_RIDE_NET.lines) set.add(L)
   }
-  if (st.rideLines) for (const L of st.rideLines) slLineEval(L, T)
+  if (st.rideLines) for (const L of st.rideLines) if (L._ready || cold-- > 0) slLineEval(L, T)
 }
 function slRideCode(r, c0) {
   const d = (v, lo, hi) => Number.isFinite(v) && v - c0 >= lo && v - c0 <= hi ? v - c0 - lo : hi - lo + 1
