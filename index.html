@@ -1277,6 +1277,8 @@ const TEXT = {
   blast: 'was caught in a {vehicle}\'s blast',
   planeShot: 'was strafed by a Faust biplane',
   shellShot: 'was shelled by Faust',
+  zepCrash: 'went down with a zeppelin',
+  zepWreck: 'zeppelin wreck',
   bledOut: 'bled out',
   tornadoed: 'was torn apart by a tornado',
   death: '§f{victim} §7{how}',
@@ -15573,6 +15575,7 @@ function faustStream(points, viewPoint) {
   const signature = points.map(p => cell(p[0]) + ':' + cell(p[1])).join('|') + '/' + cell(viewPoint[0]) + ':' + cell(viewPoint[1]) + '/' + renderHeadless + '/' + detail + (mySpawn ? '/' + cell(mySpawn[0]) + ':' + cell(mySpawn[1]) : '')
   if (F.selection?.signature !== signature) {
     const spawnPts = isHost ? [...players.values()].flatMap(c => c.dead > 0 && c.spawnPick ? [[c.spawnPick[0], c.spawnPick[2]]] : []) : mySpawn ? [mySpawn] : []
+    if (isHost) spawnPts.push(...airKeepPts())
     const core = faustRange(points, FAUST.physics), nearby = faustRange(mySpawn ? [...points, mySpawn] : points, 2), keep = faustRange(spawnPts.length ? [...points, ...spawnPts] : points, FAUST.retain)
     const drawn = renderHeadless || !worldGroup ? new Set() : new Set([...faustRange([viewPoint], detail), ...(mySpawn ? faustRange([mySpawn], FAUST.detail) : [])])
     const wanted = [...new Set([...nearby, ...drawn])].map(key => faustGet(...key.split(' ').map(Number)))
@@ -32127,7 +32130,7 @@ function mountLand(dt) {
     if ((s.left -= dt) > 0) continue
     mountLanding.splice(i, 1)
     const { c, obj, victim, best } = s, [x, y, z, dx, dy, dz] = s.at, G = GUNS[MOUNT_GUN], px = x + dx * best, py = y + dy * best, pz = z + dz * best
-    if (!obj && !victim && LV.faust) dsShot(x, y, z, dx, dy, dz, best, s.R, G)
+    if (!obj && !victim && LV.faust) { dsShot(x, y, z, dx, dy, dz, best, s.R, G); airShot(c, x, y, z, dx, dy, dz, best, G) }
     if (obj && objs.includes(obj)) { const thru = carBlow(c, obj, G, [px, py, pz], [dx, dy, dz]); strikeObject(c, obj, G, dx, dy, dz, px, py, pz); if (thru && downed(thru) && s.onKill) s.onKill(thru, G, profRoll(c, G)) }
     const hit = victim && (victim.live || victim)
     if (!hit || hit.dead > 0) continue
@@ -32210,7 +32213,7 @@ function castPellet(shooter, targets, yaw, pitch, G, fx, hitObjs, skipObj, slHit
   if (fx) fx.push([r2(ox), r2(oy), r2(oz),
                    r2(ox + dx * best), r2(oy + dy * best), r2(oz + dz * best)])
   if (fx && G.melee && !shooter.bot && !victim && (obj || best < R0 - 0.02)) fx.at(-1).solid = true
-  if (!obj && !victim && LV.faust && isHost) dsShot(ox, oy, oz, dx, dy, dz, best, reachOf(shooter, G), G)
+  if (!obj && !victim && LV.faust && isHost) { dsShot(ox, oy, oz, dx, dy, dz, best, reachOf(shooter, G), G); airShot(shooter, ox, oy, oz, dx, dy, dz, best, G) }
   if (obj) {
     if (skipObj?.has(obj)) return null
     hitObjs?.add(obj)
@@ -32264,6 +32267,7 @@ function blast(c, aimed, P, r, gunId, onKill) {
     strikeObject(c, o, P, bx / n, by / n, bz / n)
     hits++
   }
+  airBlast(c, c.x, c.y, c.z, r, P.dmg || 0)
   fx.push([r2(c.x), r2(c.y - c.h - c.r), r2(c.z), r, Math.random() * 2 ** 31 | 0, hits > 0 ? 1 : 0, gunId, 7])
   return fx
 }
@@ -34316,7 +34320,7 @@ const kitDust = (P, rng, x, gy, z, R, s, by, n, hex) => {
 }
 const kitNear = (p, e) => Math.min(1, Math.max(0, ((p[0] ? Math.hypot(p[1] - e.x, p[2] - e.y, p[3] - e.z) - p[4] : Math.hypot((p[1] + p[4]) / 2 - e.x, (p[2] + p[5]) / 2 - e.y, (p[3] + p[6]) / 2 - e.z) - 0.3) - 1) / 2))
 const kitSane = (f, n, T, ms) => f.slice(0, n).every(Number.isFinite) && Math.abs(f[0]) < 1e4 && Math.abs(f[2]) < 1e4 && T >= 0 && T <= ms
-const BOOM_CAP = [32, 256, 0, 128]
+const BOOM_CAP = [32, 256, 0, 128, 0]
 const BOOM_TIER = { flame: [6, 9, 13], smoke: [6, 10, 14], column: [4, 6, 9], debris: [6, 9, 13], dust: [6, 8, 12] }
 const kitGround = (P, x, gy, z, r, hex, a) => { if (a > 0.01) P.push([3, x, gy + 0.08, z, r, hex, Math.min(0.9, a), 1]) }
 const kitGlow = (P, x, y, z, r, hex, a) => { if (a > 0.01 && r > 0) P.push([2, x, y, z, r, hex, Math.min(0.9, a), 1]) }
@@ -34548,7 +34552,7 @@ THREE.ShaderChunk.fog_vertex = THREE.ShaderChunk.fog_vertex.replace('- mvPositio
 for (const U of [THREE.UniformsLib.fog, ...Object.values(THREE.ShaderLib).map(s => s.uniforms)]) if (U.fogNear) U.fogGrown = { value: GAME.fogGrown ||= { x: 1e9, y: 0 } }
 let renderer, scene, camera, scene3d, sunLight, avatarGroup, pickGroup, tracerGroup, worldGroup
 const avatars = new Map()
-const pickPool = [], tracerPool = [], boxPool = [], orbPool = [], slashPool = [], whipPool = [], ringPool = [], wordPool = [], struckPool = [], effectPool = [], glowPool = []
+const pickPool = [], tracerPool = [], boxPool = [], orbPool = [], flamePool = [], slashPool = [], whipPool = [], ringPool = [], wordPool = [], struckPool = [], effectPool = [], glowPool = []
 let fxKey = null
 const baseTex = {}
 let liveTracers = []
@@ -35254,7 +35258,7 @@ function warmSetup(name, target, R, normal = false, sky = false) {
     else if (name === 'realistic' && R?.env) {
       const orig = o.material
       if (orig && !Array.isArray(orig)) {
-        if (R.ready && (o.fxKind === 'box' || o.fxKind === 'orb' || o.fxSolid)) realFxPatch(orig)
+        if (R.ready && (o.fxKind === 'box' || o.fxKind === 'orb' || o.fxKind === 'flame' || o.fxSolid)) realFxPatch(orig)
         let m = R.swaps.get(orig)
         if (m === undefined) R.swaps.set(orig, m = realSwapFor(R, orig, o))
         if (m && m !== 'beam') {
@@ -35513,7 +35517,7 @@ function* realPrepSteps(w, h, ratio) {
   }
   background.mark('real fx')
   if (R.ready) {
-    for (const o of [...effectPool, ...boxPool, ...orbPool, ...(fxWarmed?.children || []).filter(c => c.fxKind === 'box' || c.fxKind === 'orb' || c.fxSolid)]) if (o.material && (o.fxKind === 'box' || o.fxKind === 'orb' || o.fxSolid || !o.fxKind)) realFxPatch(o.material)
+    for (const o of [...effectPool, ...boxPool, ...orbPool, ...flamePool, ...(fxWarmed?.children || []).filter(c => c.fxKind === 'box' || c.fxKind === 'orb' || c.fxKind === 'flame' || c.fxSolid)]) if (o.material && (o.fxKind === 'box' || o.fxKind === 'orb' || o.fxKind === 'flame' || o.fxSolid || !o.fxKind)) realFxPatch(o.material)
     if (fxWarmed && activeLook && activeLook !== 'realistic') yield* warmSceneSteps(activeLook, [fxWarmed])
   }
   background.mark('real targets')
@@ -35611,7 +35615,7 @@ function* skinWarmSteps(name) {
 function lookVisibleRoots() {
   const vis = []
   scene.traverseVisible(o => { if (o !== scene && o.material) vis.push(o) })
-  const pools = [pickPool, tracerPool, boxPool, orbPool, slashPool, whipPool, ringPool, wordPool, struckPool, effectPool, glowPool].flat().filter(o => o?.isObject3D)
+  const pools = [pickPool, tracerPool, boxPool, orbPool, flamePool, slashPool, whipPool, ringPool, wordPool, struckPool, effectPool, glowPool].flat().filter(o => o?.isObject3D)
   return [{ name: 'visible', userData: {}, children: vis }, { name: 'fx pools', userData: {}, children: pools }, fxWarmed, faustState?.skyScene, faustState?.skyOccluder, interiorWarmProbe(), rigWarmProbe(), ...(periodFleet?.warmRoots || []), ...(boatFleet?.warmRoots || []), ...(weaponKit?.warmRoots || []), chainAssets().warm, ...(mcWarmProbes || []), slBabyWarmProbe || slBabyKit?.pool?.[0]?.o, slKit?.root].filter(Boolean)
 }
 function lookRestStart(name) {
@@ -38604,7 +38608,7 @@ function realSwap(R, s, tier, undo) {
     }
   }
   walk(s, false); walk(F?.skyScene, true)
-  if (R.ready) for (const o of [...effectPool, ...boxPool, ...orbPool]) if (o.material && (o.fxKind === 'box' || o.fxKind === 'orb' || !o.fxKind)) realFxPatch(o.material)
+  if (R.ready) for (const o of [...effectPool, ...boxPool, ...orbPool, ...flamePool]) if (o.material && (o.fxKind === 'box' || o.fxKind === 'orb' || o.fxKind === 'flame' || !o.fxKind)) realFxPatch(o.material)
   put(realFx.night, 'value', 1)
   const signals = typeof trafficLights === 'undefined' ? null : trafficLights?.lamps
   if (signals?.material?.color) put(signals.material, 'color', R.signalGlow)
@@ -46938,6 +46942,12 @@ function fxOrb(x, y, z, r, hex, alpha, tall = 1) {
   m.position.set(x, y, z)
   m.scale.set(r, r * tall, r)
 }
+let flameGeo = null
+function fxFlame(x, y, z, r, tall, hex, alpha, rx = 0, rz = 0) {
+  const m = fxMesh(flamePool, () => fxSolid(flameGeo ||= inkFlameShape(2.2)), hex, alpha)
+  m.position.set(x, y, z); m.rotation.set(rx, 0, rz)
+  m.scale.set(r, r * tall, r)
+}
 
 function blowContact(o, age, G, solid, hex) {
   if (!o.hit && !solid) return
@@ -47163,7 +47173,7 @@ function drawSnow(t, viewId) {
   }
 }
 
-const effectTypes = ['box', 'orb', 'line', 'glow'], effectSources = [boxPool, orbPool, tracerPool, glowPool]
+const effectTypes = ['box', 'orb', 'line', 'glow', 'flame'], effectSources = [boxPool, orbPool, tracerPool, glowPool, flamePool]
 const groupUsed = group => { for (const list of group) if (list.used) return true; return false }
 const spareEffect = (kind, boom) => { for (const m of effectPool) if (!m.visible && m.fxKind === kind && !!m.boomSpare === !!boom) return m }
 const byFxDepth = (a, b) => a.fxDepth - b.fxDepth
@@ -47874,6 +47884,7 @@ function drawTracers(t, me, others, viewId) {
   drawSnow(t, viewId)
   profF = profLap('fx snow', profF)
   drawCarSplashes(t)
+  airFireDraw()
   profF = profLap('fx splashes', profF)
   boomRank()
   const boomLevel = boomTier()
@@ -54364,7 +54375,7 @@ function vehicleTick(list, credit, touch, dt) {
         const hit = o.V.fly ? dv : dv - Math.max(0, Math.min(into, back))
         const lim = o.V.fly ? (o.inWater ? PLANE.wetDv : 8) : CRASH_HIT.free
         const owe = hit > lim && !o.kin ? (hit - lim) * (o.V.fly ? (o.inWater ? 4 : PLANE.hit) : CRASH_HIT.per) - H.paid : 0
-        if (owe > 0) { o.hp -= owe; H.paid += owe }
+        if (owe > 0) { o.hp -= owe; H.paid += owe; airRam(o, owe) }
       }
       o.v0 = null
     } else o.crash = null
@@ -54407,6 +54418,7 @@ function boom(o, list, credit) {
     const d = Math.hypot(p.x - at[0], p.y - at[1], p.z - at[2])
     if (d < B.radius) { p.hp -= B.dmg * (1 - d / B.radius); p.by = o.by }
   }
+  airBlast(by, at[0], at[1], at[2], B.radius, B.dmg)
   const seed = Math.random() * 2 ** 31 | 0, rng = genRng(seed), f = [r2(at[0]), r2(at[1]), r2(at[2]), B.radius, r2(at[1] + o.low), o.k, -1, 6, o.by ?? -1, 0, o.id, seed]
   tracers.push(f)
   sfxPlay('boom', { x: at[0], y: at[1], z: at[2] }, 'world', 1, 0, 0, o.K.name)
@@ -54421,6 +54433,7 @@ function boom(o, list, credit) {
 
 function strikeObjects(list, dt, touch, credit) {
   for (const o of objs) if (o.thrownBy !== undefined && ((o.thrownT += dt) > 0.3 && !o.body.isActive() || o.thrownT > 8)) o.thrownBy = undefined
+  airThrown()
   for (const [o, c, , hit] of touch) if (hit && o.thrownBy !== undefined && list.includes(c) && !o.struck.has(c.id) && c.dead <= 0) { o.struck.add(c.id); objectStrikes(o, c, credit) }
 }
 
@@ -75357,6 +75370,7 @@ GAME.carriers = { add: carrierAdd, del: carrierDel, pose: (id, t = carrierT) => 
 let airFleet = []
 function airInstall() {
   for (const id of [...carriers.keys()]) if (id.startsWith('air:')) carrierDel(id)
+  airHarm.clear()
   airFleet = []
   if (!LV.faust || !LV.grow) return
   const C = AIR.carry, volume = [[0, (C.y[0] + C.y[1]) / 2, (C.z[0] + C.z[1]) / 2, C.x, (C.y[1] - C.y[0]) / 2, (C.z[1] - C.z[0]) / 2]]
@@ -75642,13 +75656,14 @@ function airDraw() {
   let z0 = null, d0 = 190, z1 = null, d1 = 190
   for (const s of V.ships) {
     const p = s.pose(t), d = Math.hypot(p.x - cp.x, p.y - cp.y, p.z - cp.z), zep = s.kind === 'zep', R = zep ? AIR.lod : PLANE_LOOK.lods
-    if (zep && d < d1) { if (d < d0) { d1 = d0; z1 = z0; d0 = d; z0 = p } else { d1 = d; z1 = p } }
+    if (zep && p.stage !== 'wreck' && d < d1) { if (d < d0) { d1 = d0; z1 = z0; d0 = d; z0 = p } else { d1 = d; z1 = p } }
     s.root.visible = d < AIR.fade[1]
     if (!s.root.visible) continue
     s.root.position.set(p.x, p.y, p.z); s.root.rotation.set(p.pitch || 0, p.yaw, p.bank || 0, 'YXZ'); s.root.updateMatrix()
     const lod = Math.min(d < R[0] ? 0 : d < R[1] ? 1 : 2, s.lods.length - 1)
     for (let i = 0; i < s.lods.length; i++) s.lods[i].visible = i === lod
-    const spin = t / 1000 * (!zep ? 40 : p.stage === 'leg' ? 13 : p.stage === 'dwell' ? 2.5 : 7), pr = s.parts[lod]?.props
+    if (zep && !!s.charred !== (p.stage === 'wreck')) airChar(s, p.stage === 'wreck')
+    const spin = t / 1000 * (!zep ? 40 : p.stage === 'wreck' ? 0 : p.stage === 'leg' ? 13 : p.stage === 'dwell' ? 2.5 : 7), pr = s.parts[lod]?.props
     if (pr) for (let i = 0; i < pr.length; i++) { const n = pr[i]; n.rotation.z = spin + n.id; n.matrixAutoUpdate = true }
     const wh = s.parts[lod]?.wheels
     if (wh?.[0]) wh[0].rotation.z = clamp(-(p.w || 0) * AIRP.wheel[0], -2.4, 2.4)
@@ -75670,6 +75685,8 @@ const AIRP = { speed: AIR.speed, accel: AIR.accel, brake: AIR.decel, coast: 0.25
 const airPilots = new Map()
 const airProxy = { V: AIRP.V, x: 0, y: 0, z: 0, q: [0, 0, 0, 1], R: 65, low: -16, K: null, riders: [] }
 function airShipPose(id, line, k, t) {
+  const F = airHarm.get(id)?.fall
+  if (F) return airFallAt(F, t)
   const P = airPilots.get(id)
   return P && P.hist.length ? airPilotAt(P, t) : airPose(line, k, t)
 }
@@ -75773,7 +75790,7 @@ function airInput(t) {
     if (mine) { c.airUseT = T; c.useT = USE_S; airPilotRelease(mine); continue }
     if (typeof partsHeld === 'function' && partsHeld(c) || typeof seatOf === 'function' && seatOf(c)) continue
     for (const k of carriers.values()) {
-      if (!k.id.startsWith('air:') || !k.line || !airHelmNear(c, k)) continue
+      if (!k.id.startsWith('air:') || !airAlive(k) || !airHelmNear(c, k)) continue
       c.airUseT = T; c.useT = USE_S
       const R = airCrews.get(k.id), Q = airPilots.get(k.id)
       if (Q && Q.pid !== undefined && Q.pid !== c.id) break
@@ -76248,7 +76265,7 @@ function airPilotTick(dt, T) {
   for (const P of [...airPilots.values()]) {
     if (!isHost) break
     const c = P.pid !== undefined && players.get(P.pid), k = carriers.get(P.id)
-    if (!k) { airPilots.delete(P.id); continue }
+    if (!airAlive(k)) { airPilots.delete(P.id); continue }
     if (P.pid !== undefined && (!c || c.dead > 0 || !c.body || !airAboard(c, k))) airPilotRelease(P)
     if (P.pid === undefined && ![...players.values()].some(o => !o.bot && o.body && Math.hypot(o.x - P.x, o.z - P.z) < AIRP.away)) { airPilots.delete(P.id); continue }
     const x0 = P.x, y0 = P.y, z0 = P.z, yaw0 = P.yaw, sa0 = Math.sin(yaw0), ca0 = Math.cos(yaw0)
@@ -76385,7 +76402,7 @@ function airCrewTick(T) {
   if (!isHost || !LV.faust || !faustState || !carriers.size) return
   const viewers = [...players.values()].filter(c => !c.bot && c.id < BOT_ID0 && c.body), humans = viewers.filter(c => !(c.dead > 0))
   for (const k of carriers.values()) {
-    if (!k.id.startsWith('air:') || !k.line) continue
+    if (!k.id.startsWith('air:') || !airAlive(k)) continue
     const p = carrierPose(k), R = airCrews.get(k.id), aboard = humans.filter(h => airAboard(h, k))
     const nearDeck = (list, lim) => list.some(h => Math.hypot(h.x - p.x, h.y - (p.y + AIR.deck), h.z - p.z) < lim)
     if (!R) {
@@ -76415,13 +76432,414 @@ function airCrewTick(T) {
   }
 }
 
+const AIRH = { hp: 4000, burn: 0.5, burnRate: 0.02, sink: 2.2, sinkMax: 24, slow: 7, pitch: -0.3, bank: 0.2, tilt: 8, spin: 0.03, settleT: 2400, tips: [[-0.03, 0.22], [0.28, 0.2], [-0.32, 0.2], [0.55, 0.15], [-0.6, 0.15]], tipCost: 2, lean: [8, 12, 1, 0.05], land: [2, 0.3], veer: [2.4, 12, 40, 6, 18, 11], char: [0.16, 0.14, 0.13], crush: 1000, maxS: 90,
+  probes: [[0, -16.7, -40], [0, -16.7, 20], [0, -11, -55], [0, -11, 50], [-11, -3, 0], [11, -3, 0]], crushBox: [13, -21, 14, 62], blast: { radius: 22, dmg: 400, knock: 20 }, view: 2500,
+  fire: { sites: 6, flame: 10, grow: 0.6, climb: 0.9, fallBig: 1.5, fallFlame: 1.15, glow: 8, puffs: 9, period: 4200, rise: 46, drift: 14, wreckS: 60, fade: 30, smolder: 180, boomS: 4, far: 400 } }
+const airHarm = new Map()
+const airAlive = k => !!k?.line && !airHarm.get(k.id)?.fall
+const airHarmOf = k => airHarm.get(k.id) || airHarm.set(k.id, { hp: AIRH.hp, by: undefined, fall: null }).get(k.id)
+function airQuat(pitch, yaw, bank) {
+  const sx = Math.sin(pitch / 2), cx = Math.cos(pitch / 2), sy = Math.sin(yaw / 2), cy = Math.cos(yaw / 2), sz = Math.sin(bank / 2), cz = Math.cos(bank / 2)
+  return [sx * cy * cz + cx * sy * sz, cx * sy * cz - sx * cy * sz, cx * cy * sz - sx * sy * cz, cx * cy * cz + sx * sy * sz]
+}
+function airFallAt(F, t) {
+  const H = AIRH, down = F.tl >= 0 && t >= F.tl, s = Math.max(0, (down ? F.tl : t) - F.t0) / 1000, k = Math.exp(-s / H.slow), e = 1 - k, tv = H.sinkMax / H.sink
+  const drop = airSinkD(s), u = Math.min(1, s / H.tilt), sm = u * u * (3 - 2 * u)
+  const yaw = F.yaw + F.w * H.slow * e + H.spin * F.side * s, w = down ? 0 : F.w * k + H.spin * F.side, p0 = H.pitch * sm, b0 = H.bank * sm * F.side, y0 = F.y - drop
+  let pitch = p0, bank = b0, y = y0, x = F.x + F.vx * H.slow * e, z = F.z + F.vz * H.slow * e
+  if (down && F.rest) {
+    const R = F.rest, u = Math.min(1, (t - F.tl) / airSettleMs(F, y0)), lay = u * u
+    pitch += (R[1] - p0) * lay; bank += (R[2] - b0) * lay; x += R[3] * lay; z += R[4] * lay
+    y -= Math.min(y0 - R[0] + R[5], airSinkD(s + (t - F.tl) / 1000) - drop) - R[5] * lay
+  }
+  return { x, y, z, yaw, pitch, bank, q: airQuat(pitch, yaw, bank), om: [0, w, 0],
+    vx: down ? 0 : F.vx * k, vy: down ? 0 : -Math.min(H.sinkMax, H.sink * s), vz: down ? 0 : F.vz * k, w, call: null, stage: down ? 'wreck' : 'fall', at: null }
+}
+let AIR_REST = null
+function airRestPts() {
+  if (AIR_REST) return AIR_REST
+  AIR_REST = []
+  for (const [z, r] of AIR.hull) if (r >= 3) for (const a of [-1.2, -0.6, 0, 0.6, 1.2]) AIR_REST.push([r * Math.sin(a), -r * Math.cos(a), z])
+  return AIR_REST
+}
+let AIR_LAND = null
+const airLandPts = () => AIR_LAND ||= [...AIRH.probes, ...airRestPts()]
+function airRest(k, F, x, y0, z, yaw, p0, b0) {
+  const pts = airRestPts(), q0 = airQuat(p0, yaw, b0), top = pts.map(P => y0 + skyLairRot(q0, P[0], P[1], P[2])[1] + AIRH.land[0])
+  let best = null, yTd = -Infinity
+  for (const [pitch, bank, td] of [[p0, b0, true], ...AIRH.tips.map(([tp, tb]) => [tp, tb * F.side, false])]) {
+    const q = airQuat(pitch, yaw, bank), w = pts.map(P => skyLairRot(q, P[0], P[1], P[2])), g = w.map(v => airGround(k, x + v[0], y0 + 20, z + v[2]))
+    let y = -Infinity, gap = 0, n = 0
+    for (let i = 0; i < w.length; i++) if (g[i] <= top[i]) y = Math.max(y, g[i] - w[i][1])
+    if (td) { y = Math.min(y, y0); yTd = y }
+    if (y === -Infinity || y > y0 || y < yTd - AIRH.veer[2]) continue
+    for (let i = 0; i < w.length; i++) if (g[i] <= top[i]) { gap += y + w[i][1] - g[i]; n++ }
+    const cost = gap / n + AIRH.tipCost * Math.abs(pitch)
+    if (!best || cost < best[3]) best = [y, pitch, bank, cost, w, g]
+  }
+  return best ? airLean(k, x, z, yaw, top, best) : [y0, p0, b0, 0, 0, 0]
+}
+function airSinkD(s) {
+  const H = AIRH, tv = H.sinkMax / H.sink
+  return s < tv ? 0.5 * H.sink * s * s : 0.5 * H.sink * tv * tv + H.sinkMax * (s - tv)
+}
+function airSinkT(d) {
+  const H = AIRH, tv = H.sinkMax / H.sink, d0 = 0.5 * H.sink * tv * tv
+  return d < d0 ? Math.sqrt(2 * Math.max(0, d) / H.sink) : tv + (d - d0) / H.sinkMax
+}
+function airSettleMs(F, y0) {
+  const s = Math.max(0, F.tl - F.t0) / 1000, d = Math.max(0, y0 - F.rest[0] + F.rest[5])
+  return Math.max(AIRH.settleT, 1000 * (airSinkT(airSinkD(s) + d) - s))
+}
+function airLean(k, x, z, yaw, top, best) {
+  const H = AIRH, L = H.lean, pts = airRestPts(), [y, pitch, bank, , w, g] = best, on = i => g[i] <= top[i] && y + w[i][1] - g[i] <= H.land[0]
+  let lo = Infinity, hi = -Infinity, zmin = Infinity, zmax = -Infinity
+  for (let i = 0; i < pts.length; i++) { const zl = pts[i][2]; zmin = Math.min(zmin, zl); zmax = Math.max(zmax, zl); if (on(i)) { lo = Math.min(lo, zl); hi = Math.max(hi, zl) } }
+  const nose = hi <= L[0] ? zmax - hi : 0, tail = lo >= -L[0] ? lo - zmin : 0, s = nose >= tail ? 1 : -1
+  if (lo > hi || (s > 0 ? nose : tail) <= L[1]) return [y, pitch, bank, 0, 0, 0]
+  const zp = s > 0 ? hi : lo, ip = pts.reduce((m, P, i) => P[2] === zp && on(i) && (m < 0 || w[i][1] < w[m][1]) ? i : m, -1), pl = pts[ip]
+  const px = x + w[ip][0], py = y + w[ip][1], pz = z + w[ip][2]
+  const side = pts.flatMap((P, i) => s * (P[2] - zp) > 0 && g[i] <= top[i] ? [i] : [])
+  const dir = skyLairRot(airQuat(pitch + 0.01, yaw, bank), 0, 0, s)[1] < skyLairRot(airQuat(pitch, yaw, bank), 0, 0, s)[1] ? 1 : -1
+  const pose = p => { const q = airQuat(p, yaw, bank), v = skyLairRot(q, ...pl); return [q, px - v[0], py - v[1], pz - v[2]] }
+  const hits = p => { const [q, cx, cy, cz] = pose(p); return side.some(i => { const v = skyLairRot(q, ...pts[i]), wy = cy + v[1]; return wy < airGround(k, cx + v[0], wy + 20, cz + v[2]) - H.land[1] }) }
+  let a = pitch, b = null
+  for (let p = pitch + dir * L[3]; Math.abs(p) <= L[2] + 1e-9; p += dir * L[3]) { if (hits(p)) { b = p; break } a = p }
+  if (b !== null) for (let j = 0; j < 3; j++) { const m = (a + b) / 2; if (hits(m)) b = m; else a = m }
+  const [qF, cx, cy, cz] = pose(a), out = a === pitch ? [y, pitch, bank, 0, 0, 0] : [cy, a, bank, cx - x, cz - z, cy - y]
+  let eg = Infinity
+  for (const P of pts) if (s * P[2] >= 40) { const v = skyLairRot(qF, ...P), wy = out[0] + v[1]; eg = Math.min(eg, wy - airGround(k, x + out[3] + v[0], wy + 20, z + out[4] + v[2])) }
+  const steep = Math.abs(out[1]) > 0.5 ? Math.abs(out[1]) * 20 : 0
+  if (eg > H.veer[3] || steep) out.snag = Math.max(eg > H.veer[3] ? eg : 0, steep)
+  return out
+}
+function airVeer(k, F, p, T, yHit, ax) {
+  const H = AIRH, V = H.veer, s1 = Math.max(0, (T - F.t0) / 1000), k1 = Math.exp(-s1 / H.slow), e1 = 1 - k1, t0 = realNow()
+  if (k1 < 1e-3) return false
+  const sRoof = Math.max(s1 + 0.5, airSinkT(Math.max(0, F.y - yHit - 0.8))), pAt = airFallAt(F, F.t0 + sRoof * 1000), lpts = airLandPts()
+  airSite(pAt, true)
+  let yAt = -Infinity
+  for (const L of lpts) { const w = carrierWorld(pAt, ...L); yAt = Math.max(yAt, airGround(k, ...w) - (w[1] - pAt.y)) }
+  if (yAt < pAt.y - H.land[0]) return false
+  const R0 = airRest(k, F, pAt.x, yAt, pAt.z, pAt.yaw, pAt.pitch, pAt.bank)
+  if (!R0.snag) return false
+  const eRoof = 1 - Math.exp(-(sRoof - s1) / H.slow), a0 = Math.atan2(ax[1], ax[0]), r2 = v => Math.round(v * 100) / 100
+  const keels = [...H.probes, ...AIR.hull.filter(h => h[1] >= 3).map(([z, r]) => [0, -r, z])]
+  let pick = null, bestSnag = R0.snag, solved = false
+  for (const d of [20, 36, 56, 84]) {
+    for (const da of [0, 0.8, -0.8, 1.6, -1.6]) {
+      if (realNow() - t0 > 28) { solved = true; break }
+      const dx = Math.cos(a0 + da) * d, dz = Math.sin(a0 + da) * d
+      airSite({ ...p, x: p.x + dx, z: p.z + dz }, true)
+      if (realNow() - t0 > 28) { solved = true; break }
+      let hi = -Infinity, bad = false
+      for (const L of keels) {
+        const w = carrierWorld(p, ...L), g = airGround(k, w[0] + dx, Math.max(w[1], 600), w[2] + dz)
+        if (g > w[1] - H.land[1]) { bad = true; break }
+        hi = Math.max(hi, g - (w[1] - p.y))
+      }
+      if (bad) continue
+      const sHit = Math.max(sRoof + 0.5, airSinkT(F.y - hi)), eHit = 1 - Math.exp(-(sHit - s1) / H.slow), f = Math.min(1, eRoof / eHit)
+      if (d / (H.slow * eHit) > V[4]) continue
+      const pRoof = airFallAt({ ...F, vx: 0, vz: 0 }, F.t0 + sRoof * 1000)
+      for (const L of lpts) { const v = skyLairRot(pRoof.q, ...L); if (airGround(k, p.x + dx * f + v[0], Math.max(pRoof.y + v[1], 600), p.z + dz * f + v[2]) > pRoof.y + v[1] - H.land[1]) { bad = true; break } }
+      if (bad) continue
+      const pEnd = airFallAt({ ...F, vx: 0, vz: 0 }, F.t0 + sHit * 1000)
+      hi = -Infinity
+      for (const L of lpts) { const v = skyLairRot(pEnd.q, ...L); hi = Math.max(hi, airGround(k, p.x + dx + v[0], 600, p.z + dz + v[2]) - v[1]) }
+      const R = airRest(k, F, p.x + dx, hi, p.z + dz, pEnd.yaw, pEnd.pitch, pEnd.bank), sg = R.snag || 0
+      if (!sg) { pick = [dx, dz, eHit]; solved = true; break }
+      if (sg < bestSnag) { bestSnag = sg; pick = [dx, dz, eHit] }
+    }
+    if (solved) break
+  }
+  if (!pick) return false
+  const den = H.slow * pick[2] * k1
+  F.vx = r2(pick[0] / den); F.vz = r2(pick[1] / den)
+  F.x = r2(p.x - F.vx * H.slow * e1); F.z = r2(p.z - F.vz * H.slow * e1)
+  F.veer = (F.veer || 0) + 1
+  return true
+}
+function airHullD(p, x, y, z) {
+  const [lx, ly, lz] = carrierLocal(p, x, y, z), H = AIR.hull, z0 = H[0][0], z1 = H.at(-1)[0], zc = clamp(lz, z0, z1), e = Math.hypot(lx, ly) - airRadius(zc)
+  let d = lz === zc ? e : Math.hypot(Math.max(0, e), lz - zc)
+  for (const b of AIR_BOXES) d = Math.min(d, Math.hypot(Math.max(b[0] - lx, 0, lx - b[3]), Math.max(b[1] - ly, 0, ly - b[4]), Math.max(b[2] - lz, 0, lz - b[5])))
+  return d
+}
+function airHurt(k, dmg, by) {
+  if (!isHost || !airAlive(k) || !(dmg > 0)) return
+  const h = airHarmOf(k)
+  h.hp -= dmg
+  if (by?.id !== undefined) h.by = by.id
+  if (h.hp <= 0) airDown(k, tickAt || now())
+}
+function airDown(k, T) {
+  const h = airHarmOf(k), p = carrierPose(k), near = p.call && [p.call.stop, p.call.next].some(s => s && Math.hypot(p.x - s.x, p.z - s.z) < 82)
+  airPilots.delete(k.id)
+  h.hp = 0
+  const dv = p.stage === 'dwell' || near && Math.hypot(p.vx || 0, p.vz || 0) < AIRH.veer[5] ? AIRH.veer[5] : 0
+  h.fall = { id: k.id, t0: T, x: p.x, y: p.y, z: p.z, yaw: p.yaw, vx: dv ? Math.sin(p.yaw) * dv : p.vx || 0, vz: dv ? Math.cos(p.yaw) * dv : p.vz || 0, w: clamp(p.w || 0, -0.2, 0.2), side: cityHash(carrierIndex(k.id) + 1) & 1 ? 1 : -1, tl: -1 }
+  k.memoT = NaN
+  const R = airCrews.get(k.id)
+  if (R) R.hot = true
+}
+function airShot(c, ox, oy, oz, dx, dy, dz, t, G) {
+  if (!isHost || !airFleet.length || !(t > 0)) return false
+  for (const k of airFleet) {
+    if (!airAlive(k)) continue
+    const p = carrierPose(k), cx = p.x - ox, cy = p.y - oy, cz = p.z - oz, tc = cx * dx + cy * dy + cz * dz
+    if (tc < -70 || tc > t + 70 || Math.hypot(cx - dx * tc, cy - dy * tc, cz - dz * tc) > 66) continue
+    for (let u = Math.max(0, tc - 70), end = Math.min(t + 0.6, tc + 70); u <= end; u += 1.2) {
+      if (airHullD(p, ox + dx * u, oy + dy * u, oz + dz * u) >= 0.4) continue
+      airHurt(k, G.dmg * profDmg(c, G.name) * ((c.bot ? G.melee || G.special || G.held === false : false) || !G.melee && !G.special && G.punch !== 'throw' && G.held !== false && G.kind !== 'radius' ? CRASH_HIT.arms : 1), c)
+      return true
+    }
+  }
+  return false
+}
+function airBlast(by, x, y, z, r, dmg) {
+  if (!isHost || !airFleet.length || !(r > 0)) return
+  for (const k of airFleet) {
+    if (!airAlive(k)) continue
+    const p = carrierPose(k)
+    if (Math.hypot(p.x - x, p.y - y, p.z - z) > r + 66) continue
+    const d = Math.max(0, airHullD(p, x, y, z))
+    if (d < r) airHurt(k, dmg * (1 - d / r), by || null)
+  }
+}
+function airRam(o, dmg) {
+  if (!isHost || !airFleet.length) return
+  for (const k of airFleet) {
+    if (!airAlive(k)) continue
+    const p = carrierPose(k), r = (o.R || 2) + 1
+    if (Math.hypot(p.x - o.x, p.y - o.y, p.z - o.z) > r + 66 || airHullD(p, o.x, o.y, o.z) > r) continue
+    airHurt(k, dmg * 4, players.get(o.riders?.[0]) || players.get(o.launchBy) || players.get(o.by) || null)
+    return
+  }
+}
+function airThrown() {
+  if (!isHost || !airFleet.length) return
+  for (const o of objs) {
+    if (o.thrownBy === undefined) { if (o.airHit) o.airHit = false; continue }
+    if (o.airHit || !o.body) continue
+    for (const k of airFleet) {
+      if (!airAlive(k)) continue
+      const p = carrierPose(k), r = (o.R || 1) + 0.5
+      if (Math.hypot(p.x - o.x, p.y - o.y, p.z - o.z) > r + 66 || airHullD(p, o.x, o.y, o.z) > r) continue
+      const v = o.body.getLinearVelocity()
+      o.airHit = true
+      airHurt(k, (o.K.thrown || o.K.dmg || 20) * Math.max(1, Math.hypot(v.x(), v.y(), v.z()) / 10), players.get(o.thrownBy) || null)
+      break
+    }
+  }
+}
+function airSitePts(p) {
+  const a = carrierWorld(p, 0, 0, -60), b = carrierWorld(p, 0, 0, 60)
+  return [[p.x, p.z], [a[0], a[2]], [b[0], b[2]]]
+}
+function airSite(p, all) {
+  if (!LV.faust || !faustState || !world) return
+  const pts = all ? airRestPts().map(P => { const w = carrierWorld(p, ...P); return [w[0], w[2]] }) : airSitePts(p)
+  for (const key of faustRange(pts, all ? 0 : FAUST.physics)) {
+    let c = faustState.chunks.get(key)
+    if (c) c.dropQueued = false
+    if (c?.physics) continue
+    if (!c) { const [i, j] = key.split(' ').map(Number); c = faustGet(i, j); if (!all) return }
+    faustPhysics(c)
+    if (!all) return
+  }
+}
+function airKeepPts() {
+  const out = [], T = tickAt || now()
+  for (const h of airHarm.values()) if (h.fall && !h.fall.rested) { const p = airFallAt(h.fall, T); out.push([p.x, p.z]) }
+  return out
+}
+function airGround(k, x, y, z) {
+  const g = y > 300 ? faustGroundAt(x, z) : null, R = g === null ? 400 : Math.max(400, y + 41 - g), hit = [], t = airRay(k, x, y + 40, z, 0, -1, 0, R, hit)
+  return t < R && hit.length ? hit[1] : g ?? faustGroundAt(x, z)
+}
+function airHarmTick(dt, T, credit) {
+  if (!isHost || !airHarm.size) return
+  for (const [id, h] of airHarm) {
+    const k = carriers.get(id)
+    if (!k) { airHarm.delete(id); continue }
+    if (!h.fall) {
+      if (h.hp < AIRH.hp * AIRH.burn) { h.hp -= AIRH.hp * AIRH.burnRate * dt; if (h.hp <= 0) airDown(k, T) }
+      continue
+    }
+    if (h.fall.tl >= 0) {
+      const ts = T - h.fall.tl
+      const st = h.fall.st ||= airSettleMs(h.fall, airFallAt(h.fall, h.fall.tl).y)
+      if (!h.fall.rested && ts >= st) { h.fall.rested = true; if (ts < st + 1000) airCrush(k, h, airFallAt(h.fall, T), credit) }
+      continue
+    }
+    k.memoT = NaN
+    const p = airFallAt(h.fall, T)
+    airSite(p, false)
+    let hit = (T - h.fall.t0) / 1000 > AIRH.maxS, near = false, yHit = -Infinity, hx = 0, hz = 0, hn = 0, lx = 0, lz = 0, ln = 0
+    const lo = AIRH.land[0] + AIRH.sinkMax * dt, look = Math.max(AIRH.veer[1], -p.vy * AIRH.veer[0])
+    for (const L of airLandPts()) {
+      const w = carrierWorld(p, ...L), g = airGround(k, ...w)
+      if (w[1] <= g + AIRH.land[1] && w[1] >= g - lo) hit = true
+      if (w[1] <= g + look && w[1] >= g - lo) { near = true; yHit = Math.max(yHit, g - (w[1] - p.y)); hx += w[0]; hz += w[2]; hn++ }
+      else if (g < w[1] - look - 12) { lx += w[0]; lz += w[2]; ln++ }
+    }
+    if (!hit && near && (h.fall.veer || 0) < 2 && hn && ln && T > (h.fall.veerT || 0)) {
+      h.fall.veerT = T + 1500
+      if (airVeer(k, h.fall, p, T, yHit, [lx / ln - hx / hn, lz / ln - hz / hn])) continue
+    }
+    if (hit) airCrash(k, h, p, T, credit)
+  }
+}
+function airCrash(k, h, p, T, credit) {
+  airSite(p, true)
+  h.fall.tl = T; h.fall.rest = airRest(k, h.fall, p.x, p.y, p.z, p.yaw, p.pitch, p.bank); k.memoT = NaN
+  airCrush(k, h, p, credit)
+}
+function airCrush(k, h, p, credit) {
+  const by = h.by !== undefined && players.get(h.by), B = AIRH.crushBox, name = gameText('zepWreck')
+  const under = (x, y, z) => { const [lx, ly, lz] = carrierLocal(p, x, y, z); return Math.abs(lx) < B[0] && ly > B[1] && ly < B[2] && Math.abs(lz) < B[3] }
+  for (const c of players.values()) {
+    if (c.dead > 0 || !under(c.x, c.y, c.z)) continue
+    c.hp -= AIRH.crush
+    if (downed(c)) by && credit ? credit(by.id, by)(c, { name }) : fell(c, gameText('zepCrash'), name)
+  }
+  for (const o of objs) if (o.V && under(o.x, o.y, o.z)) { o.hp -= AIRH.crush; if (by) o.by = by.id }
+  for (const lz of [-40, 0, 40]) {
+    const [x, y, z] = carrierWorld(p, 0, -12, lz)
+    if (LV.faust) { dsBlast(x, y, z, AIRH.blast.radius, 3); heatNoise(x, z, HEAT.see.boom) }
+    try { GAME.streetLife?.blast?.(x, z, AIRH.blast, by || undefined) } catch (e) { failN[125]++ }
+  }
+}
+const airInkC = new THREE.Color(), airFr = { v: new THREE.Frustum(), m: new THREE.Matrix4(), s: new THREE.Sphere(), c: new THREE.Vector3() }
+function airInkCol(hex) {
+  const c = airInkC.setHex(hex), l = 0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b
+  if (!(c.r - Math.max(c.g, c.b) > 0.03 && c.g / Math.max(c.r, 1e-4) < 0.42 && (c.g - c.b) / Math.max(c.r, 1e-4) < 0.05)) c.setRGB(l, l, l)
+  return c
+}
+function airFlame(x, y, z, s, str, T, i, ink, far) {
+  const lick = 1 + 0.16 * Math.sin(T / 90 + i * 2.1)
+  if (!ink) {
+    const gs = Math.min(s, AIRH.fire.glow) * lick
+    fxGlow(x, y, z, gs * 2.6, 0xff6a1a, 0.5 * str)
+    fxGlow(x, y + s * 0.3, z, gs * 1.4, 0xffc040, 0.75 * str)
+  }
+  if (ink) {
+    for (let k = 0; k < 7; k++) {
+      const h = fxRand(i * 7 + 3, k), a = k * 1.047 + fxRand(i, 40) * 6.283, ca = Math.cos(a), sa = Math.sin(a), sw = Math.sin(T / 110 + k * 1.7 + i), side = k > 0
+      const r = s * (side ? 0.2 + 0.1 * h : 0.36) * (0.75 + 0.25 * str), d = side ? s * 0.3 : 0, lean = side ? 0.22 : 0
+      inkOrbPut(x + ca * d, y + r * 0.5, z + sa * d, r, (side ? 1.9 : 2.8) * (0.85 + 0.15 * sw), airInkCol(side && k % 2 ? 0xff8a22 : 0xfff4e0), side ? 1 + (k & 1) : 2, sa * lean, 0, -ca * lean)
+    }
+    return
+  }
+  const a0 = fxRand(i, 40) * 6.283
+  for (let k = 0, n = far ? 4 : 9; k < n; k++) {
+    const ring = k < 5 ? 0 : k < 8 ? 1 : 2, h = fxRand(i * 7 + 3, k), sw = Math.sin(T / 90 + k * 2.3 + i), a = a0 + (ring ? k * 2.094 + 1 : k * 1.257), ca = Math.cos(a), sa = Math.sin(a)
+    const d = s * [0.3, 0.13, 0][ring], r = s * [0.17 + 0.06 * h, 0.2, 0.22][ring] * (0.75 + 0.25 * str), tall = [2.9, 2.3, 1.7][ring] * (0.85 + 0.25 * sw) * (ring ? 1 : 0.85 + 0.3 * h)
+    const lean = [0.26, 0.12, 0][ring] + 0.08 * Math.sin(T / 140 + k + i)
+    fxFlame(x + ca * d, y + r * tall * 0.45, z + sa * d, r, tall, [0xff4a12, 0xff8a22, 0xffe070][ring], 0.85 * str, sa * lean, -ca * lean)
+  }
+}
+function airSmoke(x, y, z, big, amt, T, i, a, wx, wz, ink, far) {
+  const S = AIRH.fire
+  for (let j = 0; j < S.puffs; j++) {
+    const ph = (T / S.period + j / S.puffs + a) % 1, r = (2.5 + ph * 10) * big, al = 0.6 * (1 - ph) ** 0.8 * Math.min(1, ph * 5) * amt
+    if (!(al > 0.02)) continue
+    const px = x + wx * ph * S.drift * big + (fxRand(i, j) - 0.5) * r * 0.5, py = y + 3 + ph * S.rise * big, pz = z + wz * ph * S.drift * big + (fxRand(i + 9, j) - 0.5) * r * 0.5
+    const grey = boomMix(0x2b2826, 0x5d5853, ph)
+    if (ink) { if (al > 0.12) inkOrbPut(px, py, pz, r * (0.72 + 0.36 * fxRand(i + 2, j)), 1.15, airInkCol(boomMix(0x2a2826, 0x8f8a85, ph)), 0, 0, fxRand(i + 4, j) * 6.283, 0, (fxRand(i + 6, j) - 0.5) * 0.6, (fxRand(i + 8, j) - 0.5) * 0.6) }
+    else {
+      const rr = r * (0.8 + 0.4 * fxRand(i + 2, j)), q = fxRand(i + 4, j) * 6.283
+      if (far) { fxOrb(px, py, pz, rr, grey, al, 0.9); continue }
+      fxOrb(px, py - rr * 0.1, pz, rr * 0.8, grey, al * 0.75, 0.85)
+      for (let k = 0; k < 3; k++) { const b = q + k * 2.094; fxOrb(px + Math.cos(b) * rr * 0.4, py + rr * (k ? 0.12 : 0.3), pz + Math.sin(b) * rr * 0.4, rr * (0.5 + 0.12 * k), k ? grey : boomMix(grey, 0x8b8583, 0.35), al * 0.6, 0.9) }
+    }
+  }
+}
+function airFireDraw() {
+  if (!airHarm.size || !camera || !airView) return
+  const t = isHost ? drawnT() : renderT, cp = camera.position, T = now(), S = AIRH.fire, ink = activeLook === 'ink'
+  airFr.v.setFromProjectionMatrix(airFr.m.multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse))
+  for (const [id, h] of airHarm) {
+    const k = carriers.get(id), F = h.fall, pct = h.hp / AIRH.hp
+    if (!k || !F && pct >= AIRH.burn) continue
+    const p = k.pose(t)
+    const dc = Math.hypot(p.x - cp.x, p.y - cp.y, p.z - cp.z), bg = F ? S.fallBig : 1
+    if (dc > AIRH.view || !airFr.v.intersectsSphere(airFr.s.set(airFr.c.set(p.x, p.y + S.rise * 0.5 * bg, p.z), 66 + (S.rise * 0.5 + 12.5 + S.drift) * bg))) continue
+    const age = F && F.tl >= 0 ? (t - F.tl) / 1000 : -1
+    const str = age < 0 ? 1 : age < S.wreckS ? 1 : Math.max(0, 1 - (age - S.wreckS) / S.fade), smoke = age < S.wreckS + S.fade ? 1 : Math.max(0, 1 - (age - S.wreckS - S.fade) / S.smolder)
+    if (!(str > 0) && !(smoke > 0)) continue
+    const n = F ? S.sites : pct < 0.2 ? 4 : pct < 0.35 ? 3 : 2, seed = cityHash(carrierIndex(id) + 77), big = F ? S.fallBig : 1
+    const g = F ? 1 : clamp((AIRH.burn - pct) / AIRH.burn, 0, 1), fs = S.flame * (1 + S.grow * g) * (F ? S.fallFlame : 1)
+    const wa = (seed & 1023) / 1023 * 6.283, wx = Math.cos(wa), wz = Math.sin(wa)
+    fxKey = 'zep:' + id
+    for (let i = 0; i < n; i++) {
+      const a = fxRand(seed, i), b = fxRand(seed, i + 16), lz = -46 + 92 * a, th = (i & 1 ? 1 : -1) * (1.45 + 0.85 * b - (i & 2 ? 0 : S.climb * g * (1 + 0.3 * b))), r = airRadius(lz) + S.flame * 0.5
+      const [x, y, z] = carrierWorld(p, Math.sin(th) * r, Math.cos(th) * r, lz)
+      if (str > 0) airFlame(x, y, z, fs, str, T, i, ink, dc > S.far)
+      if (smoke > 0) airSmoke(x, y, z, big, smoke * (str > 0 ? 1 : 0.6), T, i, a, wx, wz, ink, dc > S.far)
+    }
+    if (age >= 0 && age < S.boomS) {
+      const ag = age / S.boomS, p0 = airFallAt(F, F.tl)
+      for (let i = 0; i < 5; i++) {
+        const lz = -48 + 24 * i, R = airRadius(lz), r = (10 + 16 * ag) * (1 + 0.08 * Math.sin(T / 60 + i)), hex = i % 2 ? 0xff6a14 : 0xffd23f
+        const [x, y, z] = i % 2 ? carrierWorld(p0, (i & 2 ? 1 : -1) * (R + 4 + r * 0.3), -R * 0.55, lz) : carrierWorld(p0, 0, R + 4, lz)
+        if (ink) for (let c = 0; c < 4; c++) {
+          const ea = c * 1.571 + i + fxRand(seed, i * 4 + c + 40) * 0.8, ed = 2 + 7 * ag, cr = 3 + 2 * Math.sin(Math.PI * ag)
+          const cx = x + Math.cos(ea) * ed, cy = y + ag * 12 + fxRand(seed, i * 4 + c + 60) * 3, cz = z + Math.sin(ea) * ed
+          for (let k = 0; k < 5; k++) { const a = k * 1.571 + c, ca = Math.cos(a), sa = Math.sin(a), d = k ? cr * 0.45 : 0, l = k ? 0.3 : 0
+            inkOrbPut(cx + ca * d, cy, cz + sa * d, cr * (k ? 0.4 : 0.6), k ? 1.8 : 2.3, airInkCol(k % 2 ? hex : 0xfff4e0), k ? 1 : 2, sa * l, 0, -ca * l) }
+        }
+        else airFlame(x, y + ag * 12, z, r * 0.9, 1 - ag * ag, T, i + 20, false, dc > S.far)
+      }
+    }
+  }
+}
+function airHarmIn(m) {
+  if (!Array.isArray(m)) { if (airHarm.size) airHarm.clear(); return }
+  const seen = new Set()
+  for (const r of m.slice(0, 64)) {
+    if (!Array.isArray(r) || typeof r[0] !== 'string' || !carriers.has(r[0]) || !r.slice(1).every(Number.isFinite) || r.length !== 2 && r.length !== 12 && r.length !== 18) continue
+    const h = airHarm.get(r[0]) || airHarm.set(r[0], { hp: AIRH.hp, by: undefined, fall: null }).get(r[0]), k = carriers.get(r[0]), tl = h.fall?.tl
+    seen.add(r[0])
+    if (r.length === 2) { h.hp = clamp(r[1], 0, 100) / 100 * AIRH.hp; h.fall = null }
+    else { h.hp = 0; h.fall = { id: r[0], t0: r[2], x: r[3], y: r[4], z: r[5], yaw: r[6], vx: r[7], vz: r[8], w: r[9], side: r[10] < 0 ? -1 : 1, tl: r[11], rest: r.length === 18 ? r.slice(12) : undefined } }
+    if (h.fall?.tl !== tl) k.memoT = NaN
+  }
+  for (const id of [...airHarm.keys()]) if (!seen.has(id)) { airHarm.delete(id); const k = carriers.get(id); if (k) k.memoT = NaN }
+}
+const airCharMats = new Map(), airMat0 = new WeakMap()
+function airCharMat(m) {
+  if (airCharMats.has(m)) return airCharMats.get(m)
+  let c = m
+  if (m.isMeshStandardMaterial) {
+    c = m.clone(); c.onBeforeCompile = m.onBeforeCompile; c.customProgramCacheKey = m.customProgramCacheKey
+    if (inkPatched.has(m)) inkPatched.add(c)
+    c.color.multiply(airInkC.setRGB(...AIRH.char)); c.emissive.setRGB(0, 0, 0); c.roughness = 1; c.metalness = 0
+    c.userData.shared = true
+  }
+  airCharMats.set(m, c)
+  return c
+}
+function airChar(s, on) {
+  s.charred = on
+  if (s.lights) s.lights.visible = !on
+  for (const g of s.lods) g.traverse(n => {
+    if (!n.isMesh) return
+    if (n.name.endsWith('_cabin_sky')) { n.visible = !on; return }
+    if (!airMat0.has(n)) airMat0.set(n, n.material)
+    n.material = on ? airCharMat(airMat0.get(n)) : airMat0.get(n)
+  })
+}
 function airWireOut() {
-  if (!airPilots.size) return {}
-  const r2 = v => Math.round(v * 100) / 100, r4 = v => Math.round(v * 10000) / 10000
-  return { zp: [...airPilots.values()].map(P => { const a = P.hist.at(-1); return [P.id, Math.round(a.t * 10) / 10, r2(a.x), r2(a.y), r2(a.z), r4(a.yaw), r2(a.vx), r2(a.vy), r2(a.vz), r4(a.w), P.pid ?? -1] }) }
+  const r2 = v => Math.round(v * 100) / 100, r4 = v => Math.round(v * 10000) / 10000, r1 = v => Math.round(v * 10) / 10
+  const o = airHarm.size ? { zh: [...airHarm].map(([id, h]) => { const F = h.fall; return F ? [id, 0, r1(F.t0), r2(F.x), r2(F.y), r2(F.z), r4(F.yaw), r2(F.vx), r2(F.vz), r4(F.w), F.side, ...F.tl < 0 ? [-1] : F.rest ? [r1(F.tl), r2(F.rest[0]), r4(F.rest[1]), r4(F.rest[2]), r2(F.rest[3]), r2(F.rest[4]), r2(F.rest[5])] : [r1(F.tl)]] : [id, r1(Math.max(0, h.hp) / AIRH.hp * 100)] }) } : {}
+  if (!airPilots.size) return o
+  return { ...o, zp: [...airPilots.values()].map(P => { const a = P.hist.at(-1); return [P.id, Math.round(a.t * 10) / 10, r2(a.x), r2(a.y), r2(a.z), r4(a.yaw), r2(a.vx), r2(a.vy), r2(a.vz), r4(a.w), P.pid ?? -1] }) }
 }
 function airWireIn(d) {
   if (d.t < snapLastT) return
+  airHarmIn(d.zh)
   const m = d.zp
   if (!Array.isArray(m)) { if (airPilots.size) airPilots.clear(); return }
   const seen = new Set()
@@ -81915,7 +82333,7 @@ function mcSeatFly(v, age) {
 }
 
 onHostIntent(t => { mcInput(t); airInput(t) })
-onHostBefore(t => { mcHostTick(t); airPilotTick(t.dt, tickAt || now()); airCrewTick(tickAt || now()) })
+onHostBefore(t => { mcHostTick(t); airPilotTick(t.dt, tickAt || now()); airCrewTick(tickAt || now()); airHarmTick(t.dt, tickAt || now(), t.credit) })
 GAME.lifecycle.onSnapshot(() => ({ ...mcWireOut(), ...airWireOut() }))
 GAME.lifecycle.onTakeItems(d => { mcWireIn(d); airWireIn(d) })
 GAME.lifecycle.onSessionEnd(() => { mcWhistles.clear(); mcEjects.clear(); mcPlayed.clear() })
