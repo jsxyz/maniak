@@ -4199,10 +4199,14 @@ function* faustRailReach(seed, S, rail) {
   return out
 }
 // the C line's spur past the city edge stands on street-level ground: the outer terrain fades to it and its stations, as the city's hills do near rail
+let faustRailSpurMemo = null
 function faustRailSpurSegs(seed, S) {
   seed >>>= 0; S = Math.max(16, Math.min(32, S & ~1))
+  if (faustRailSpurMemo?.seed === seed && faustRailSpurMemo.S === S) return faustRailSpurMemo.segs
   const K = RAIL, A = S * 48, zC = faustRail(seed, S).zC, reach = drain(faustRailReach(seed, S, { zC }))
-  return [[-1, reach[0]], [1, reach[1]]].filter(r => r[1].length).map(([sg, list]) => [sg * A, zC, sg * (Math.max(...list.map(Math.abs)) + K.plat.half + K.spur.tail), zC, K.hall.walk[2]])
+  const segs = [[-1, reach[0]], [1, reach[1]]].filter(r => r[1].length).map(([sg, list]) => [sg * A, zC, sg * (Math.max(...list.map(Math.abs)) + K.plat.half + K.spur.tail), zC, K.hall.walk[2]])
+  faustRailSpurMemo = { seed, S, segs }
+  return segs
 }
 function* faustRailBuild(seed, S, reach) {
   const A = S * 48, r0 = A - 96, H = S / 2, K = RAIL, g = K.gauge, rng = genRng(faustMix(seed ^ 0x5241494c, 60, 22))
@@ -12905,7 +12909,7 @@ function faustRectsToPlan(seed, rects) {
     return { a0: Math.min(...c.map(p => p[0])), a1: Math.max(...c.map(p => p[0])), b0: Math.min(...c.map(p => p[1])), b1: Math.max(...c.map(p => p[1])) } })
 }
 const FAUST_RINGS = { version: 13, near: 700, close: 220, tree: 40, cell: 480, city: 14, jitter: 300, urban: 6000, suburb: 10000, edge: 15500, clear: 14,
-  block: 96, street: 7, inset: 3, gap: 2.5, high: [20, 48], low: [9, 16], storey: 3.5,
+  block: 96, street: 7, inset: 3, gap: 2.5, podium: 8, high: [20, 48], low: [9, 16], storey: 3.5,
   sub: { pitch: 160, street: 5, front: 25, house: [4.5, 6], depth: [4, 5.5], storeys: [3, 5.8], roof: [2.2, 3.2] },
   shanty: { odds: [0.2, 0.07], radius: [16, 36], count: [26, 70], alley: 0.8, bulbs: 22 },
   caps: { far: 14000, body: 80000, roof: 20000, flat: 110000, light: 8000, pane: 90000, lit: 12000, shed: 8000, pool: 4000, crown: 32000, picket: 8000, crownHi: 4000, crownTop: 1500, hedge: 8000 }, step: 240, part: 1, show: [220, 700, 1400],
@@ -13257,7 +13261,13 @@ function* faustRingCellSteps0(seed, S, plan, i, j) {
     out.body.push(dk === undefined ? [b, tint] : [b, tint, dk]); if (solid) out.solid.push(b); return b }
   if (band === 'urban') {
     const B = R.block, d = Math.max(0, Math.min(1, 1 - (Math.max(Math.abs(x0 + C / 2), Math.abs(z0 + C / 2)) - A) / (R.urban - A)))
-    const air = faustAirfield(seed, S)
+    const air = faustAirfield(seed, S), spur = faustRailSpurSegs(seed, S), TR = FAUST_TERRAIN
+    // within the terrain ramp around the C line's spur, where the ground was reshaped down to its stations
+    const ramped = (x, z, ex, ez) => { if (!spur.some(q => faustSegD(q, x, z) < TR.pad + TR.ramp[1] + 2 * TR.node + Math.hypot(ex, ez) + 1.5 * FAUST_WARP.amp)) return false
+      for (const u of [-1, 0, 1]) for (const v of [-1, 0, 1]) { const p = faustWarp(seed, x + u * ex, z + v * ez)
+      for (const q of spur) { const s = faustSegD(q, p[0], p[1]) - TR.pad - 2 * TR.node; if (s < TR.ramp[0] || s < TR.ramp[1] && s < 70 + 2.2 * faustTerrainRaw(seed, p[0], p[1])) return true } }
+      return false }
+    const lands = (x, z, sg, top, hw) => { for (let k = 0; k < 24; k++) { const zc = z + sg * (k + 0.5) * 0.32; if (top - (k + 1) * 0.2 < Math.min(tY(x - hw, zc), tY(x + hw, zc)) + 0.04) return true } return false }
     for (let bi = Math.floor(x0 / B); bi < x1 / B; bi++) for (let bj = Math.floor(z0 / B); bj < z1 / B; bj++) {
       yield
       const cx = (bi + 0.5) * B, cz = (bj + 0.5) * B, e = B / 2 - R.street, h = H(0xb10c, bi, bj)
@@ -13268,13 +13278,24 @@ function* faustRingCellSteps0(seed, S, plan, i, j) {
         ga = [lx, lz], gy = tY(lx, lz); body(lx, 4.5, lz, 0.12, 4.5, 0.12, T.pole, false); out.light.push(faustBox(faustCm(lx), faustCm(9.1 + gy), faustCm(lz), 0.45, 0.16, 0.45)) }
       ga = null, gy = 0
       if (faustFrac(h) < 0.06 + 0.3 * (1 - d)) { flat(cx - e + 2, cz - e + 2, cx + e - 2, cz + e - 2, 0.14, h & 64 ? T.park : T.lot); continue }
-      const nx = 1 + (h >>> 3) % 2, nz = 1 + (h >>> 5) % 2, w = e - R.inset
+      const w = e - R.inset, ramp = spur.length > 0 && ramped(cx, cz, w, w)
+      let nx = 1 + (h >>> 3) % 2, nz = 1 + (h >>> 5) % 2
+      if (ramp && nx * nz < 4) {
+        let steep = false
+        for (let a = 0; a < nx; a++) for (let b = 0; b < nz; b++) {
+          const qx = cx - w + (2 * a + 1) * w / nx, qz = cz - w + (2 * b + 1) * w / nz, qex = w / nx - R.gap / 2, qez = w / nz - R.gap / 2, [p, q] = foot(qx, qz, qex, qez)
+          if (p - q > 4 && ramped(qx, qz, qex, qez)) steep = true }
+        if (steep) nx = nz = 2
+      }
       for (let a = 0; a < nx; a++) for (let b = 0; b < nz; b++) {
         const hh = H(0xb11d, bi * 4 + a, bj * 4 + b), ex = w / nx - R.gap / 2, ez = w / nz - R.gap / 2
         const bx = cx - w + (2 * a + 1) * w / nx, bz = cz - w + (2 * b + 1) * w / nz
         const top = R.low[0] + (R.high[0] - R.low[0]) * d, span = R.low[1] + (R.high[1] - R.low[1]) * d
         const y = Math.max(2, Math.round((top + faustFrac(hh) * span) / R.storey)) * R.storey, [fy, fl] = foot(bx, bz, ex, ez)
-        if (fy - fl > 4) continue
+        if (fy - fl > 4) {
+          const on = ramp && ramped(bx, bz, ex, ez), sg = bz >= cz ? 1 : -1
+          if (!on || fy - fl > R.podium || !lands(faustCm(bx), faustCm(bz) + sg * faustCm(ez), sg, fy, 1.4)) { if (on) flat(bx - ex, bz - ez, bx + ex, bz + ez, 0.14, T.park); continue }
+        }
         const fb = faustBox(faustCm(bx), faustCm(y / 2 + fy), faustCm(bz), faustCm(ex), y / 2, faustCm(ez))
         out.far.push([fb, pick(T.urban, hh >>> 8)]); out.solid.push(fb); plinth(bx, bz, ex, ez, fy, fl)
         const fz = bz >= cz ? 1 : -1
