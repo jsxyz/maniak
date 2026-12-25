@@ -10171,7 +10171,7 @@ function* faustRoadCellLook(plan, key) {
     const dx = b[0] - a[0], dz = b[2] - a[2], l = faustLen(dx, dz) || 1, gr = (b[1] - a[1]) / l, ux = dx / l, uz = dz / l
     const rim = k => { const t = k / 12 * 6.283185307179586, x = m[0] + Math.cos(t) * r, z = m[2] + Math.sin(t) * r
       return [x, m[1] + gr * ((x - m[0]) * ux + (z - m[2]) * uz), z] }
-    for (let k = 0; k < 12; k++) buf.tri([m, rim(k), rim(k + 1)], up, pool, [-0.55, 0, 0])
+    for (let k = 0; k < 12; k++) buf.tri([m, rim(k), rim(k + 1)], up, pool, [FAUST_POOL.tag - FAUST_POOL.peak, FAUST_POOL.tag, FAUST_POOL.tag])
   }
   yield* faustRoadCellSteps(plan, key, { face: (a, b, c, d, nrm, tint, solid, g) => buf.face(a, b, c, d, nrm, tint, g || 0),
     box: (b, tint, light) => buf.box(b, tint, light), pool: fan }, true)
@@ -15710,8 +15710,8 @@ const FAUST_NIGHT = {
   lamps: { color: 0xffb15c, candela: 560, range: 18, y: 8.45, post: 10.4, head: 8.6, near: [20, 76], far: [36, 60], glow: 3 },
   shops: { windows: [0xffd7a0, 0xcfe0f0], dark: 0x2a1f1a, lit: 0.6, glow: 1.5, signs: [0xff5a7a, 0x5ad8ff, 0xb6ff6a, 0xffb347], signGlow: 2.4 },
   grid: { cell: 8, n: 48, k: 4, fade: [125, 170], plans: 1 },
-  looks: { plain: { lamps: 1, shadow: 0.75, pools: false, wet: 1 }, ink: { lamps: 0.42, shadow: 1, pools: false, wet: 0 },
-    realistic: { lamps: 1, shadow: 1, pools: false, wet: 0 }, other: { lamps: 1, shadow: 1, pools: true, wet: 0 } },
+  looks: { plain: { lamps: 1, shadow: 0.65, pools: false, wet: 1 }, ink: { lamps: 0.42, shadow: 0.8, pools: false, wet: 0 },
+    realistic: { lamps: 1, shadow: 0.82, pools: false, wet: 0 }, other: { lamps: 1, shadow: 1, pools: true, wet: 0 } },
   hero: { fill: 2, wrap: 0.35, fillColor: 0xc4cde0, rim: 0.08, rimPower: 3, rimColor: 0xa9bde0, plain: [0.7, 1.5] },
 }
 const faustDoorMemo = new Map()
@@ -16330,6 +16330,97 @@ function faustVenueBlade(g, lot, f, col) {
     if (rows) for (let r = 0; r < 5; r++) for (let c = 0; c < 3; c++) if (rows[r] >> (2 - c) & 1)
       for (const sd of [-1, 1]) g.box(faustBox(x + sd * 0.034, T - 0.05 - (k * 6 + r) * cell - cell / 2, zc + (c - 1) * cell, 0.01, cell * 0.42, cell * 0.42), col, 3.0) }
 }
+const FAUST_GROUND = { asphalt: [0x242a33], pave: [0x737983], pavers: [0x5f5c57], flags: [0x5d626a], kerb: [0x9aa1a8, 0xa1a5a9, 0x8e9399], grass: [0x35452f], path: [0x7d8288] }
+const FAUST_GROUND_GLSL = `
+float fgHash(vec2 p) { vec3 q = fract(vec3(p.xyx) * 0.1031); q += dot(q, q.yzx + 33.33); return fract((q.x + q.y) * q.z); }
+float fgNoise(vec2 p) { vec2 i = floor(p), f = fract(p); f = f * f * (3.0 - 2.0 * f);
+  return mix(mix(fgHash(i), fgHash(i + vec2(1.0, 0.0)), f.x), mix(fgHash(i + vec2(0.0, 1.0)), fgHash(i + vec2(1.0, 1.0)), f.x), f.y); }
+float fgGrout(vec2 f, vec2 size, float w, float fw) {
+  vec2 d = min(f, 1.0 - f) * size; float e = min(d.x, d.y), s = min(size.x, size.y);
+  return (1.0 - smoothstep(w, w + fw, e)) * min(1.0, 2.0 * w / fw + 0.2) * (1.0 - smoothstep(s * 0.08, s * 0.25, fw));
+}
+float fgMacro(vec2 p, float nz) { return mix(0.5, fgNoise(p * 0.11) * 0.6 + fgNoise(p * 0.37 + 5.3) * 0.4, nz); }
+float fgNear(vec2 p, float f, float amp, float k) { return f > 0.0 ? 1.0 + f * amp * (fgNoise(p * k) - 0.5) : 1.0; }
+float fgCell(float s, float fw) { return 1.0 - smoothstep(s * 0.08, s * 0.25, fw); }
+float fgId(vec2 id, float o, float cf) { return cf > 0.0 ? mix(0.5, fgHash(id + o), cf) : 0.5; }
+vec3 faustGroundTone(int k, vec2 p, float fw, float nz) {
+  float nearF = (1.0 - smoothstep(0.02, 0.08, fw)) * nz, nearM = (1.0 - smoothstep(0.08, 0.45, fw)) * nz, ids = 0.5 + 0.5 * nz, cg = step(0.5, nz), g = 1.0;
+  vec3 hue = vec3(1.0);
+  if (k == 1) {
+    g = 0.84 + 0.32 * fgMacro(p, nz);
+    if (nearM > 0.0) {
+      float grain = nearM * 0.18 * (fgNoise(p * 2.7) - 0.5);
+      if (nearF > 0.0) grain += nearF * 0.2 * (fgNoise(p * 13.0) - 0.5);
+      g *= 1.0 + grain;
+    }
+    vec2 pc = floor(p / 9.0);
+    if (nz > 0.5 && fgHash(pc + 11.0) >= 0.78) {
+      vec2 pl = p - pc * 9.0 - 1.0 - vec2(fgHash(pc + 3.0), fgHash(pc + 5.0)) * 3.0, ps = 1.4 + vec2(fgHash(pc + 7.0), fgHash(pc + 9.0)) * 3.2;
+      float pe = min(min(pl.x, pl.y), min(ps.x - pl.x, ps.y - pl.y)), inP = smoothstep(-fw, fw, pe) * nz;
+      g *= mix(1.0, 0.78 + 0.36 * fgHash(pc + 13.0), inP) * (1.0 - 0.35 * inP * (1.0 - smoothstep(0.03, 0.03 + fw, abs(pe))) * nearM);
+    }
+    if (nearM > 0.0) {
+      float mask = smoothstep(0.55, 0.72, fgNoise(p * 0.07 + 2.0));
+      if (mask > 0.0) {
+        float cr = abs(fgNoise(p * 0.55 + fgNoise(p * 1.9) * 0.8) - 0.5) * 1.8;
+        g *= 1.0 - 0.5 * nearM * mask * (1.0 - smoothstep(0.012, 0.012 + fw, cr)) * min(1.0, 0.024 / fw + 0.2);
+      }
+    }
+    vec2 mc = floor(p / 21.0);
+    if (nz > 0.5 && fgHash(mc + 29.0) > 0.45) {
+      vec2 mq = p - (mc * 21.0 + 4.0 + vec2(fgHash(mc + 31.0), fgHash(mc + 37.0)) * 13.0);
+      float r = length(mq);
+      if (r < 0.42) {
+        vec2 gq = abs(fract(mq * 5.0) - 0.5);
+        float rim = smoothstep(0.30 - fw, 0.30, r) * (1.0 - smoothstep(0.37, 0.37 + fw, r)), bar = step(0.42, max(gq.x, gq.y)) * nearF;
+        g = mix(mix(1.7, 1.15, bar), 0.5, rim); hue = vec3(0.94, 0.97, 1.04);
+      }
+    }
+    return vec3(g) * hue;
+  }
+  if (k == 2) {
+    vec2 q = p / 1.5, id = floor(q);
+    float cf = cg * fgCell(1.5, fw);
+    g = (1.0 + ids * 0.24 * (fgId(id, 41.0, cf) - 0.5)) * (0.9 + 0.2 * fgMacro(p, nz)) * fgNear(p, nearF, 0.14, 9.0) * mix(1.0, 0.8, cf > 0.0 ? cf * ids * step(0.94, fgHash(id + 43.0)) : 0.0);
+    return vec3(g * (1.0 - 0.5 * fgGrout(fract(q), vec2(1.5), 0.012, fw)));
+  }
+  if (k == 3) {
+    vec2 q = p / vec2(0.6, 0.2); q.x += 0.5 * mod(floor(q.y), 2.0); vec2 id = floor(q);
+    float cf = cg * fgCell(0.2, fw);
+    g = (1.0 + ids * 0.3 * (fgId(id, 51.0, cf) - 0.5)) * (0.9 + 0.2 * fgMacro(p, nz));
+    hue = mix(vec3(1.06, 0.98, 0.9), vec3(0.95, 1.0, 1.05), fgId(id, 53.0, cf));
+    return vec3(g * (1.0 - 0.45 * fgGrout(fract(q), vec2(0.6, 0.2), 0.01, fw))) * hue;
+  }
+  if (k == 4) {
+    vec2 q = p / vec2(2.0, 1.0); q.x += 0.5 * mod(floor(q.y), 2.0); vec2 id = floor(q);
+    float cf = cg * fgCell(1.0, fw);
+    g = (1.0 + ids * 0.26 * (fgId(id, 61.0, cf) - 0.5)) * (0.9 + 0.2 * fgMacro(p, nz)) * fgNear(p, nearF, 0.12, 7.0);
+    hue = mix(vec3(1.04, 1.0, 0.95), vec3(0.96, 0.99, 1.04), fgId(id, 63.0, cf));
+    return vec3(g * (1.0 - 0.5 * fgGrout(fract(q), vec2(2.0, 1.0), 0.014, fw))) * hue;
+  }
+  if (k == 5) return vec3(1.12 * fgNear(p, nz, 0.14, 6.0) * fgNear(p, nearF, 0.14, 17.0));
+  if (k == 6) {
+    float worn = nz > 0.0 ? smoothstep(0.66, 0.82, fgNoise(p * 0.06 + 9.0)) * nz : 0.0;
+    hue = mix(mix(vec3(0.9, 1.05, 0.88), vec3(1.12, 1.04, 0.78), fgNoise(p * 0.09 + 3.0)), vec3(1.3, 1.02, 0.72), worn * 0.55);
+    float near = 1.0;
+    if (nearM > 0.0) { near += nearM * 0.3 * (fgNoise(p * 6.5) - 0.5); if (nearF > 0.0) near += nearF * 0.18 * (fgNoise(p * 15.0) - 0.5); }
+    g = fgNear(p, nz, 0.4, 1.1) * near * (0.94 + 0.12 * smoothstep(-0.3, 0.3, sin(p.x * 1.047))) * (1.0 - 0.1 * worn);
+    return vec3(g) * hue;
+  }
+  if (k == 7) {
+    vec2 q = p / vec2(0.5, 0.42); q.x += 0.5 * mod(floor(q.y), 2.0); vec2 id = floor(q);
+    float cf = cg * fgCell(0.42, fw);
+    g = (1.0 + ids * 0.34 * (fgId(id, 71.0, cf) - 0.5)) * (0.9 + 0.2 * fgMacro(p, nz)) * fgNear(p, nearF, 0.12, 9.0);
+    hue = mix(vec3(1.04, 1.0, 0.95), vec3(0.95, 0.99, 1.05), fgId(id, 73.0, cf));
+    return vec3(g * (1.0 - 0.55 * fgGrout(fract(q), vec2(0.5, 0.42), 0.016, fw))) * hue;
+  }
+  return vec3(1.0);
+}
+`
+const faustGroundGlsl = () => {
+  const lin = h => { const c = new THREE.Color(h); return `vec3(${c.r.toFixed(6)}, ${c.g.toFixed(6)}, ${c.b.toFixed(6)})` }
+  return 'int faustGroundKind(vec3 c) {\n' + Object.values(FAUST_GROUND).flatMap((list, i) => list.map(h => `  if (all(lessThan(abs(c - ${lin(h)}), vec3(0.0015)))) return ${i + 1};`)).join('\n') + '\n  return 0;\n}\n' + FAUST_GROUND_GLSL
+}
 const faustShopTintGlsl = () => 'bool faustShopTint(vec3 c) {\n' + [...FAUST_NIGHT.shops.windows, FAUST_NIGHT.shops.dark, ...FAUST_NIGHT.shops.signs]
   .map(hex => { const k = new THREE.Color(hex); return `  if (all(lessThan(abs(c - vec3(${k.r.toFixed(6)}, ${k.g.toFixed(6)}, ${k.b.toFixed(6)})), vec3(0.0015)))) return true;` })
   .join('\n') + '\n  return false;\n}\n'
@@ -16338,13 +16429,13 @@ const faustLamp = { texture: null, order: null, count: null, city: null, built: 
 const faustLampUniforms = { faustLampGrid: { value: null }, faustLampArea: { value: new THREE.Vector4() },
   faustLampLight: { value: new THREE.Vector4() }, faustLampFade: { value: new THREE.Vector4() },
   faustHeroFill: { value: new THREE.Vector4() }, faustHeroRim: { value: new THREE.Vector4() },
-  faustAirCab: { value: [new THREE.Vector4(), new THREE.Vector4(), new THREE.Vector4(), new THREE.Vector4()] }, faustMoonLamp: { value: 0 } }
+  faustAirCab: { value: [new THREE.Vector4(), new THREE.Vector4(), new THREE.Vector4(), new THREE.Vector4()] }, faustMoonLamp: { value: 0 }, faustGroundInk: { value: 0 } }
 function faustLampGrid(plans = FAUST_NIGHT.grid.plans) {
   const F = faustState, G = FAUST_NIGHT.grid, L = FAUST_NIGHT.lamps, U = faustLampUniforms, S = faustLamp
   if (!F || !camera || !LV.faust) { U.faustLampArea.value.w = 0; U.faustAirCab.value[0].w = 0; U.faustAirCab.value[2].w = 0; return }
   const look = FAUST_NIGHT.looks[activeLook] || FAUST_NIGHT.looks.other, colour = S.colour ||= new THREE.Color(L.color), R = L.range
   U.faustLampLight.value.set(colour.r * look.lamps, colour.g * look.lamps, colour.b * look.lamps, 1 / (R * R))
-  U.faustLampFade.value.z = look.wet * (0.7 + 0.8 * weatherWetNow()); U.faustLampFade.value.w = weatherWetNow()
+  U.faustLampFade.value.z = look.wet * (0.7 + 0.8 * weatherWetNow()); U.faustLampFade.value.w = weatherWetNow(); U.faustGroundInk.value = activeLook === 'ink' ? 1 : 0
   const H = FAUST_NIGHT.hero, hero = S.hero ||= [new THREE.Color(), new THREE.Color()]
   const hk = activeLook === 'realistic' ? [1, 1] : H.plain; hero[0].set(H.fillColor).multiplyScalar(H.fill * hk[0]); hero[1].set(H.rimColor).multiplyScalar(H.rim * hk[1])
   U.faustHeroFill.value.set(hero[0].r, hero[0].g, hero[0].b, H.wrap); U.faustHeroRim.value.set(hero[1].r, hero[1].g, hero[1].b, H.rimPower)
@@ -16504,7 +16595,7 @@ if (faustLampArea.w > 0.0) {
     vec3 faustN = geometryNormal * mat3(viewMatrix);
     ivec2 faustCell = ivec2(int(faustG.x) * ${FAUST_NIGHT.grid.k}, int(faustG.y));
     float faustE = 0.0;${wet ? `
-    float faustS = 0.0, faustGrd = smoothstep(0.9, 0.98, faustN.y) * (1.0 - smoothstep(0.08, 0.3, faustP.y)), faustWet = faustLampFade.z * faustGrd;
+    float faustS = 0.0, faustGrd = smoothstep(0.9, 0.98, faustN.y) * (1.0 - smoothstep(0.08, 0.3, faustP.y)), faustWet = all(lessThan(abs(vColor.rgb - ${(c => `vec3(${c.r.toFixed(6)}, ${c.g.toFixed(6)}, ${c.b.toFixed(6)})`)(new THREE.Color(FAUST_GROUND.grass[0]))}), vec3(0.0015))) ? 0.0 : faustLampFade.z * faustGrd;
     vec3 faustV = normalize(cameraPosition - faustP);` : ''}
     for (int i = 0; i < ${FAUST_NIGHT.grid.k}; i++) {
       vec4 faustLampAt = texelFetch(faustLampGrid, faustCell + ivec2(i, 0), 0);
@@ -16516,7 +16607,9 @@ if (faustLampArea.w > 0.0) {
       faustE += faustI;${wet ? `
       if (faustWet > 0.0) faustS += faustI * pow(max(dot(faustN, normalize(faustL * faustInv + faustV)), 0.0), 36.0 - 24.0 * faustLampFade.w);` : ''}
     }
-    reflectedLight.directDiffuse += faustE * faustFar * faustLampLight.rgb * BRDF_Lambert(material.diffuseColor);${wet ? `
+    vec3 faustAdd = faustE * faustFar * faustLampLight.rgb * BRDF_Lambert(material.diffuseColor), faustCeil = max(vec3(0.06), vec3(0.94) - reflectedLight.directDiffuse - reflectedLight.indirectDiffuse);
+    vec3 faustLit = faustAdd * faustCeil / (faustAdd + faustCeil); float faustY = dot(faustLit, vec3(0.2126, 0.7152, 0.0722));
+    reflectedLight.directDiffuse += min(mix(faustLit, vec3(faustY), 0.5 * smoothstep(0.12, 0.5, faustY)), faustCeil);${wet ? `
     reflectedLight.directSpecular += faustS * faustWet * faustFar * 0.3 * (1.0 + 2.2 * faustLampFade.w) * faustLampLight.rgb;
     float faustDark = 1.0 - 0.22 * faustLampFade.w * faustGrd * faustFar * step(0.001, faustLampFade.z);
     reflectedLight.directDiffuse *= faustDark; reflectedLight.indirectDiffuse *= faustDark;` : ''}
@@ -16661,17 +16754,26 @@ function faustSurfaceShader(shader, surf) {
     .replace('#include <color_fragment>', `#include <color_fragment>
  if (abs(vFsLayer - ${glass.toFixed(1)}) < 0.5) diffuseColor.rgb = fsT.rgb;`)
 }
+const FAUST_POOL = { tag: -40, peak: 0.55, r: 11, h: 10, gain: 7 }
+const FAUST_POOL_GLSL = `
+vec3 faustPool(float e, vec3 albedo) {
+  float s = 1.0 - clamp(e / ${FAUST_POOL.peak.toFixed(2)}, 0.0, 1.0), r = s * ${FAUST_POOL.r.toFixed(1)}, d2 = r * r + ${(FAUST_POOL.h ** 2).toFixed(1)}, w = 1.0 - s * s;
+  return vec3(${(FAUST_NIGHT.lamps.candela * FAUST_POOL.gain).toFixed(1)} * w * w * ${FAUST_POOL.h.toFixed(1)} / (d2 * sqrt(d2)) * 0.3183099) * albedo;
+}
+`
 function faustStoneMaterial(surf) {
   const material = new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.91 }), c = new THREE.Color(FAUST_NIGHT.lamps.color)
   material.onBeforeCompile = shader => {
     faustLampHook(shader, true)
     const room = !surf
     shader.vertexShader = 'attribute float faustGlow;\nvarying float faustGlowV;\n' + (room ? 'varying vec2 vRoomUv;\nvarying vec3 vRoomW, vRoomN;\nvarying vec4 vRoomF;\nvarying float vRoomOn;\n' : '') + shader.vertexShader.replace('#include <begin_vertex>', '#include <begin_vertex>\n faustGlowV = faustGlow;' + (room ? FAUST_ROOM_VS : ''))
-    shader.fragmentShader = 'varying float faustGlowV;\n' + (room ? FAUST_ROOM_GLSL : '') + shader.fragmentShader.replace('#include <emissivemap_fragment>',
-      `#include <emissivemap_fragment>\n ${room ? `if (vRoomOn > 0.5) { totalEmissiveRadiance += faustRoom(); diffuseColor.rgb *= 0.0; } else ` : ''}totalEmissiveRadiance += (faustGlowV < 0.0 ? vec3(${c.r.toFixed(4)}, ${c.g.toFixed(4)}, ${c.b.toFixed(4)}) * -faustGlowV : vColor * faustGlowV)${surf ? ' * faustMask' : ''};`)
+    shader.fragmentShader = 'varying float faustGlowV;\n' + (room ? FAUST_ROOM_GLSL + 'uniform float faustGroundInk;\n' + faustGroundGlsl() : FAUST_POOL_GLSL) + shader.fragmentShader.replace('#include <color_fragment>', '#include <color_fragment>' + (room ? `
+ float fgW = max(length(fwidth(vRoomW.xz)), 1e-4);
+ if (vRoomOn < 0.5 && vRoomN.y > 0.9) { int fgK = faustGroundKind(vColor.rgb); if (fgK > 0) diffuseColor.rgb *= faustGroundTone(fgK, vRoomW.xz, fgW, 1.0 - 0.85 * faustGroundInk); }` : '')).replace('#include <emissivemap_fragment>',
+      `#include <emissivemap_fragment>\n ${room ? `if (vRoomOn > 0.5) { totalEmissiveRadiance += faustRoom(); diffuseColor.rgb *= 0.0; } else ` : ''}totalEmissiveRadiance += (${surf ? `faustGlowV < ${(FAUST_POOL.tag + 0.5).toFixed(1)} ? faustPool(-faustGlowV + ${FAUST_POOL.tag.toFixed(1)}, diffuseColor.rgb) * faustLampLight.rgb : ` : ''}faustGlowV < 0.0 ? vec3(${c.r.toFixed(4)}, ${c.g.toFixed(4)}, ${c.b.toFixed(4)}) * -faustGlowV : vColor * faustGlowV)${surf ? ' * faustMask' : ''};`)
     if (surf) faustSurfaceShader(shader, surf)
   }
-  material.customProgramCacheKey = () => 'faust-stone-glow-3' + (surf ? '|surf-' + (surf.fixed || (surf.quad ? 'quad' : 'world')) : '')
+  material.customProgramCacheKey = () => 'faust-stone-glow-4' + (surf ? '|surf-' + (surf.fixed || (surf.quad ? 'quad' : 'world')) : '')
   return material
 }
 const FAUST_ROOM_VS = `
@@ -17655,6 +17757,7 @@ function faustSpireShader(shader) {
 const faustArtDeco = lot => !!lot && !lot.gothic && !lot.landmark && (lot.district === 'core' || lot.district === 'civic')
 const FAUST_FACADES = {
   budget: [4096, 8192, 16384],
+  lantern: 0xffdaa0,
   palettes: [
     { wall: 0x414952, pier: 0x8d949c, band: 0xa4aab0, panel: 0x515963, metal: 0xe1d2a9 },
     { wall: 0x785047, pier: 0xc5b194, band: 0xb68d69, panel: 0x6a4236, metal: 0x252d37 },
@@ -17696,7 +17799,13 @@ function faustDecoFacades(g, lot, B, tier, budget) {
   for (const b of faustDecoSky(lot, tier)) {
     box(b.cx, H + 0.4, b.cz, b.ex + 0.18, 0.4, b.ez + 0.18, C.band)
     for (let j = 0; j < 3; j++) box(b.cx, H + 0.8 + (b.ey * 2 - 0.8) * (j + 0.5) / 3, b.cz, b.ex * (1 - j * 0.22), (b.ey * 2 - 0.8) / 6, b.ez * (1 - j * 0.22), j === 2 ? C.metal : C.pier)
-    if (room(36)) g.box(faustBox(b.cx, H + b.ey * 2 + 0.3, b.cz, Math.min(0.16, b.ex * 0.4), 0.35, Math.min(0.16, b.ez * 0.4)), 0xffd9a0, 1.2)
+    if (room(240)) {
+      const lx = Math.min(0.16, b.ex * 0.4), lz = Math.min(0.16, b.ez * 0.4), y0 = H + b.ey * 2 - 0.05, y1 = y0 + 0.62
+      g.box(faustBox(b.cx, (y0 + y1) / 2, b.cz, lx * 0.82, (y1 - y0) / 2, lz * 0.82), FAUST_FACADES.lantern, 1.2)
+      for (const sx of [-1, 1]) for (const sz of [-1, 1]) g.box(faustBox(b.cx + sx * lx * 0.9, (y0 + y1) / 2 + 0.01, b.cz + sz * lz * 0.9, lx * 0.16, (y1 - y0) / 2 + 0.03, lz * 0.16), C.metal)
+      g.box(faustBox(b.cx, y1 + 0.04, b.cz, lx * 1.25, 0.05, lz * 1.25), C.metal)
+      faustPyramid(g, b.cx, y1 + 0.09, b.cz, lx * 0.9, lz * 0.9, lx * 1.6, C.metal)
+    }
   }
   for (let f = 0; f < 4; f++) {
     const F = face(f), { center: c, half: hw, bar } = F
@@ -19370,11 +19479,14 @@ function faustFarLights() { return drain(faustFarLightsSteps()) }
 function* faustFarLightsSteps() {
   const F = faustState, tiles = new Map(), T = FAUST_FAR_TILE
   const cv = document.createElement('canvas'); cv.width = 64; cv.height = 32
-  const ctx = cv.getContext('2d'), gradient = ctx.createRadialGradient(32, 16, 1, 32, 16, 12)
-  gradient.addColorStop(0, 'rgba(255,240,210,0.95)'); gradient.addColorStop(0.25, 'rgba(255,205,125,0.6)'); gradient.addColorStop(1, 'rgba(255,160,65,0)')
-  ctx.fillStyle = gradient; ctx.fillRect(0, 0, 64, 32)
+  const ctx = cv.getContext('2d'), band = ctx.createImageData(64, 32)
+  for (let y = 0; y < 32; y++) for (let x = 0; x < 64; x++) {
+    const a = Math.exp(-(((x + 0.5 - 32) / 16) ** 2)) * Math.exp(-(((y + 0.5 - 16) / 7.5) ** 2)) * (1 - ((y + 0.5 - 16) / 16) ** 4), o = (y * 64 + x) * 4
+    band.data[o] = 255; band.data[o + 1] = Math.round(196 + 40 * a); band.data[o + 2] = Math.round(120 + 70 * a); band.data[o + 3] = Math.round(166 * a)
+  }
+  ctx.putImageData(band, 0, 0)
   const map = new THREE.CanvasTexture(cv); map.userData.faustOwned = true; map.wrapS = THREE.RepeatWrapping
-  const material = new THREE.MeshBasicMaterial({ map, color: 0xffb653, transparent: true, opacity: 0.9, depthWrite: false, blending: THREE.AdditiveBlending })
+  const material = new THREE.MeshBasicMaterial({ map, color: 0xffb653, transparent: true, opacity: 0.3, depthWrite: false, blending: THREE.AdditiveBlending })
   material.onBeforeCompile = shader => {
     shader.vertexShader = 'varying float faustRoadDistance;\n' + shader.vertexShader.replace('#include <project_vertex>', '#include <project_vertex>\n faustRoadDistance = length(mvPosition.xyz);')
     shader.fragmentShader = 'varying float faustRoadDistance;\n' + shader.fragmentShader.replace('#include <alphamap_fragment>', '#include <alphamap_fragment>\n diffuseColor.a *= smoothstep(170.0, 350.0, faustRoadDistance);')
@@ -19421,7 +19533,7 @@ function* faustFarLightsSteps() {
           const p0 = [road.a[0] + dx * t0, 0, road.a[2] + dz * t0], p1 = [road.a[0] + dx * t1, 0, road.a[2] + dz * t1]
           const u0 = subLen * sg / segN / (road.avenue ? 20 : 28), u1 = subLen * (sg + 1) / segN / (road.avenue ? 20 : 28)
           for (const side of road.avenue ? [-1, 1] : [1]) {
-            const offset = road.width / 2 - 1.6, half = road.avenue ? 1.45 : 1.0
+            const offset = road.width / 2 - 1.6, half = road.avenue ? 3.0 : 2.4
             const point = (p, k) => { const px = mm(p[0] + nx * (side * offset + k * half)), pz = mm(p[2] + nz * (side * offset + k * half)); return [px, mm((plan.elevated ? faustCityY(F.seed, px, pz, F.S) : 0) + 0.1), pz] }
             const a = point(p0, -1), b = point(p0, 1), c = point(p1, 1), d = point(p1, -1)
             lights.tri(a, b, c, 0xffffff, [[u0, 0], [u0, 1], [u1, 1]]); lights.tri(a, c, d, 0xffffff, [[u0, 0], [u1, 1], [u1, 0]])
@@ -35436,18 +35548,22 @@ function inkPrepare(root, inSky = root === faustState?.skyScene) {
           tone0 *= mix(0.84, 1.0, step(0.006, maskNear));` : ''}
           ${sky || globe ? '' : 'tone0 *= mix(0.34, 1.0, 1.0 - smoothstep(0.30, 0.65, -(vec4(normal, 0.0) * viewMatrix).y));'}
           float paving = step(max(n.x, n.z), n.y) * (1.0 - step(0.2, inkPoint.y));
-          if (paving > 0.5) {
+          ${shader.fragmentShader.includes('varying float vFsLayer;') ? 'if (abs(vFsLayer - ' + FAUST_SURFACE.layers.indexOf('asphalt').toFixed(1) + ') < 0.5) paving = max(paving, smoothstep(0.90, 0.97, dot(normal, normalize(mat3(viewMatrix) * vec3(0.0, 1.0, 0.0)))));' : ''}
+          if (paving > 0.0) {
+            ${shader.fragmentShader.includes('vec4 fsT = texture(faustSurf') ? 'float base = inkLuma(diffuseColor.rgb) * inkLuma(textureLod(faustSurf, vec3(vFsUv, vFsLayer), 16.0).rgb) / max(inkLuma(fsT.rgb), 0.002);' : ''}
             float road = base < 0.20 ? mix(mix(0.18, 0.34, smoothstep(0.012, 0.040, base)), 0.56, smoothstep(0.05, 0.09, base)) : base < 0.50 ? 0.72 : 0.86;
             float wash = 0.78 + 0.22 * (1.0 - smoothstep(15.0, 50.0, cameraPosition.y - inkWorldPoint.y)) * sin(inkPoint.x * 0.21 + sin(inkPoint.z * 0.17) * 2.0) * sin(inkPoint.z * 0.19 + inkPoint.x * 0.05);
             float lumG = pow(clamp(max(lightRaw0, 0.10) / 0.85, 0.0, 1.0), 1.5);
             float farK = 1.0 - 0.55 * smoothstep(15.0, 180.0, distance(inkWorldPoint.xz, cameraPosition.xz));
             float tarK = 1.0 - smoothstep(0.05, 0.10, base);
+            bool lawn = false;
             #if defined(USE_COLOR) || defined(USE_COLOR_ALPHA)
-            if (all(lessThan(abs(vColor.rgb - ${(c => 'vec3(' + c.r.toFixed(6) + ', ' + c.g.toFixed(6) + ', ' + c.b.toFixed(6) + ')')(new THREE.Color(FAUST_FEAT.grass))}), vec3(0.0015)))) tarK = 0.0;
+            lawn = all(lessThan(abs(vColor.rgb - ${(c => 'vec3(' + c.r.toFixed(6) + ', ' + c.g.toFixed(6) + ', ' + c.b.toFixed(6) + ')')(new THREE.Color(FAUST_FEAT.grass))}), vec3(0.0015)));
             #endif
-            ${shader.fragmentShader.includes('varying float vFsLayer;') ? 'if (abs(vFsLayer - ' + FAUST_SURFACE.layers.indexOf('grass').toFixed(1) + ') < 0.5) tarK = 0.0;' : ''}
+            ${shader.fragmentShader.includes('varying float vFsLayer;') ? 'lawn = lawn || abs(vFsLayer - ' + FAUST_SURFACE.layers.indexOf('grass').toFixed(1) + ') < 0.5;' : ''}
+            if (lawn) { tarK = 0.0; road = base < 0.06 ? 0.34 : base < 0.20 ? 0.56 : base < 0.50 ? 0.72 : 0.86; }
             float lampK = 0.06 + 0.05 * smoothstep(0.12, 0.40, lightRaw0) + 1.55 * smoothstep(0.38, 0.75, lightRaw0);
-            tone0 = road * mix(mix(0.26, 1.45, lumG), lampK, tarK) * wash * farK;
+            tone0 = mix(tone0, road * mix(mix(0.26, 1.45, lumG), lampK, tarK) * wash * farK, paving);
           }
           tone0 = min(tone0, mix(0.94, 0.72, smoothstep(0.85, 0.95, ny)));
           vec3 eye = normalize(-inkViewPosition);
@@ -35931,7 +36047,7 @@ const REAL_TINTS = [
   [0x515963, 'darkGranite'], [0xa4a9ac, 'stone'], [0x8d949c, 'stone'], [0x1b222b, 'door'], [0x080e18, 'shadow'],
   [0xc0c5c7, 'stone'], [0x596574, 'stone'], [0xadb5b9, 'cornice'], [0xc1c6c7, 'stone'], [0xc6c8c3, 'steel'], [0xc2c8cd, 'granite'],
   [0x8c939b, 'crown'], [0xa4aab0, 'steel'], [0xc4c9c9, 'steel'], [0xe1d2a9, 'brass'], [0x8b969f, 'steel'],
-  [0x252d37, 'iron'], [0x5c6671, 'iron'], [0xd6d0b2, 'lamp'], [0xffb35a, 'lamp'], [0x0b1c25, 'water'], [0x0a1820, 'water'],
+  [0x252d37, 'iron'], [0x5c6671, 'iron'], [0xd6d0b2, 'lamp'], [0xffb35a, 'lamp'], [FAUST_FACADES.lantern, 'lamp'], [0x0b1c25, 'water'], [0x0a1820, 'water'],
   [0xfd3a50, 'signNeon'], [0xfdb347, 'signNeon'], [0x4afd7a, 'signNeon'], [0x2ac8fd, 'signNeon'], [0xfd9a3a, 'signNeon'],
   [0xfd5a3a, 'signNeon'], [0xfd3a66, 'signNeon'], [0xfd2a2a, 'signNeon'], [0xfd8a1a, 'signNeon'], [0xfdf4e8, 'signNeon'],
   [0xd7c98a, 'signPaint'], [0xc9d2d6, 'signPaint'], [0xce8a3a, 'signPaint'], [0xd7d4c4, 'signPaint'], [0x8a1f1f, 'signPaint'], [0xf0e4c8, 'signPaint'], [0xd9ccb0, 'signPaint'], [0x7a1c1c, 'signPaint'], [0xc9b27a, 'signPaint'], [0x2b2318, 'signPaint'], [0x1b2230, 'shadow'],
@@ -36473,7 +36589,7 @@ float rFolRad(vec3 d, vec3 sd) {
       #else
         vRealKind = ${REAL_KIND.asphalt}.0;
       #endif`)
-    fs = swap(fs, 'void main() {', 'varying float vRealBaseY;\n#if defined(REAL_FAR)\nvarying float vRealBlank;\n#define REAL_WINDOWS_ON && vRealBlank < 0.5\n#else\n#define REAL_WINDOWS_ON\n#endif\n' + REAL_GLSL + DS_GLSL() + REAL_FACADE_GLSL + REAL_SHOP_GLSL + `
+    fs = swap(fs, 'void main() {', 'varying float vRealBaseY;\n#if defined(REAL_FAR)\nvarying float vRealBlank;\n#define REAL_WINDOWS_ON && vRealBlank < 0.5\n#else\n#define REAL_WINDOWS_ON\n#endif\n' + REAL_GLSL + FAUST_GROUND_GLSL + DS_GLSL() + REAL_FACADE_GLSL + REAL_SHOP_GLSL + `
 #if defined(REAL_ORNAMENT) || defined(REAL_QUAD) || defined(REAL_GLOW) || defined(REAL_FOLIAGE)
 varying float vRealGlow, vRealFeat, vRealTreeW;
 varying vec2 vRealQuadUv;
@@ -36620,6 +36736,8 @@ RealSurf realSurface() {
     s.rough = mix(0.30, 0.62, pat * 0.65);
   }
   s.albedo *= 0.8 + 0.4 * realNoise(vRealW.xz * 0.19 + vRealW.y * 0.13);
+  float fgW = max(length(fwidth(vRealW.xz)), 1e-4);
+  if (N.y > 0.9 && (k == 3 || k == 5 || k == 23)) s.albedo *= mix(vec3(1.0), faustGroundTone(k == 3 ? 1 : k == 5 ? 7 : 6, vRealW.xz, fgW, 1.0), k == 23 ? 0.8 : 0.55);
 #if defined(REAL_ORNAMENT) || defined(REAL_FOLIAGE)
   if (k == 32) realFoliageDetail(vRealW, N, tint, vRealTreeW, s, nT);
   if (realCut) discard;
@@ -39000,7 +39118,7 @@ function cullView(cam) {
 }
 function followSun() {
   if (!sunLight || !camera || ARENA <= 96 || !LV.scenery?.length) return
-  const k = Math.max(4, (LV.theme.ramp[1] + 30) / 22); if (sunHome.y !== 22 * k) sunHome.set(...LV.faust ? [-28, 18, 14] : [12, 22, 8]).multiplyScalar(k)
+  const k = Math.max(4, (LV.theme.ramp[1] + 30) / 22); if (sunHome.y !== 22 * k) { sunHome.set(...LV.faust ? [-28, 18, 14] : [12, 22, 8]).multiplyScalar(k); sunX.set(0, 1, 0).cross(sunHome).normalize(); sunY.copy(sunHome).cross(sunX).normalize() }
   const c = sunLight.shadow.camera, map = sunLight.shadow.mapSize
   sunFocus.copy(camera.position)
   for (const [axis, step] of [[sunX, (c.right - c.left) / map.x], [sunY, (c.top - c.bottom) / map.y]]) {
@@ -65183,7 +65301,7 @@ vec3 dsFacade() {
 #if defined(USE_COLOR) || defined(USE_INSTANCING_COLOR)
   dsPL = dot(vColor.rgb, vec3(0.3333));
 #endif
-  vec3 dsBeltC = c * mix(2.2, 1.3, smoothstep(0.03, 0.3, dsPL));
+  vec3 dsBeltC = c * clamp(0.12 / max(dsPL, 0.02), 1.3, 4.5);
   win = mix(win, dsBeltC, dsBelt * (1.0 - inX * inY));
   if (q.y < 0.0 && q.y > -0.091 && q.x > -0.056 && q.x < 1.056) win = bar;
   if (inX * inY > 0.5) {
