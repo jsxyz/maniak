@@ -28663,8 +28663,9 @@ const chase = { yaw: NaN, yaw0: NaN, t: 0, look: 0, inYaw: NaN, inPitch: NaN, id
 const CHASE_CAM = { w: 6 }
 let carCamLast = null
 const LOOK_REST = 1500
-const BOARD_EASE = { ms: 300, glide: 1500, cut: 25, drop: 500, reseat: 1000, lift: 1.8 }
-const boardEase = { key: null, o: null, t: 0, dy: 0, dp: 0, look: 0, done: 1, lost: NaN, useAt: -Infinity, left: null }
+const BOARD_EASE = { ms: 300, turn: 400, glide: 1500, cut: 25, drop: 500, reseat: 1000, lift: 1.8 }
+const boardEase = { key: null, o: null, t: 0, ms: 300, dy: 0, dp: 0, look: 0, done: 1, lost: NaN, useAt: -Infinity, left: null }
+const boardEaseMs = a => BOARD_EASE.ms + BOARD_EASE.turn * Math.min(1, a / Math.PI)
 function boardEaseStep(o, inp) {
   const key = o ? o.id ?? o : null
   if (o) boardEase.lost = NaN
@@ -28681,6 +28682,7 @@ function boardEaseStep(o, inp) {
     boardEase.look = o.V?.fly ? 0 : wrapPi(inp.yaw - hd)
     chase.look = boardEase.look
     boardEase.dp = -inp.pitch
+    boardEase.ms = boardEaseMs(Math.hypot(boardEase.dy || boardEase.look, boardEase.dp))
   }
   if (o) boardEaseRun(inp)
 }
@@ -28691,7 +28693,7 @@ function boardEaseHeld(me) {
 }
 function boardEaseRun(inp) {
   if (boardEase.done >= 1) return
-  const k = clamp((now() - boardEase.t) / BOARD_EASE.ms, 0, 1), e = k * k * (3 - 2 * k), step = e - boardEase.done
+  const k = clamp((now() - boardEase.t) / boardEase.ms, 0, 1), e = k * k * (3 - 2 * k), step = e - boardEase.done
   boardEase.done = e; chase.idle = 0
   inp.yaw += boardEase.dy * step; inp.pitch += boardEase.dp * step; chase.look -= boardEase.look * step
 }
@@ -28833,7 +28835,7 @@ function updateCamera(me, inp, cam, firstPerson) {
   if (C.key[0] === 'v' && key === 'foot' && carCamLast && now() - carCamLast.at < 200) inp.yaw = carCamLast.yaw
   const r = cameraFrame(me, inp, cam, firstPerson), p = cam.position, dt = Number.isFinite(C.at) ? clamp((tf - C.at) / 1000, 0, 0.1) : 0, w = CAM_GLIDE, e = Math.exp(-w * dt)
   const D = cam.getWorldDirection(camDir), L = clamp(Math.hypot(p.x - me.x, p.y - me.y, p.z - me.z), 2, 30), tx = p.x + D.x * L, ty = p.y + D.y * L, tz = p.z + D.z * L
-  if (Number.isFinite(C.at) && key !== C.key && key !== 'first' && C.key !== 'first' && C.dir && Math.hypot(C.p[0] - p.x, C.p[1] - p.y, C.p[2] - p.z) <= BOARD_EASE.cut) C.turn = { from: C.dir, t: tf }
+  if (Number.isFinite(C.at) && key !== C.key && key !== 'first' && C.key !== 'first' && C.dir && Math.hypot(C.p[0] - p.x, C.p[1] - p.y, C.p[2] - p.z) <= BOARD_EASE.cut) C.turn = { from: C.dir, t: tf, ms: Math.max(key[0] === 'v' && boardEase.key !== null ? boardEase.ms : 0, boardEaseMs(Math.acos(clamp(C.dir[0] * D.x + C.dir[1] * D.y + C.dir[2] * D.z, -1, 1)))) }
   if (Number.isFinite(C.at) && key !== C.key && key !== 'first' && C.key !== 'first' && Math.hypot(C.p[0] - p.x, C.p[1] - p.y, C.p[2] - p.z) > 1) { C.off = Math.hypot(C.p[0] - p.x, C.p[1] - p.y, C.p[2] - p.z) > BOARD_EASE.cut ? [0, 0, 0] : [C.p[0] - p.x, C.p[1] - p.y, C.p[2] - p.z]; C.vel = [0, 0, 0] }
   else if (boardEase.key !== null && now() - boardEase.t < BOARD_EASE.glide && C.off.some(c => Math.abs(c) > 1e-3)) { for (let i = 0; i < 3; i++) { const x = C.off[i], u = C.vel[i] + w * x; C.off[i] = (x + u * dt) * e; C.vel[i] = (C.vel[i] - w * u * dt) * e } const lo = Math.min(C.p[1], p.y, camGroundY(p.x + C.off[0], p.z + C.off[2], Math.max(p.y, me.y) + 0.5, 40) + BOARD_EASE.lift), y = p.y + C.off[1]; if (y < lo) { C.off[1] = lo - p.y; C.vel[1] = 0 } }
   else for (let i = 0; i < 3; i++) { const x = C.off[i], u = C.vel[i] + w * x; C.off[i] = (x + u * dt) * e; C.vel[i] = (C.vel[i] - w * u * dt) * e }
@@ -28844,11 +28846,11 @@ function updateCamera(me, inp, cam, firstPerson) {
   if (C.off.some(c => Math.abs(c) > 1e-3)) {
     const hx = tx - p.x, hz = tz - p.z, hh = Math.hypot(hx, hz), pitch = clamp(Math.atan2(ty - p.y, hh), -0.5, 0.5)
     const ax = (hh > 0.5 ? tx : p.x - Math.sin(inp.yaw) * 4) - p.x, ay = Math.tan(pitch) * Math.max(hh, 0.5), az = (hh > 0.5 ? tz : p.z - Math.cos(inp.yaw) * 4) - p.z
-    const ease = boardEase.key !== null && now() - boardEase.t < BOARD_EASE.glide, w = ease ? THREE.MathUtils.smoothstep((now() - boardEase.t) / BOARD_EASE.ms, 0, 1) : 1, al = Math.hypot(ax, ay, az) || 1
+    const ease = boardEase.key !== null && now() - boardEase.t < BOARD_EASE.glide, w = ease ? THREE.MathUtils.smoothstep((now() - boardEase.t) / boardEase.ms, 0, 1) : 1, al = Math.hypot(ax, ay, az) || 1
     cam.lookAt(p.x + D.x * (1 - w) + ax / al * w, p.y + D.y * (1 - w) + ay / al * w, p.z + D.z * (1 - w) + az / al * w)
   }
-  if (C.turn && tf - C.turn.t < BOARD_EASE.ms) {
-    const N = cam.getWorldDirection(camDir), F = C.turn.from, w = THREE.MathUtils.smoothstep((tf - C.turn.t) / BOARD_EASE.ms, 0, 1)
+  if (C.turn && tf - C.turn.t < C.turn.ms) {
+    const N = cam.getWorldDirection(camDir), F = C.turn.from, w = THREE.MathUtils.smoothstep((tf - C.turn.t) / C.turn.ms, 0, 1)
     const y0 = Math.atan2(F[0], F[2]), p0 = Math.asin(clamp(F[1], -1, 1)), yw = y0 + wrapPi(Math.atan2(N.x, N.z) - y0) * w, pw = p0 + (Math.asin(clamp(N.y, -1, 1)) - p0) * w
     cam.lookAt(p.x + Math.sin(yw) * Math.cos(pw), p.y + Math.sin(pw), p.z + Math.cos(yw) * Math.cos(pw))
   } else C.turn = null
@@ -40846,7 +40848,7 @@ function setAnim(id, want, dt, t, hold, still, ticks, shift) {
       a.cLoc = { id: hit.c.id, x: hit.lx, y: hit.ly, z: hit.lz }
     } else {
       a.cLoc = null
-      if (a.at && h > 1e-4) {
+      if (a.at && h > 1e-4 && !(a.hold === 'sit' && hold !== 'sit')) {
         const d = Math.hypot(x0 - a.at.x, z0 - a.at.z)
         if (d < 240 * Math.max(h, TICK)) a.v += (d / h - a.v) * timeShare(h, id >= BOT_ID0 ? 1 : TICK / 0.15)
         a.stepD = (a.stepD || 0) + (d < 240 * Math.max(h, TICK) ? d : 0); a.stepH = (a.stepH || 0) + h
@@ -41858,10 +41860,10 @@ function rigAnimate(a, want, dt, t) {
   R.wasWin = a.moveState === 5
   if (a.landAt !== undefined && a.landAt !== R.landSeen && t - a.landAt < 150) { R.landSeen = a.landAt; R.over = { clip: rigClip(M, K.land), t0: 0.08, at: t, full: true } }
   R.wasAir = airborne
-  const fromDeath = R.name === K.death && !(a.dying >= 0)
-  if (fromDeath) fade = 0
+  const fromDeath = R.name === K.death && !(a.dying >= 0), fromSit = hold !== 'sit' && (R.name === K.drive || R.name === K.sit)
+  if (fromDeath || fromSit) fade = 0
   let next = rigAction(R, name)
-  if (!next && name !== K.idle) { name = K.idle; fade = fromDeath ? 0 : 0.2; once = false; rate = 1; next = rigAction(R, name) }
+  if (!next && name !== K.idle) { name = K.idle; fade = fromDeath || fromSit ? 0 : 0.2; once = false; rate = 1; next = rigAction(R, name) }
   if (next && R.name !== name) {
     const prev = R.base, gaits = [K.walk, K.jog, K.run, K.sprint, K.crouchRun]
     const blendW = next.isRunning() ? next.getEffectiveWeight() : 0
@@ -41883,7 +41885,7 @@ function rigAnimate(a, want, dt, t) {
     next.clampWhenFinished = once
     next.play()
     const w0 = blendW > 0.001 ? blendW : 0
-    if (prev && prev !== next) { if (fade > 0) rigBlendStart(R, next, fade, w0); else { prev.stop(); next.setEffectiveWeight(1) } }
+    if (prev && prev !== next) { if (fade > 0) rigBlendStart(R, next, fade, w0); else { if (R.blend) { for (const [act] of R.blend.outs) if (act !== next) act.stop(); R.blend = null } prev.stop(); next.setEffectiveWeight(1) } }
     R.base = next; R.name = name
   } else if (stag && R.base && a.struckAt !== undefined && a.struckAt !== R.stagHit && t - a.struckAt < 120) {
     R.stagHit = a.struckAt; R.base.time = 0.06
@@ -42011,7 +42013,7 @@ function rigAnimate(a, want, dt, t) {
     a.mesh.updateMatrixWorld(true); R.bones.get('pelvis').getWorldPosition(rigV)
     R.inst.position.y += a.mesh.position.y - SIT_HIP * (a.spec.h + a.spec.r) + 0.06 * H - rigV.y
     seatPose(a, R)
-  } else R.inst.position.y = R.inst.userData.y - R.boatDrop
+  } else { R.inst.position.y = R.inst.userData.y - R.boatDrop; a.mesh.updateWorldMatrix(true, false) }
   if (swimReq && a.dying < 0 && !(K[want] && rigClip(M, K[want]))) rigSwimFallback(a, R, want, t, H)
   rigFallPose(a, R, airborne && name === K.fall && !swimReq && !(a.chainState?.[0] > 0) && a.moveState < 2, dt, t, H)
   rigMovePose(a, R, want, t)
@@ -79192,7 +79194,8 @@ function sampleTick(id, c, fresh, fire) {
   tickSampleObjN++
   s.x = c.x; s.y = c.y; s.z = c.z; s.yaw = c.yaw; s.face = c.face ?? c.yaw; s.wy = c.wy; s.vx = c.vx; s.vy = c.vy; s.vz = c.vz
   s.cv = c.carryV || null; s.rel = c.carryOn ? c.carryRel : null; s.anim = anim
-  s.turned = anim === 4 && !!GAME.participant(id, c.cid).wallRun; s.ceil = !!c.ceil; s.fresh = fresh; s.fire = fire
+  const warped = c.sampWarp !== undefined && c.sampWarp !== (c.warp || 0); c.sampWarp = c.warp || 0
+  s.turned = anim === 4 && !!GAME.participant(id, c.cid).wallRun; s.ceil = !!c.ceil; s.fresh = fresh || warped; s.fire = fire
   s.px = undefined; s.py = undefined; s.pz = undefined
   list.push(s)
 }
