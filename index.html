@@ -28141,7 +28141,7 @@ function camBodyFade(me, cam) {
   const p = cam.position, top = me.y + me.h + me.r * 0.85, lo = Math.min(eyeOf(me), me.y + me.h * 0.2), cy = clamp(p.y, lo, top)
   let d = Math.hypot(p.x - me.x, p.y - cy, p.z - me.z)
   const B = avatars.get(myId)?.rig?.bones
-  if (B) for (const n of ['Head', 'spine_03', 'upperarm_l', 'upperarm_r']) { const b = B.get(n); if (b) { b.getWorldPosition(camDir); d = Math.min(d, p.distanceTo(camDir)) } }
+  if (B) for (const n of ['Head', 'spine_03', 'upperarm_l', 'upperarm_r']) { const b = B.get(n); if (b) { b.getWorldPosition(camDir); const bd = p.distanceTo(camDir); if (bd >= 0) d = Math.min(d, bd); else failCount('camBodyFade:bone') } }
   const th = (cam.fov || 72) * Math.PI / 360, fPad = Math.max(0, (cam.near || 0.1) * Math.hypot(1, Math.tan(th), Math.tan(th) * (cam.aspect || 1.78)) - 0.2)
   return THREE.MathUtils.smoothstep(d - fPad, ...CAM.bodyFade)
 }
@@ -59637,7 +59637,7 @@ function slLine(axis, c, dir, runIdx = 0, from = -slState.S * 48, to = slState.S
   let L = st.lines.get(key); if (L) return L
   const len = to - from, laneOff = w >= 26 ? 8.3 : 5.6
   const v = STREET.ride[0] + (slHash(st.seed, c, dir, runIdx * 31 + 5, 3) % 5) / 4 * (STREET.ride[1] - STREET.ride[0])
-  L = { axis, c, dir, from, to, len, laneOff, v, riders: [], laps: new Map() }
+  L = { key, axis, c, dir, from, to, len, laneOff, v, riders: [], laps: new Map() }
   const n = Math.min(64, Math.max(2, Math.round(len / STREET.cyclistGap)))
   for (let i = 0; i < n; i++) {
     if (slRnd(st.seed, c, dir, i + runIdx * 97, 7) > 0.92) continue
@@ -59684,8 +59684,19 @@ function slLineEval(L, t) {
   L._at = t
   const P = L._period, lv = L.v || STREET.ride[0], ts = t / 1000, ev = L._eval, ord = L._ord, gap = 4.5
   const wall = performance.now()
-  if (!(wall - L._seen < 3000)) for (const e of ev) e.r._en = undefined
+  const net = !isHost && slState.rideNet?.get(L.key), gov = !!net && t - net.T < SL_RIDE_NET.stale && net.s.length === ev.length
+  if (gov && L._net !== net) {
+    L._net = net
+    const ts0 = net.T / 1000
+    for (const e of ev) {
+      const r = e.r, k = SL_RIDE_ABC.indexOf(net.s[r._li]); if (k < 0) continue
+      const c0 = Math.floor((ts0 - r._off) / P), a = k % 5, b = (k / 5 | 0) % 4, x = k / 20 | 0
+      r._en = a < 4 ? c0 + a - 2 : NaN; r._gone = b < 3 ? c0 + b - 2 : NaN; r._xc = x < 3 ? c0 + x - 2 : NaN
+    }
+  }
+  if (!gov && !(wall - L._seen < 3000)) for (const e of ev) e.r._en = undefined
   L._seen = wall
+  const unseen = gov ? slRideHostOnly : slRideUnseen
   let act = 0
   for (let i = 0; i < ev.length; i++) {
     const e = ev[i], r = e.r, lap = r._lap
@@ -59727,7 +59738,7 @@ function slLineEval(L, t) {
     if (!e.tail) {
       if (e.hidden || r._en === e.cyc) continue
       const along = L.dir > 0 ? L.from + e.s : L.to - e.s
-      if (slRideUnseen(L.axis === 'x' ? along : L.c - lane, L.axis === 'x' ? L.c + lane : along)) r._en = e.cyc; else e.hidden = true
+      if (unseen(L.axis === 'x' ? along : L.c - lane, L.axis === 'x' ? L.c + lane : along)) r._en = e.cyc; else e.hidden = true
       continue
     }
     if (e.u < P && r._en !== e.cyc) { e.hidden = true; r._gone = e.cyc }
@@ -59735,14 +59746,14 @@ function slLineEval(L, t) {
     if (X && r._gone !== e.cyc) {
       const d = e.s - L.len
       slExitAt(X, Math.min(d, X.len), e)
-      if (slRideUnseen(e.x, e.z)) r._gone = e.cyc
+      if (unseen(e.x, e.z)) r._gone = e.cyc
       else { e.hidden = false; e.exit = true; r._xc = e.cyc; if (d > X.len) { e.mode = 4; e.v = 0 } continue }
     }
     if (e.u >= P || !N) continue
     const q = (P - e.u) * lv
     if (q > N.len) continue
     slExitAt(N, N.len - q, e)
-    if (r._en !== e.cyc + 1) { if (!slRideUnseen(e.x, e.z)) continue; r._en = e.cyc + 1 }
+    if (r._en !== e.cyc + 1) { if (!unseen(e.x, e.z)) continue; r._en = e.cyc + 1 }
     e.hidden = false; e.exit = true
   }
 }
@@ -59815,6 +59826,52 @@ function slRider(L, R, t, o) {
   if (!FAUST_NET.version && Math.abs(L.c) < 192 && Math.abs(along) < 183.5) o.hidden = true
   return o
 }
+const slRideHostOnly = () => false
+const SL_RIDE_ABC = '0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ!#$%&()*+-./:;<=>?@[]^_{|}~'
+const SL_RIDE_NET = { reach: 60, every: 500, refresh: 2000, repeat: 3, stale: 6000, lines: 512 }
+function slRideTrack(st, T) {
+  if (!(T - (st.rideAt ?? -Infinity) < SL_RIDE_NET.every)) {
+    st.rideAt = T
+    const set = st.rideLines ||= new Set(); set.clear()
+    for (const p of players.values()) if (!p.bot && p.id < BOT_ID0) for (const L of slLinesNear(p.x, p.z, STREET.draw.bike + SL_RIDE_NET.reach)) if (L.riders.length && set.size < SL_RIDE_NET.lines) set.add(L)
+  }
+  if (st.rideLines) for (const L of st.rideLines) slLineEval(L, T)
+}
+function slRideCode(r, c0) {
+  const d = (v, lo, hi) => Number.isFinite(v) && v - c0 >= lo && v - c0 <= hi ? v - c0 - lo : hi - lo + 1
+  return SL_RIDE_ABC[d(r._en, -2, 1) + 5 * (d(r._gone, -2, 0) + 4 * d(r._xc, -2, 0))]
+}
+function slRideWireOut() {
+  const st = slState; if (!st || !isHost || !conns.size || !st.rideLines?.size) return {}
+  const T = Math.round(tickAt || now()), ts = T / 1000, full = T - (st.rideFull ?? -Infinity) >= SL_RIDE_NET.refresh || st.rideConns !== conns.size, out = [T]
+  if (full) { st.rideFull = T; st.rideConns = conns.size }
+  for (const L of st.rideLines) {
+    if (!L._ready) continue
+    let ch = false
+    for (const e of L._eval) { const r = e.r; if (r._en !== r._sE || r._gone !== r._sG || r._xc !== r._sX) { ch = true; r._sE = r._en; r._sG = r._gone; r._sX = r._xc } }
+    if (ch) L._sN = SL_RIDE_NET.repeat
+    if (!full && !(L._sN > 0)) continue
+    if (L._sN > 0) L._sN--
+    let s = ''
+    for (const e of L._eval) s += slRideCode(e.r, Math.floor((ts - e.r._off) / L._period))
+    out.push(L.key, s)
+  }
+  return out.length > 1 ? { sr: out } : {}
+}
+function slRideWireIn(d) {
+  const st = slState, a = d.sr
+  if (isHost || !st || !Array.isArray(a) || a.length > SL_RIDE_NET.lines * 2 + 1 || !(a.length & 1) || !Number.isFinite(a[0])) return
+  const M = st.rideNet ||= new Map()
+  for (let i = 1; i < a.length; i += 2) {
+    const k = a[i], s = a[i + 1]
+    if (typeof k !== 'string' || typeof s !== 'string' || k.length > 40 || s.length > 64) continue
+    const o = M.get(k); if (o && o.T > a[0]) continue
+    M.set(k, { T: a[0], s })
+  }
+  if (M.size > SL_RIDE_NET.lines * 2) for (const [k, o] of M) if (a[0] - o.T > SL_RIDE_NET.stale * 5) M.delete(k)
+}
+GAME.lifecycle.onSnapshot(slRideWireOut)
+GAME.lifecycle.onTakeItems(slRideWireIn)
 const slVw = { ok: false, x: 0, y: 0, z: 0 }
 function slUnseen(x, z, y = 0) {
   const keepR = (STREET.draw?.ped || 140) + 25
@@ -60948,6 +61005,7 @@ function slHostTick() {
   if (st.hostFrame === simFrameN || T - (st.hostAt ?? -Infinity) < 50) return
   st.hostFrame = simFrameN; st.hostAt = T
   slRetire(st, T); slPrune(T); slForget(st); lap('sl prune')
+  slRideTrack(st, T); lap('sl rides')
   for (const c of players.values()) {
     if (c.dead > 0 || seatOf(c)) continue
     slFlocksNear(c.x, c.z, STREET.pigeonR, f => slScatter(f, c.x, c.z, T))
@@ -72762,7 +72820,7 @@ const testTools = (() => {
       const plan = skyLairPlan(LV.grow.seed), L = skyLairLocalNow(x, y0, z)
       for (const Z of plan.zones) if (skyLairZoneWant(Z, L[0], L[1], L[2], SKY_LAIR.physDist)) skyLairZoneEnsureNow(Z.zi)
     }
-    const gy0 = LV.faust && y0 === 0 ? faustGroundY(x, z) : y0, hit = []
+    const gy0 = LV.faust && y0 === 0 ? faustGroundY(x, z) + faustGroundAt(x, z) : y0, hit = []
     staticRay(x, gy0 + up, z, 0, -1, 0, 12, hit)
     let y = hit.length && hit[4] > 0.5 ? hit[1] + c.h + c.r + 0.05 : gy0 + 3, moved = 0
     if (nudge) {
@@ -72771,7 +72829,7 @@ const testTools = (() => {
       search: for (let ring = 0; ring <= 36; ring++) for (let k = 0; k < (ring ? 16 : 1); k++) {
         const a = k * Math.PI / 8 + ring * 0.4, d = ring <= 12 ? ring * 0.5 : ring - 6, px = x0 + Math.cos(a) * d, pz = z0 + Math.sin(a) * d, h2 = []
         let py = y1
-        if (ring) { const gyR = LV.faust && y0 === 0 ? faustGroundY(px, pz) : y0; staticRay(px, gyR + up, pz, 0, -1, 0, 12, h2); if (!(h2.length && h2[4] > 0.5)) continue; py = h2[1] + c.h + c.r + 0.05; if (had && Math.abs(py - y1) > 2.8) continue }
+        if (ring) { const gyR = LV.faust && y0 === 0 ? faustGroundY(px, pz) + faustGroundAt(px, pz) : y0; staticRay(px, gyR + up, pz, 0, -1, 0, 12, h2); if (!(h2.length && h2[4] > 0.5)) continue; py = h2[1] + c.h + c.r + 0.05; if (had && Math.abs(py - y1) > 2.8) continue }
         if (free(px, py, pz)) { x = px; z = pz; y = py; moved = Math.hypot(px - x0, pz - z0); break search }
       }
     }
@@ -79402,6 +79460,7 @@ function draw(dt, t) {
     slLensU.value.set(slLensV.x, slLensV.y, slLensV.z, lensView.cap[settings.look] ?? 0.3)
     slLensFU.value.set(me.x, me.y - me.h - me.r + 0.3, me.z).applyMatrix4(camera.matrixWorldInverse)
   } else slLensU.value.w = 1
+  if (!(cam.fade >= 0)) { failCount('camFade:nan'); cam.fade = 1 }
   meMesh.visible = meMesh.visible && !cam.hideSelf && cam.fade > 0.001
   if (!meSoftWarm.has(meMesh) && !landingBusy() && !startingGame) { meSoftWarm.add(meMesh)
     try { ghost(meMesh, 0, 0.5, true); renderer.compileAsync(meMesh, camera, scene).catch(() => { failN[188]++ }) } catch (e) { failN[190]++ } }
