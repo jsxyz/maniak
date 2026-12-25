@@ -52506,7 +52506,8 @@ function pushRoster() {
   if (rosterTokens < 1) { rosterLater = setTimeout(rosterSend, Math.ceil((1 - rosterTokens) * 1000 / ROSTER_PER_S)); return }
   rosterSend()
 }
-function rosterSend() { rosterLater = 0; rosterFill(); rosterTokens--; broadcast({ k: 'roster', list: rosterList() }) }
+let rosterN = 0
+function rosterSend() { rosterLater = 0; rosterFill(); rosterTokens--; broadcast({ k: 'roster', n: ++rosterN, list: rosterList() }) }
 
 function applyRoster(list) {
   const seen = new Set()
@@ -52639,7 +52640,7 @@ function openHostPeer(attempt) {
       lastSeen.set(id, now())
       watchLink(c, id)
       achWipe(id)
-      c.send(welcome(id)); c.send({ k: 'roster', list: rosterList() })
+      c.send(welcome(id)); c.send({ k: 'roster', n: ++rosterN, list: rosterList() })
       if (bcastUrl) bcastSay(c)
     })
     c.on('data', raw => { if (conns.get(id) !== c) return; countDown(raw); lastSeen.set(id, now()); onHostData(id, decode(raw)) })
@@ -53126,7 +53127,7 @@ function hostLine() {
   return false
 }
 function linesTell() { linesLater = 0; const n = linesDropped; linesDropped = 0; if (n) sysMsg('§8' + n + (n > 1 ? ' lines' : ' line') + ' from the host not shown', 'b') }
-let rosterNext = null, rosterTookAt = -Infinity, rosterWait = 0
+let rosterNext = null, rosterTookAt = -Infinity, rosterWait = 0, rosterSeen = 0
 function takeRoster(list) {
   list = Array.isArray(list) ? list : []
   if (list.length > ENTITY_MAX) { snapDropped += list.length - ENTITY_MAX; list = list.slice(0, ENTITY_MAX) }
@@ -53151,6 +53152,7 @@ const GUEST_MSGS = {
     return
   } },
   roster: { apply: d => {
+    if (Number.isInteger(d.n)) { if (d.n <= rosterSeen) return; rosterSeen = d.n }
     takeRoster(d.list); return
   } },
   pong: {
@@ -53579,7 +53581,7 @@ function clearSession() {
   inQ.clear(); inAck.clear(); holdN.clear(); holdSent.clear(); restSent.clear(); inSeenAt.clear(); inClaim.clear()
   for (const c of players.values()) moveReset(c)
   if (predicted) moveReset(predicted)
-  players.clear(); roster.clear()
+  players.clear(); roster.clear(); rosterSeen = 0
   try { if (peer) peer.destroy() } catch (e) { failN[114]++ }
   peer = null
   buf.length = 0; snapPk = []; snapTw = null; pkAt = twAt = 0; tracers = []; liveTracers = []; fxWait = []
@@ -79287,11 +79289,19 @@ const rowState = r => {
   return [r[F.hp], r[F.gun], r[F.dead] > 0, r[F.cid], r[F.kills], r[F.prot] > 0, r[F.pow], r[F.markT] > 0,
           r[F.cap], r[F.prof], r[F.sprof]].join()
 }
-const repeatField = (sent, key, text, undo) => {
+const repeatField = (sent, key, text, undo, quiet) => {
   const h = sent.get(key), emit = ',"' + key + '":' + text
   if (undo) undo.push(key, h, h?.n)
   if (!h || h.row !== text) { sent.set(key, { row: text, n: 1 }); return emit }
-  return h.n++ >= OBJ_REPEAT ? '' : emit
+  if (h.n++ < OBJ_REPEAT) return emit
+  quiet?.set(key, emit)
+  return ''
+}
+const FIELD_KEYS = ['od', 'oh', 'vh', 'tf', 'ol', 'or', 'cb', 'rb'], FIELD_EVERY = 5
+const fieldRefresh = (quiet, seq, room) => {
+  if (seq < 0 || seq % FIELD_EVERY) return ''
+  const e = quiet.get(FIELD_KEYS[seq / FIELD_EVERY % FIELD_KEYS.length])
+  return e && e.length <= room ? e : ''
 }
 function sendSnapshot(s, light = false) {
   const pk = JSON.stringify(s.pk)
@@ -79337,8 +79347,8 @@ function sendSnapshot(s, light = false) {
     if (was) for (const id of was) if (!carsIn.has(id)) sent.delete(id)
     trafficSeen.set(gid, carsIn)
     const traffic = JSON.stringify(at ? cars.filter(o => carsIn.has(o.id)).map(trafficRow) : cars.map(trafficRow))
-    const undo = [], hs0 = holdSent.get(gid), rs0 = restSent.get(gid)
-    const oh = ['oh', 'od'].map((key, i) => repeatField(sent, key, i ? seats : held, undo)).join('')
+    const undo = [], quiet = new Map(), hs0 = holdSent.get(gid), rs0 = restSent.get(gid)
+    const oh = ['oh', 'od'].map((key, i) => repeatField(sent, key, i ? seats : held, undo, quiet)).join('')
     const exact = at ? [...sat ? [sat] : [], ...objs.filter(o => o !== sat && o.body.isActive() && far(o) < 15).sort((a, b) => far(a) - far(b)).slice(0, 6)] : []
     const ov = exact.length ? ',"ov":' + JSON.stringify(exact.map(o => [o.id, ...objState(o).map(v => +v.toPrecision(9))])) : ''
     const hn = holdN.get(gid) || 0, hnNew = hn !== (holdSent.get(gid) ?? 0), rest = restSent.get(gid)
@@ -79348,8 +79358,8 @@ function sendSnapshot(s, light = false) {
     const pv = (c.local && me || me?.tie || me?.flung || (hnNew || still) && me ? ',"pv":' + JSON.stringify([me.x, me.y, me.z, me.vx, me.vy, me.vz].map(v => +v.toPrecision(9))) : '') + (hn ? ',"hn":' + hn : '')
     const sp = me?.dead > 0 && me.spawnPick ? ',"sp":' + JSON.stringify([Math.round(me.spawnPick[0] * 100) / 100, Math.round(me.spawnPick[2] * 100) / 100]) : ''
     const vh = sat ? Math.round(Math.max(0, sat.hp)) : null
-    const vhs = vh === null ? '' : repeatField(sent, 'vh', vh, undo), rbn = propHits.get(gid) || 0, rbs = rbn ? repeatField(sent, 'rb', rbn, undo) : ''
-    const ot = repeatField(sent, 'tf', traffic, undo) + repeatField(sent, 'ol', live, undo) + (light ? '' : repeatField(sent, 'or', tuned, undo) + repeatField(sent, 'cb', JSON.stringify(chainMarks), undo))
+    const vhs = vh === null ? '' : repeatField(sent, 'vh', vh, undo, quiet), rbn = propHits.get(gid) || 0, rbs = rbn ? repeatField(sent, 'rb', rbn, undo, quiet) : ''
+    const ot = repeatField(sent, 'tf', traffic, undo, quiet) + repeatField(sent, 'ol', live, undo, quiet) + (light ? '' : repeatField(sent, 'or', tuned, undo, quiet) + repeatField(sent, 'cb', JSON.stringify(chainMarks), undo, quiet))
     const core = oh + ot + ov + pv + sp + vhs + rbs, pRows = out.join(',')
     let room = c.local ? Infinity : LINK_MSG_MAX - head.length - pRows.length - tail(false).length - core.length
     if (room < 0) {
@@ -79373,7 +79383,9 @@ function sendSnapshot(s, light = false) {
       ob.push(o.row)
     }
     const dsw = light ? '' : dsWireFor(gid, room), pkDue = !light && pkSent.get(gid) !== pk
-    const withPk = pkDue && tail(true).length - tail(false).length <= room - dsw.length, end = (ob.length ? ',"o":[' + ob + ']' : '') + core + dsw
+    const withPk = pkDue && tail(true).length - tail(false).length <= room - dsw.length
+    const fr = fieldRefresh(quiet, c.local ? -1 : seq, room - dsw.length - (withPk ? tail(true).length - tail(false).length : 0))
+    const end = (ob.length ? ',"o":[' + ob + ']' : '') + core + dsw + fr
     const msg = head + pRows + (end ? tail(withPk).slice(0, -1) + end + '}' : tail(withPk))
     try { c.send(msg); bytesUp += msg.length; if (withPk) pkSent.set(gid, pk) } catch (e) { failN[182]++ }
     if (pkDue && !withPk) {
