@@ -36091,10 +36091,25 @@ function inkTarget(width, height, outlines, displayWidth = width, displayHeight 
           acc += texture2D(aoTex, o0).r * w1 + texture2D(aoTex, o1).r * w2 + texture2D(aoTex, o2).r * w3 + texture2D(aoTex, o3).r * w4;
           return acc / (wsum + w1 + w2 + w3 + w4);
         }
+        float faceRun(vec2 p, vec2 dir, vec3 n) {
+          float s1 = step(0.85, dot(texture2D(normals, p + dir).rgb * 2.0 - 1.0, n));
+          float s2 = s1 * step(0.85, dot(texture2D(normals, p + dir * 2.0).rgb * 2.0 - 1.0, n));
+          float s3 = s2 * step(0.85, dot(texture2D(normals, p + dir * 3.0).rgb * 2.0 - 1.0, n));
+          return 1.0 + s1 + s2 + s3;
+        }
+        float edgeCont(vec2 q, vec2 d, vec3 n, vec3 nextN) {
+          vec3 m0 = texture2D(normals, q - d).rgb * 2.0 - 1.0, a = texture2D(normals, q).rgb * 2.0 - 1.0;
+          vec3 b = texture2D(normals, q + d).rgb * 2.0 - 1.0, m3 = texture2D(normals, q + d * 2.0).rgb * 2.0 - 1.0;
+          return max(step(0.85, dot(a, n)) * step(0.85, dot(b, nextN)),
+                     max(step(0.85, dot(m0, n)) * step(0.85, dot(a, nextN)),
+                         step(0.85, dot(b, n)) * step(0.85, dot(m3, nextN))));
+        }
         float wideFaces(vec2 offset, vec3 n, vec3 nextN, float z) {
           if (z < 12.0) return 1.0;
-          vec3 beyond = texture2D(normals, vUv + offset * 2.0 * texel).rgb * 2.0 - 1.0, behind = texture2D(normals, vUv - offset * texel).rgb * 2.0 - 1.0;
-          return step(0.85, dot(nextN, beyond)) * step(0.85, dot(n, behind));
+          vec2 d = offset * texel, perp = vec2(-d.y, d.x);
+          float w = min(faceRun(vUv, -d, n), faceRun(vUv + d, d, nextN));
+          float s = clamp((w - 1.0) / 3.0, 0.0, 1.0);
+          return s * 0.5 * (edgeCont(vUv + perp, d, n, nextN) + edgeCont(vUv - perp, d, n, nextN));
         }
         float boundary(vec2 offset, vec4 centre, float z, bool forward) {
           vec2 p = vUv + offset * texel;
@@ -36116,7 +36131,7 @@ function inkTarget(width, height, outlines, displayWidth = width, displayHeight 
           float detail = ground > 0.5 && stepHeight < minimumStep ? 0.0 : 1.0;
           if (detail < 0.5) return 0.0;
           if (silhouette > 0.5) return nearEdge > 0.5 ? 3.0 : front > 0.5 ? 1.0 : 2.0;
-          return crease > 0.5 ? forward ? 1.0 : 2.0 : 0.0;
+          return crease > 0.04 ? (forward ? 1.0 : 2.0) + 0.5 * (1.0 - crease) : 0.0;
         }
         void main() {
           vec4 n = texture2D(normals, vUv); float z = distanceAt(vUv);
@@ -36126,9 +36141,8 @@ function inkTarget(width, height, outlines, displayWidth = width, displayHeight 
                             texture2D(normals, vUv - vec2(texel.x, 0.0)).a, texture2D(normals, vUv - vec2(0.0, texel.y)).a);
           if (any(lessThan(abs(marks - vec4(0.25)), vec4(0.1)))) sides = vec4(0.0);
           if (fieldOnly) { gl_FragColor = sides / 3.0; return; }
-          vec4 inside = abs(sides - vec4(2.0));
-          float edge = max(max(inside.x == 1.0 ? 1.0 : 0.0, inside.y == 1.0 ? 1.0 : 0.0),
-                           max(inside.z == 1.0 ? 1.0 : 0.0, inside.w == 1.0 ? 1.0 : 0.0));
+          vec4 mode = floor(sides + 0.01), ink = clamp(vec4(1.0) - 2.0 * (sides - mode), 0.0, 1.0) * step(0.5, mode) * (vec4(1.0) - step(1.5, mode) * step(mode, vec4(2.5)));
+          float edge = max(max(ink.x, ink.y), max(ink.z, ink.w));
           float fogLine = inkFog.z * smoothstep(inkFog.x, inkFog.y, z);
           vec4 sceneColour = texture2D(colour, vUv);
           vec3 shaded = sceneColour.rgb * (1.0 - aoK * aoAt(vUv, z) * smoothstep(0.92, 0.98, sceneColour.a));
@@ -36223,13 +36237,13 @@ function inkTarget(width, height, outlines, displayWidth = width, displayHeight 
         fragmentShader: `uniform sampler2D colour, lines, aoTex; uniform float aoK; uniform vec2 aoTexel, geometrySize, cellPixels; varying vec2 vUv;
           float aoAt(vec2 p) { vec2 h = aoTexel * 0.5; return 0.25 * (texture2D(aoTex, p + h).r + texture2D(aoTex, p - h).r + texture2D(aoTex, p + vec2(h.x, -h.y)).r + texture2D(aoTex, p + vec2(-h.x, h.y)).r); }
           float coverage(float code, float distance) {
-            float mode = floor(code * 3.0 + 0.5);
+            float x = code * 3.0, mode = floor(x + 0.02), s = clamp(1.0 - 2.0 * (x - mode), 0.0, 1.0);
             if (mode < 0.5) return 0.0;
-            float lo = mode >= 2.0 ? -1.0 : 0.0, hi = mode == 2.0 ? 0.0 : 1.0;
-            return clamp(min(distance + 0.5, hi) - max(distance - 0.5, lo), 0.0, 1.0);
+            float lo = mode >= 2.0 ? -1.0 : 0.0, hi = abs(mode - 2.0) < 0.5 ? 0.0 : 1.0;
+            return s * clamp(min(distance + 0.5, hi) - max(distance - 0.5, lo), 0.0, 1.0);
           }
           float lineAt(vec2 q) {
-            vec4 m = floor(texture2D(lines, q) * 3.0 + 0.5), on = step(0.5, m) * (1.0 - step(1.5, m) * step(m, vec4(2.5)));
+            vec4 x = texture2D(lines, q) * 3.0, m = floor(x + 0.02), on = clamp(vec4(1.0) - 2.0 * (x - m), 0.0, 1.0) * step(0.5, m) * (1.0 - step(1.5, m) * step(m, vec4(2.5)));
             return max(max(on.x, on.y), max(on.z, on.w));
           }
           void main() {
