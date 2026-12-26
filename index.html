@@ -18313,7 +18313,21 @@ function faustDecoCathedral(g, lot) {
   g.box(faustBox(x, tip + 2.6, z, 0.2, 0.3, 0.2), D.brass, 0.9)
 }
 let rawRender = null, geoWarmScene = null, geoWarmMat = null, geoWarmMats = null, geoWarmCam = null, geoWarmTarget = null, glSliceHooks = null
-const GEO_WARM = { on: true, meshes: 0, ms: 0 }
+const GEO_WARM = { on: true, meshes: 0, ms: 0 }, geoWarmBufs = new WeakMap()
+function geoWarmDone(g) {
+  if (!g || g.userData.geoWarmReg !== graphics.lost || Object.values(g.morphAttributes || {}).some(m => m?.length)) return false
+  const ep = graphics.lost, tag = b => ep * 1048576 + b.version
+  if (g.index && geoWarmBufs.get(g.index) !== tag(g.index)) return false
+  for (const a of Object.values(g.attributes)) if (a) { const b = a.data || a; if (geoWarmBufs.get(b) !== tag(b)) return false }
+  return true
+}
+function geoWarmMark(g) {
+  if (!g) return
+  const ep = graphics.lost, tag = b => ep * 1048576 + b.version
+  g.userData.geoWarmReg = ep
+  if (g.index) geoWarmBufs.set(g.index, tag(g.index))
+  for (const a of Object.values(g.attributes)) if (a) { const b = a.data || a; geoWarmBufs.set(b, tag(b)) }
+}
 function geoWarmMatFor(g) {
   if (!(renderer?.getContext() instanceof WebGL2RenderingContext)) return geoWarmMat ||= Object.assign(new THREE.MeshBasicMaterial(), { userData: { geoWarm: true } })
   geoWarmMats ||= new Map()
@@ -18386,6 +18400,7 @@ function* geometryWarm(root, only = null, byteHint = 0, rush = false) {
   if (!geoWarmPartMat && !(phase === 'playing' && !startingGame)) geoWarmPartPrime()
   const meshes = only || []; if (!only) root.traverse(o => { if (o.isMesh && !o.isInstancedMesh && o.geometry?.attributes.position) meshes.push(o) })
   for (const o of meshes) {
+    if (!byteHint && geoWarmDone(o.geometry)) continue
     const g = o.geometry, mat = geoWarmMatFor(g)
     let bytes = byteHint || geometryBytes({ traverse: fn => fn(o) })
     if (phase === 'playing' && !startingGame && !landingBusy() && !rush && !byteHint && bytes > GEO_PART_BYTES && geoWarmPartMatGet()) {
@@ -18404,9 +18419,11 @@ function* geometryWarm(root, only = null, byteHint = 0, rush = false) {
     g.setDrawRange(0, Math.min(3, total))
     geoWarmScene.add(proxy)
     renderer.info.autoReset = false; renderer.setRenderTarget(geoWarmTarget)
+    const gh0 = gateHits
     try { rawRender(geoWarmScene, geoWarmCam) } finally {
       geoWarmScene.remove(proxy); g.setDrawRange(drStart, drCount); renderer.setRenderTarget(out); renderer.info.autoReset = reset; Object.assign(r, keep)
     }
+    if (gateHits === gh0 && graphics.state !== 'lost') geoWarmMark(g)
     GEO_WARM.meshes++; GEO_WARM.ms += realNow() - t0
     if (livePace && bytes >= 131072) {
       if (rush) { const fr = pageLife.frames; if (geoWarmFrame !== fr) { geoWarmFrame = fr; geoWarmSpent = 0 }; geoWarmSpent += realNow() - t0; if (geoWarmSpent < Math.min(24, Math.max(2, geoWarmPace() * 0.1))) yield; else yield 'frame' }
@@ -26119,7 +26136,7 @@ function pendAdd(pend, batch) {
 function* pendRoom(pend) { while (pendAdd(pend, [])) yield Promise.race(pend) }
 function* compileObjects(root, cam = camera, target = scene, setup = null, lit = null, preNodes = null, pend = null) {
   if (!root || renderHeadless) return
-  const objects = (preNodes || (yield* sceneNodes(root))).filter(o => o.material)
+  const objects = (preNodes || (yield* sceneNodes(root))).filter(o => o.material && (Array.isArray(o.material) ? o.material.some(m => m && m.visible !== false) : o.material.visible !== false))
   const seen = new Set(), epoch = graphics.lost
   const lights = lit || sceneLights(target)
   const ownWalk = Object.hasOwn(target, 'traverseVisible'), walk = target.traverseVisible
@@ -26173,7 +26190,7 @@ function prepareLanding(seed) {
   worldPreparing = true
   const ownSeed = landingSeed
   worldPreparation = background.run('world', function* () {
-    try { yield* loadLevelSteps(0, { seed: ownSeed }); background.mark('floors'); yield* floorsSteps(); yield* skinWarmSteps('plain'); yield* menuPreUpload(); yield* menuHoldSteps(); landingReady = levelGen ? levelGen.seed + '/' + levelGen.size : '' }
+    try { yield* loadLevelSteps(0, { seed: ownSeed }); background.mark('floors'); yield* floorsSteps(); warmEffectsBuild(); yield* skinWarmSteps('plain'); yield* warmSceneSteps('plain'); yield* geoWarmPrimeSteps(); yield* menuPreUpload(); yield* menuHoldSteps(); landingReady = levelGen ? levelGen.seed + '/' + levelGen.size : '' }
     finally { worldPreparing = false }
   }, { priority: 1 }).then(ok => { if (ok && phase === 'menu') applyLook(); return ok }).catch(e => { frameFailed('world preparation', e); return false })
   return worldPreparation
@@ -36066,6 +36083,14 @@ function dsWarmProbe() {
   }
   dsProbe.add(new THREE.Mesh(new THREE.BoxGeometry(0.1, 0.1, 0.1), new THREE.MeshBasicMaterial({ color: 0x0b0b0d })))
   dsProbe.add(new THREE.Mesh(new THREE.BoxGeometry(0.1, 0.1, 0.1), new THREE.MeshBasicMaterial({ color: 0xffffff, toneMapped: false })))
+  if (typeof econTagMesh === 'function' && typeof ECON !== 'undefined') dsProbe.add(econTagMesh(ECON.price.heal.Medkit))
+  if (typeof solidTex === 'function') {
+    const tx = solidTex()
+    for (const rs of [true, false]) {
+      const pm = new THREE.MeshStandardMaterial({ map: tx, roughnessMap: tx, metalnessMap: tx }), m = new THREE.Mesh(new THREE.BoxGeometry(0.1, 0.1, 0.1), pm)
+      m.castShadow = true; m.receiveShadow = rs; inkPrepare(m); dsProbe.add(m)
+    }
+  }
   if (typeof epSpotWarm === 'function') for (const m of epSpotWarm()) dsProbe.add(m)
   if (typeof faustCivicGlowMesh === 'function' && faustState?.materials) dsProbe.add(faustCivicGlowMesh({ p: [0, 0, 0, 1, 0, 0, 0, 1, 0], c: [1, 1, 1, 1, 1, 1, 1, 1, 1] }))
   if (typeof screenMeshes === 'function') dsProbe.add(screenMeshes([{ x: 0, y: 5, z: 0, w: 2, h: 1, yaw: 0, framed: false, ground: 0 }]))
@@ -36157,7 +36182,8 @@ function warmSetup(name, target, R, normal = false, sky = false) {
       const bInk = name === 'ink' ? 1 : 0
       put(faustState.beamInk, 'value', bInk)
       for (const bm of [faustState.beamMaterial, faustState.beamPoolMaterial]) if (bm) {
-        for (const k of ['blending', 'blendEquation', 'blendSrc', 'blendDst', 'blendSrcAlpha', 'blendDstAlpha']) put(bm, k, bm[k])
+        for (const k of ['blending', 'blendEquation', 'blendSrc', 'blendDst', 'blendSrcAlpha', 'blendDstAlpha', 'forceSinglePass']) put(bm, k, bm[k])
+        bm.forceSinglePass = !bInk
         if (bInk) { bm.blending = THREE.NormalBlending; bm.blendSrcAlpha = null; bm.blendDstAlpha = null } else faustBeamBlend(bm)
       }
     }
@@ -36293,9 +36319,10 @@ function* inkPrepareSteps(nodes, inSky) {
 }
 function* warmSceneSteps(name, roots = null) {
   if (renderHeadless || !renderer || !camera || !scene.fog) return
+  if (!roots) warmEffectsBuild()
   const all = roots || [interiorWarmProbe(), dsWarmProbe(), ringWarmProbe(), scene, faustState?.skyScene, faustState?.skyOccluder, fxWarmed, rigWarmProbe(), ...(periodFleet?.warmRoots || []), ...(boatFleet?.warmRoots || []), ...(weaponKit?.warmRoots || []), chainAssets().warm, ...(mcWarmProbes || []), slBabyWarmProbe || slBabyKit?.pool?.[0]?.o].filter(Boolean), R = realState
   const target = name === 'realistic' ? R?.t?.hdr || null : name === 'ink' ? inkPost?.target || null : null
-  const pend = lookPending?.name === name && !compileSignal.broken && renderer.extensions.has('KHR_parallel_shader_compile') ? [] : null
+  const pend = !compileSignal.broken && renderer.extensions.has('KHR_parallel_shader_compile') ? [] : null
   for (const root of all) {
     if (background.over(2)) yield
     const part = 'warm ' + name + ' ' + (root === scene ? 'scene' : root === faustState?.skyScene ? 'sky' : root.name || 'part')
@@ -36347,6 +36374,7 @@ function* warmSceneSteps(name, roots = null) {
     }
   }
   if (pend?.length) yield Promise.all(pend)
+  if (!roots && smokeFx?.mesh) smokeFx.ready = true
 }
 const FIRST_DRAW = { layer: 31, frameMs: 3 }
 const firstDrawn = Object.assign(new Set(), { tags: new Map() })
@@ -36405,6 +36433,10 @@ function* inkPrepSteps(w, h) {
   if (P.outlines) yield* compileObjects(P.aoScene, P.camera, P.aoScene, into(P.aoTarget))
   if (P.outlines) yield* compileObjects(P.scene, P.camera, P.scene, into(P.field ? P.lineTarget : P.aaTarget))
   if (P.composeScene) yield* compileObjects(P.composeScene, P.camera, P.composeScene, into(null))
+  if (typeof impactTexOf === 'function' && camera) {
+    const ws = wordScene ||= new THREE.Scene(), sp = new THREE.Sprite(new THREE.SpriteMaterial({ ...FX, map: impactTexOf('POW'), fog: false, toneMapped: false, depthTest: false }))
+    inkPrepare(sp); yield* compileObjects(sp, camera, ws, into(null))
+  }
 }
 const realPostTarget = (k, T, tier) =>
   k === 'ao' ? T.aoA : k === 'blur' ? T.aoB : k === 'ssr' ? T.ssrA : k === 'glossy' ? T.ssrB :
@@ -36494,6 +36526,29 @@ function* realPostDrawOnce() {
 }
 const compileTimes = []
 let compileDrawing = false
+function* geoWarmPrimeSteps() {
+  if (!GEO_WARM.on || renderHeadless || !renderer || !rawRender || graphics.state === 'lost' || !(renderer.getContext() instanceof WebGL2RenderingContext) || !renderer.compileAsync) return
+  if (!geoWarmScene) geoWarmScene = new THREE.Scene(); if (!geoWarmCam) geoWarmCam = new THREE.PerspectiveCamera(); if (!geoWarmTarget) geoWarmTarget = new THREE.WebGLRenderTarget(1, 1)
+  scene?.traverse(o => { if (o.isMesh && !o.isInstancedMesh && o.geometry?.attributes.position) geoWarmMatFor(o.geometry) })
+  for (const spec of [[['position', 3], ['normal', 3], ['uv', 2], ['periodFadeRange', 2]], [['position', 3], ['normal', 3], ['color', 3], ['faustGlow', 1], ['realBox', 3], ['realBoxY', 3]], [['position', 3], ['normal', 3], ['color', 3], ['uv', 2], ['realBox', 3], ['realBoxY', 3]]]) {
+    const g = new THREE.BufferGeometry()
+    for (const [k, n] of spec) g.setAttribute(k, new THREE.BufferAttribute(new Float32Array(3 * n), n))
+    geoWarmMatFor(g); g.dispose()
+  }
+  const pend = [], items = [...(geoWarmMats ? geoWarmMats.entries() : [])]
+  if (typeof geoWarmPartMatGet === 'function') { const pm = geoWarmPartMatGet(); if (pm) items.push(['a:4', pm]) }
+  for (const [key, mat] of items) {
+    if (!mat || mat.userData.geoWarmReflected === graphics.lost) continue
+    mat.userData.geoWarmReflected = graphics.lost; mat.userData.geoWarmFresh = false
+    const g = new THREE.BufferGeometry()
+    for (const part of key.split(',')) if (part) { const [k, s] = part.split(':'), n = +s || 3; g.setAttribute(k, new THREE.BufferAttribute(new Float32Array(3 * n), n)) }
+    if (key !== 'a:4' && !g.attributes.position) g.setAttribute('position', new THREE.BufferAttribute(new Float32Array(9), 3))
+    const proxy = new THREE.Mesh(g, mat); proxy.frustumCulled = false
+    const prevRt = renderer.getRenderTarget(); renderer.setRenderTarget(geoWarmTarget)
+    try { pend.push(renderer.compileAsync(proxy, geoWarmCam, geoWarmScene).catch(() => {})) } finally { renderer.setRenderTarget(prevRt); g.dispose() }
+  }
+  if (pend.length) yield Promise.all(pend)
+}
 function* compileStep() {
   if (renderHeadless || !renderer || !camera || !scene.fog) return
   const t0 = realNow(), counts = () => renderer.info.programs.length
@@ -36504,12 +36559,17 @@ function* compileStep() {
   try {
   loadingText(TEXT.loading.compile)
   try { if (!rainState.group) rainBuild(); if (rainState.group.parent !== scene) scene.add(rainState.group); rainState.group.visible = false } catch (e) { frameFailed('rain warm', e) }
-  background.mark('compile plain'); yield* skinWarmSteps('plain')
-  if (activeLook && activeLook !== 'plain') { next(LOOKS[activeLook]?.label || activeLook); background.mark('compile ' + activeLook); yield* skinWarmSteps(activeLook) }
+  warmEffectsBuild()
+  background.mark('compile plain'); yield* skinWarmSteps('plain'); yield* warmSceneSteps('plain')
+  if (activeLook && activeLook !== 'plain') { next(LOOKS[activeLook]?.label || activeLook); background.mark('compile ' + activeLook); yield* skinWarmSteps(activeLook); yield* warmSceneSteps(activeLook) }
+  yield* geoWarmPrimeSteps()
   yield* menuPreUpload()
   next('first frame'); background.mark('compile draw')
   compileDrawing = true
   try { if (!serving && (isHost ? players.has(0) : !!predicted)) draw(0, now()); renderer.render(scene, camera) } catch (e) { frameFailed('compile draw', e) } finally { compileDrawing = false }
+  if (!compileSignal.broken) for (let w = 0; w < 60 && renderer.info.programs.some(p => p?.program && !readyPrograms.has(p) && !p.isReady()); w++) yield 'frame'
+  reflectDrain()
+  { const prevCheck = renderer.debug.checkShaderErrors; renderer.debug.checkShaderErrors = false; try { for (const p of renderer.info.programs) if (p?.program && !readyPrograms.has(p) && (compileSignal.broken || p.isReady())) { readyPrograms.add(p); p.getUniforms(); p.getAttributes() } } finally { renderer.debug.checkShaderErrors = prevCheck } }
   yield 'frame'
   next('done')
   } finally { clearInterval(ticker) }
@@ -36528,7 +36588,7 @@ function lookVisibleRoots() {
   const vis = []
   scene.traverseVisible(o => { if (o !== scene && o.material) vis.push(o) })
   const pools = [pickPool, tracerPool, boxPool, orbPool, flamePool, slashPool, whipPool, ringPool, wordPool, struckPool, effectPool, glowPool].flat().filter(o => o?.isObject3D)
-  return [{ name: 'visible', userData: {}, children: vis }, { name: 'fx pools', userData: {}, children: pools }, fxWarmed, faustState?.skyScene, faustState?.skyOccluder, interiorWarmProbe(), rigWarmProbe(), ...(periodFleet?.warmRoots || []), ...(boatFleet?.warmRoots || []), ...(weaponKit?.warmRoots || []), chainAssets().warm, ...(mcWarmProbes || []), slBabyWarmProbe || slBabyKit?.pool?.[0]?.o, slKit?.root].filter(Boolean)
+  return [{ name: 'visible', userData: {}, children: vis }, { name: 'fx pools', userData: {}, children: pools }, fxWarmed, faustState?.skyScene, faustState?.skyOccluder, interiorWarmProbe(), dsWarmProbe(), ringWarmProbe(), rigWarmProbe(), ...(periodFleet?.warmRoots || []), ...(boatFleet?.warmRoots || []), ...(weaponKit?.warmRoots || []), chainAssets().warm, ...(mcWarmProbes || []), slBabyWarmProbe || slBabyKit?.pool?.[0]?.o, slKit?.root].filter(Boolean)
 }
 function lookRestStart(name) {
   background.run('look-rest:' + name, function* () {
@@ -36563,6 +36623,9 @@ function requestLook(name) {
       yield* warmSceneSteps(name, lookVisibleRoots())
       yield* lookFirstDrawSteps(name)
       if (lookPending !== pending || lookKey(name) !== key) return
+      if (!compileSignal.broken) for (let w = 0; w < 60 && renderer.info.programs.some(p => p?.program && !readyPrograms.has(p) && !p.isReady()); w++) yield 'frame'
+      reflectDrain()
+      { const prevCheck = renderer.debug.checkShaderErrors; renderer.debug.checkShaderErrors = false; try { for (const p of renderer.info.programs) if (p?.program && !readyPrograms.has(p) && (compileSignal.broken || p.isReady())) { readyPrograms.add(p); p.getUniforms(); p.getAttributes() } } finally { renderer.debug.checkShaderErrors = prevCheck } }
       const previous = activeLook
       activeLook = name; inkUniforms.inkEnabled.value = name === 'ink'
       lookPreparedKey = key; lookPending = null; success = true; lookBooted = true
@@ -39188,8 +39251,15 @@ function* realExtraWarm(R, hdrTarget) {
   mats.push(pCrown)
   R.swaps.set(pCrown, realOwn(R, realCrownMaterial(pCrown, R), { geometry: tri }, false))
   addMesh(tri, pCrown, true, true)
+  const skyGrp = new THREE.Group(); skyGrp.name = 'real sky extra'; skyGrp.userData.skyWarm = true
+  if (typeof airCabinSky === 'function') { const cm = new THREE.Mesh(tri, airCabinSky()); cm.castShadow = true; skyGrp.add(cm) }
+  if (typeof airMaterial === 'function') {
+    const zg = airMaterial(new THREE.MeshStandardMaterial({ color: 0x8aa2b2, roughness: 0.2, metalness: 0.1, transparent: true, opacity: 0.45, side: THREE.DoubleSide }))
+    zg.name = 'zep_glass'; mats.push(zg)
+    const zm = new THREE.Mesh(tri, zg); zm.castShadow = zm.receiveShadow = true; skyGrp.add(zm)
+  }
   try {
-    yield* warmSceneSteps('realistic', [grp])
+    yield* warmSceneSteps('realistic', faustState?.skyScene ? [grp, skyGrp] : [grp])
   } finally {
     for (const c of grp.children) if (c.isInstancedMesh) c.dispose()
     for (const g of geos) g.dispose()
@@ -40115,7 +40185,32 @@ function* quietFrames() {
     requestAnimationFrame(tick)
   })
 }
-let readyPrograms = new WeakSet()
+let readyPrograms = new WeakSet(), reflectTimer = 0
+const reflectQueue = []
+function reflectDrain() {
+  if (reflectTimer) { clearTimeout(reflectTimer); reflectTimer = 0 }
+  if (!reflectQueue.length || !renderer) return
+  const gl = renderer.getContext(), lost = gl.isContextLost(), prevCheck = renderer.debug.checkShaderErrors
+  renderer.debug.checkShaderErrors = false
+  const batch = reflectQueue.splice(0)
+  try {
+    for (const [list, done, fail, ep] of batch) {
+      if (lost || ep !== graphics.lost) { list.length = 0; done(); continue }
+      try {
+        while (list.length) {
+          const prog = list.shift()
+          if (prog?.program) {
+            const r0 = realNow()
+            prog.getUniforms(); prog.getAttributes()
+            const ms = realNow() - r0
+            if (ms >= 50) background.noteProgram('reflect ' + (prog.name || String(prog.cacheKey).split(',')[0] || '?') + ' ' + Math.round(ms) + ' ms')
+          }
+        }
+        done()
+      } catch (e) { if (gl.isContextLost()) done(); else fail(e) }
+    }
+  } finally { renderer.debug.checkShaderErrors = prevCheck }
+}
 function compileForContext(root, cam, target) {
   const epoch = graphics.lost, gl = renderer.getContext()
   if (compileSignal.epoch !== epoch) { Object.assign(compileSignal, { epoch, seen: false, broken: false }); readyPrograms = new WeakSet() }
@@ -40129,13 +40224,18 @@ function compileForContext(root, cam, target) {
   if (!pending.length) { const p = Promise.resolve(root); p.ready = true; return p }
   return new Promise((resolve, reject) => {
     const t0 = realNow(), count = pending.length, toReflect = []
+    const queueInPlay = () => {
+      reflectQueue.push([toReflect, () => resolve(root), reject, epoch])
+      if (!reflectTimer) reflectTimer = setTimeout(reflectDrain, 120)
+    }
     const nextReflect = () => {
-      if (typeof document !== 'undefined' && !document.hidden && phase === 'playing' && !startingGame) requestAnimationFrame(() => setTimeout(reflectStep, 0))
+      if (typeof document !== 'undefined' && !document.hidden && phase === 'playing' && !startingGame && !renderHeadless) queueInPlay()
       else setTimeout(reflectStep, 16)
     }
     const reflectStep = () => {
       if (epoch !== graphics.lost || gl.isContextLost()) { resolve(root); return }
       const playing = phase === 'playing' && !startingGame
+      if (playing && !renderHeadless && typeof document !== 'undefined' && !document.hidden) { queueInPlay(); return }
       const rt0 = realNow(), prevCheck = renderer.debug.checkShaderErrors
       renderer.debug.checkShaderErrors = false
       try {
@@ -48349,10 +48449,11 @@ function boomWarm() {
     effectPool.push(m); tracerGroup.add(m)
   }
 }
-function warmEffects() {
-  if (renderHeadless || !camera || !scene.fog || !renderer.compileAsync) return
+function warmEffectsBuild() {
+  if (renderHeadless || !camera || !scene?.fog || !renderer?.compileAsync) return false
   fxWarmed ||= new THREE.Group().add(fxRibbon(3, [0, 1, 2], { blending: THREE.AdditiveBlending }),
     fxRibbon(3, [0, 1, 2], { fog: false, blending: THREE.AdditiveBlending }), fxSolid(new THREE.PlaneGeometry()), struckMesh(), inkOrbMake(),
+    new THREE.Mesh(glowPlane ||= new THREE.PlaneGeometry(1, 1), new THREE.MeshBasicMaterial({ ...FX, ...GLOW() })),
     ...effectTypes.map(k => effectBatch(k, new THREE.PlaneGeometry(), 1)), ...WHEEL_PARTS.map(w => wheelPart(w, 1)), snowOf(1),
     ...Object.values(EFFECT_LOOKS).map(L => lookMesh(L, 1)), fxBare(tornadoEdge()), fxBare(craterLook()), craterSoot([0, 0, 0, 1, 0, 0, 0, 0, 1], [{ x: 0, z: 0, r: 1 }]),
     new THREE.Mesh(scarDummyGeo(), scarMaterial()),
@@ -48362,6 +48463,11 @@ function warmEffects() {
   boomWarm()
   if (!debrisFx.meshes && tracerGroup) { debrisInit(); fxWarmed.add(...debrisFx.stands) }
   if (!smokeFx.mesh && tracerGroup) { const mat = smokeMaterial(); smokeFx.mesh = smokeMesh(mat, SMOKE_CAP); smokeFx.mesh.visible = false; tracerGroup.add(smokeFx.mesh); smokeFx.stand = smokeMesh(mat, 1); fxWarmed.add(smokeFx.stand) }
+  return true
+}
+function warmEffects() {
+  if (!warmEffectsBuild()) return
+  if (startingGame || landingBusy()) return Promise.resolve()
   return background.run('effects', function* () { yield* warmSceneSteps(activeLook || 'plain', [fxWarmed]) }, { gpu: true }).then(v => { if (smokeFx.mesh) smokeFx.ready = true; return v }).catch(e => frameFailed('effect preparation', e))
 }
 function batchEffects() {
@@ -54012,6 +54118,7 @@ function startHost() {
   startingGame = true; document.body.classList.add('starting'); loadingText(TEXT.loading.build)
   isHost = true; myId = 0; phase = 'connecting'
   roomCodeStr = serveCode || roomCode(); roomOpen = false; scarsLater = false; if (!scarMesh) prepareScars()
+  if (lookPending?.name === 'plain' && settings.look === 'plain') { background.cancel('look'); lookPending = null }
   if (worldPreparing && landingSeed !== citySeed) { background.cancel('world'); worldPreparing = false; landingReady = ''; worldPreparation = Promise.resolve(false) }
   background.run('host-start', function* () {
     yield worldPreparation
@@ -58356,6 +58463,7 @@ function goreRaggedMat() {
   if (goreCapMat) return goreCapMat
   const m = goreCapMat = new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.3, metalness: 0, emissive: 0x0a0102, side: THREE.DoubleSide })
   m.name = 'gore-stump'; m.onBeforeCompile = shader => faustLampHook(shader, 'pbr'); m.customProgramCacheKey = () => 'gore-stump-1'
+  ghostMaterial(m)
   return m
 }
 onHostAfter(() => { if (!goreHook && GAME.streetLife?.on) goreHook = GAME.streetLife.on('death', goreStreetDeath) })
@@ -74087,13 +74195,12 @@ function heatCamLoad() {
       })
       sets.set(r.name, S)
     }
-    ;(slKit?.root || scene).add(root)
     inkPrepare(root)
     const kit = { root, sets }
-    if (!renderer?.compileAsync) { heatCamKit = kit; return }
+    if (!renderer?.compileAsync) { ;(slKit?.root || scene).add(root); heatCamKit = kit; return }
     for (const S of sets.values()) for (const p of S.parts) { p.m.setMatrixAt(0, heatCamO.makeTranslation(0, -1000, 0).multiply(p.local)); p.m.count = 1 }
     return background.run('cctv-warm', function* () { yield* uploadTextures(root); yield* warmSceneSteps(activeLook || 'plain', [root]) }, { gpu: true, priority: 1 })
-      .catch(() => {}).then(() => { for (const S of sets.values()) for (const p of S.parts) p.m.count = 0; heatCamKit = kit })
+      .catch(() => {}).then(() => { for (const S of sets.values()) for (const p of S.parts) p.m.count = 0; ;(slKit?.root || scene).add(root); heatCamKit = kit })
   }).catch(e => { heatCamJob = 'failed'; console.warn('cctv: the cameras did not load:', e && e.message) })
 }
 function heatCamsFrame() {
@@ -77534,8 +77641,9 @@ function* airWarmSteps(kit) {
     if (!target) continue
     const probe = new THREE.Group(); probe.add(kit.clone(), airLights())
     probe.traverse(n => { n.visible = true; n.frustumCulled = false })
-    inkPrepare(probe)
-    yield* compileObjects(probe, cam, target, warmSetup(name, out, R))
+    const isSky = target === faustState?.skyScene
+    inkPrepare(probe, isSky)
+    yield* compileObjects(probe, cam, target, warmSetup(name, out, R, false, isSky))
   }
 }
 const airStands = {}
@@ -80952,7 +81060,7 @@ function railBuild() {
   S.view = { group, mat, glass, hallGlass, parts: {}, sets: [], trains: {}, regions: [], flick: [], fallback: { track: [] }, at: null, ready: { track: false, cars: false, station: false }, owned: [mat, glass, hallGlass], builtStations: new Set(), urgent: () => true }
   background.run('monorail', function* () {
     { const probe = new THREE.Group(), pg = railGeo(); pg.set(0x808080, 0, 0.8); pg.box(0, 0, 0, 0.5, 0.5, 0.5); const box = pg.geometry()
-      for (const m of [mat, glass, hallGlass]) { const o = new THREE.Mesh(box, m); o.castShadow = o.receiveShadow = true; probe.add(o) }
+      for (const m of [mat, glass, hallGlass]) { const o = new THREE.Mesh(box, m), im = new THREE.InstancedMesh(box, m, 1); o.castShadow = o.receiveShadow = im.castShadow = im.receiveShadow = true; probe.add(o, im) }
       background.mark('warm'); yield* railWarm([probe]); box.dispose() }
     yield* railBuildPlain(S)
     for (const which of ['track', 'cars', 'station']) { yield* railLoad(S, which); yield 'frame' }
@@ -82229,6 +82337,7 @@ function frameBody() {
   dt = Math.min(0.25, (dt || 0) + idleDt); idleDt = 0
   background.sec('sim')
   msSim = msSim * 0.9 + (now() - _s0) * 0.1
+  if (reflectQueue.length) try { reflectDrain() } catch (e) { frameFailed('reflect', e) }
   drawT0 = now()
   try { if (phase === 'menu' && !startingGame) menuView(); if (!startingGame && !landingBusy()) draw(dt, t) } catch (e) { frameFailed('draw', e) }
   if (startLog && phase === 'playing' && startLog.frames.length < 30) {
