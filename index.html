@@ -44803,6 +44803,14 @@ function lensFade(o) {
   if (want >= 1 && e.v > 1 - lensView.snap) { lensView.ease.delete(o.id); return 1 }
   return e.v
 }
+const LENS_HIDE = { k: 4.5, min: 0.4, max: 1.3 }
+function lensBoxHide(cam, px, py, pz, qx, qy, qz, qw, hx, hy, hz, max = LENS_HIDE.max) {
+  const lim = Math.min(clamp(LENS_HIDE.k * 2 * Math.min(hx, hy, hz), LENS_HIDE.min, LENS_HIDE.max), max), dx = cam.x - px, dy = cam.y - py, dz = cam.z - pz, r = Math.hypot(hx, hy, hz) + lim
+  if (dx * dx + dy * dy + dz * dz > r * r) return false
+  const ux = -qx, uy = -qy, uz = -qz, tx = 2 * (uy * dz - uz * dy), ty = 2 * (uz * dx - ux * dz), tz = 2 * (ux * dy - uy * dx)
+  const ex = Math.max(0, Math.abs(dx + qw * tx + uy * tz - uz * ty) - hx), ey = Math.max(0, Math.abs(dy + qw * ty + uz * tx - ux * tz) - hy), ez = Math.max(0, Math.abs(dz + qw * tz + ux * ty - uy * tx) - hz)
+  return ex * ex + ey * ey + ez * ez < lim * lim
+}
 function lensSegD(r, tx, ty, tz, o, hh) {
   const dx = tx - r.x, dy = ty - r.y, dz = tz - r.z, L2 = dx * dx + dy * dy + dz * dz
   if (L2 < 1e-4) return Infinity
@@ -44842,7 +44850,7 @@ function drawObjects(list, wheelsAt = () => null, byId = null) {
   const selfC = selfChar(), mineId = selfC && (seatOf(selfC)?.[0]?.id ?? selfC.ride?.[0])
   for (const key of objOf.keys()) if (!objListedSet.has(key)) { objOf.delete(key); periodStates.delete(key) }
   for (const v of objOf.values()) objHeldSet.add(v)
-  const camPos = camera?.position, F = periodFleet
+  const camPos = camera?.position, F = periodFleet, lensMax = camPos && selfC ? Math.min(LENS_HIDE.max, Math.hypot(selfC.x - camPos.x, selfC.y - camPos.y, selfC.z - camPos.z) * 0.65) : LENS_HIDE.max
   for (let li = 0; li < list.length; li++) { const o = list[li]; try {
     const K = OBJECTS[o.k]
     if (K && K.shape === 'hull') {
@@ -44911,6 +44919,7 @@ function drawObjects(list, wheelsAt = () => null, byId = null) {
     if (K && K.limb && (limbViewFrame(o, K, objLimbSeen) || K.limb.bare)) continue
     if (!(objCounts[o.k] < OBJ_MAX)) continue
     if (!objMesh[o.k]) objGroup.add(objMesh[o.k] = objLook(OBJECTS[o.k]))
+    if (camPos && K?.half && (o.heldBy ?? objHeld.get(o.id)) !== myId && lensBoxHide(camPos, o.x, o.y, o.z, o.q[0], o.q[1], o.q[2], o.q[3], K.half[0], K.half[1], K.half[2], lensMax)) continue
     objMesh[o.k].setMatrixAt(objCounts[o.k]++, T[0].compose(T[1].set(o.x, o.y, o.z), T[2].set(...o.q), T[3]))
   } catch (e) { drawFault('object ' + o.k, e) } }
   drawSafe('limbs', () => { limbViewsEnd(objLimbSeen); coverMarks(list) })
@@ -67648,9 +67657,10 @@ function dsFallenStep() {
     for (const [chunk, ch] of st.chunks) if (Math.abs(Math.floor(chunk / F.S) - ci) <= DS_FALLEN.cells && Math.abs(chunk % F.S - cj) <= DS_FALLEN.cells)
       for (const r of ch.recs.values()) if (r.kind === DS_KIND.post && K.list.length * 3 < DS_FALLEN.cap) K.list.push(r)
   }
-  if (!K.list.length) { K.mesh.count = 0; return }
-  const T = drawNow()
-  if (!dirty && K.settled) {
+  if (!K.list.length) { K.mesh.count = 0; K.hid = false; return }
+  const T = drawNow(), sc = selfChar(), lensMax = sc ? Math.min(LENS_HIDE.max, Math.hypot(sc.x - camera.position.x, sc.y - camera.position.y, sc.z - camera.position.z) * 0.65) : LENS_HIDE.max
+  const wasSettled = K.settled
+  if (!dirty && wasSettled && !K.hid && !K.list.some(r => Math.abs(camera.position.x - r.p.foot[0]) < 12 && Math.abs(camera.position.z - r.p.foot[1]) < 12)) {
     let same = true
     for (let i = 0; i < K.list.length; i++) {
       const r = K.list[i], age = Number.isFinite(r.t) ? Math.max(0, (T - r.t) / 1000) : 99
@@ -67658,7 +67668,7 @@ function dsFallenStep() {
     }
     if (same) return
   }
-  let n = 0
+  let n = 0, hid = false, cutFlip = false
   for (const r of K.list) {
     const P = r.p, w = (r.info >> 3 & 63) / 64 * 2 * Math.PI, fx = Math.cos(w), fz = Math.sin(w)
     if (P.arm[0] || P.arm[1]) { const c1 = [-fz, fx], k = P.arm[0] * c1[0] + P.arm[1] * c1[1] >= 0 ? 1 : -1
@@ -67667,17 +67677,22 @@ function dsFallenStep() {
     K.q.setFromAxisAngle(K.a.set(fz, 0, -fx), phi).multiply(K.qy)
     const lift = 0.12 * phi / (Math.PI / 2)
     const cut = age >= DS_FALLEN.fallS && dsPieceCut(r)
+    if (!!cut !== !!r._fcut) cutFlip = true
     r._fcut = !!cut
     for (const [B, hex0] of cut ? P.cutParts ||= [[{ ...P.parts[0][0], cy: 3, ey: 3 }, P.parts[0][1]]] : P.parts) {
       const hex = hex0 === 0x252d37 ? 0x56606a : hex0
       K.v.set(B.cx - P.foot[0], B.cy, B.cz - P.foot[1]).applyQuaternion(K.q)
       K.v.x += P.foot[0]; K.v.y += lift; K.v.z += P.foot[1]
-      K.m.compose(K.v, K.q, K.s.set(B.ex * 2, B.ey * 2, B.ez * 2)); K.mesh.setMatrixAt(n, K.m)
+      const near = lensBoxHide(camera.position, K.v.x, K.v.y, K.v.z, K.q.x, K.q.y, K.q.z, K.q.w, B.ex, B.ey, B.ez, lensMax)
+      if (near) hid = true
+      K.m.compose(K.v, K.q, near ? K.s.set(0, 0, 0) : K.s.set(B.ex * 2, B.ey * 2, B.ez * 2)); K.mesh.setMatrixAt(n, K.m)
       K.mesh.setColorAt(n, hex === 0xd6d0b2 ? DS_LAMP_DARK : K.col.setHex(hex)); n++
     }
   }
   K.settled = K.list.every(r => (Number.isFinite(r.t) ? Math.max(0, (T - r.t) / 1000) : 99) >= DS_FALLEN.fallS)
-  K.mesh.count = n; K.mesh.instanceMatrix.needsUpdate = true; K.mesh.instanceColor.needsUpdate = true
+  const upload = dirty || !wasSettled || !K.settled || cutFlip || hid || K.hid
+  K.hid = hid
+  K.mesh.count = n; if (upload) { K.mesh.instanceMatrix.needsUpdate = true; K.mesh.instanceColor.needsUpdate = true }
 }
 
 function dsFrame(t, dt) {
