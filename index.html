@@ -10648,7 +10648,7 @@ function faustRoadsFrame() {
       const g = yield* faustRoadCellLook(plan, k)
       try {
       const rm = new THREE.Mesh(g, faustSurfaceMaterial(F, 'body')); rm.receiveShadow = true
-      if (GEO_WARM.on && !renderHeadless && rawRender) yield* geometryWarm(rm, [rm])
+      if (GEO_WARM.on && !renderHeadless && rawRender) yield* geometryWarm(rm, [rm], 0, false, dist(k) < 60)
       else { const bytes = geometryBytes(rm); while (!background.uploadSlot(bytes)) yield 'frame' }
       v.mesh = rm; worldGroup.add(rm); still(rm)
       } finally { if (!v.mesh) g.dispose() }
@@ -11300,7 +11300,7 @@ function faustChanFrame() {
       const wm = new THREE.Mesh(wg, F.materials.stone); wm.receiveShadow = true
       wm.userData.water = { id: ch.id, kind: ch.kind === 'river' ? 'river' : 'channel', level: ch.kind === 'river' ? FAUST_WATER.river.level : FAUST_CHAN.ground - FAUST_CHAN.depth - FAUST_CHAN.gutter[2] + FAUST_CHAN.water }
       FAUST_WATER.dress?.(wm, wm.userData.water)
-      if (GEO_WARM.on && !renderHeadless && rawRender && !nearFoot) { yield* geometryWarm(cm, [cm]); yield* geometryWarm(wm, [wm]) }
+      if (GEO_WARM.on && !renderHeadless && rawRender) { yield* geometryWarm(cm, [cm], 0, false, chanNear() < 96); yield* geometryWarm(wm, [wm], 0, false, chanNear() < 96) }
       faustChanWaterPlace(wm, ch, GAME.faustland.channels.water.level)
       v.mesh = cm; v.water = wm; worldGroup.add(cm); still(cm); worldGroup.add(wm); still(wm)
     }, { priority: () => { const d = chanNear(); return d < 96 ? 2.4 : d < 350 ? 1.35 : d < 600 ? 0.7 : -0.1 }, near: chanNear, cell: 96, stream: true, valid: () => faustState === F && F.chanLooks === V && V.get(key) === v }).catch(e => frameFailed('channels', e))
@@ -12347,13 +12347,13 @@ function faustWaterFrame() {
       const g = yield* faustWaterCellLook(F.seed, F.S, i, j)
       const wm = new THREE.Mesh(g, faustSurfaceMaterial(F, 'body')); wm.receiveShadow = true
       const cp0 = camera?.position, nearFoot = !!(cp0 && Math.hypot(Math.max(i * 96 - cp0.x, 0, cp0.x - i * 96 - 96), Math.max(j * 96 - cp0.z, 0, cp0.z - j * 96 - 96)) < 350)
-      if (GEO_WARM.on && !renderHeadless && rawRender && !nearFoot) yield* geometryWarm(wm, [wm])
+      if (GEO_WARM.on && !renderHeadless && rawRender) yield* geometryWarm(wm, [wm], 0, false, nearFoot)
       v.mesh = wm; worldGroup.add(wm); still(wm)
       const surf = []; v.rise = []
       for (const sf of faustWaterSurface(F.seed, F.S, i, j)) {
         const m = new THREE.Mesh(sf.geo, F.materials.stone); m.receiveShadow = true; m.userData.water = sf.info
         FAUST_WATER.dress?.(m, sf.info)
-        if (GEO_WARM.on && !renderHeadless && rawRender && !nearFoot) yield* geometryWarm(m, [m])
+        if (GEO_WARM.on && !renderHeadless && rawRender) yield* geometryWarm(m, [m], 0, false, nearFoot)
         worldGroup.add(m); surf.push(m); if (sf.rim) { v.rise.push([m, sf.rim]); m.position.y = faustWaterRise(sf.rim) } else still(m)
       }
       v.surf = surf
@@ -14322,21 +14322,42 @@ function faustRingsFrame() {
         mesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage)
         mesh.instanceColor = new THREE.InstancedBufferAttribute(new Float32Array(cap * 3), 3); mesh.instanceColor.setUsage(THREE.DynamicDrawUsage)
         mesh.castShadow = false; mesh.receiveShadow = k === 'flat'; mesh.userData.faustRings = k
-        worldGroup.add(mesh); still(mesh); fresh = true
+        fresh = true
       }
-      mesh.material = ghost; mesh.visible = true; mesh.frustumCulled = false; mesh.count = P.n
+      const canBgWarm = GEO_WARM.on && !renderHeadless && !!rawRender
+      mesh.material = ghost; mesh.visible = !canBgWarm; mesh.frustumCulled = false; mesh.count = P.n
       const M = mesh.instanceMatrix, Q = mesh.instanceColor, LA = mesh.userData.ownGeometry ? mesh.geometry.attributes.faustLayer : null
       if (fresh) {
         M.array.set(P.m.subarray(0, P.n * 16)); Q.array.set(P.c.subarray(0, P.n * 3)); M.needsUpdate = true; Q.needsUpdate = true
         if (LA) { LA.array.set(P.l.subarray(0, P.n)); LA.needsUpdate = true }
-        for (let t = 0; t < 30 && !background.uploadSlot(M.array.byteLength + Q.array.byteLength + (LA ? LA.array.byteLength : 0)); t++) yield 'frame'
-        yield 'frame'
+        if (canBgWarm) {
+          geoWarmScene ||= new THREE.Scene(); geoWarmCam ||= new THREE.PerspectiveCamera(); geoWarmTarget ||= new THREE.WebGLRenderTarget(1, 1)
+          const gBytes = geometryBytes({ traverse: fn => fn({ geometry: mesh.geometry }) })
+          for (let t = 0; t < 180 && (!background.gate.open || !background.uploadSlot(gBytes)); t++) yield 'frame'
+          if (graphics.state !== 'lost' && !renderer.getContext().isContextLost()) { const gp = new THREE.Mesh(mesh.geometry, ghost); gp.frustumCulled = false; geoWarmDraw(gp) }
+          yield 'frame'
+          for (let t = 0; t < 180 && (!background.gate.open || !background.uploadSlot(M.array.byteLength)); t++) yield 'frame'
+          if (graphics.state !== 'lost' && !renderer.getContext().isContextLost()) { mesh.instanceColor = null; mesh.visible = true; try { geoWarmDraw(mesh) } finally { mesh.instanceColor = Q; mesh.visible = false } }
+          yield 'frame'
+          for (let t = 0; t < 180 && (!background.gate.open || !background.uploadSlot(Q.array.byteLength)); t++) yield 'frame'
+          if (graphics.state !== 'lost' && !renderer.getContext().isContextLost()) { mesh.visible = true; try { geoWarmDraw(mesh) } finally { mesh.visible = false } }
+          worldGroup.add(mesh); still(mesh)
+          yield 'frame'
+        } else {
+          worldGroup.add(mesh); still(mesh)
+          for (let t = 0; t < 30 && !background.uploadSlot(M.array.byteLength + Q.array.byteLength + (LA ? LA.array.byteLength : 0)); t++) yield 'frame'
+          yield 'frame'
+        }
       } else for (let a = 0; a < P.n; a += CH) {
         const z = Math.min(P.n, a + CH)
         M.array.set(P.m.subarray(a * 16, z * 16), a * 16); Q.array.set(P.c.subarray(a * 3, z * 3), a * 3)
         M.addUpdateRange(a * 16, (z - a) * 16); Q.addUpdateRange(a * 3, (z - a) * 3); M.needsUpdate = true; Q.needsUpdate = true
         if (LA) { LA.array.set(P.l.subarray(a, z), a); LA.addUpdateRange(a, z - a); LA.needsUpdate = true }
-        for (let t = 0; t < 30 && !background.uploadSlot((z - a) * 80); t++) yield 'frame'
+        for (let t = 0; t < (canBgWarm ? 180 : 30) && ((canBgWarm && !background.gate.open) || !background.uploadSlot((z - a) * 80)); t++) yield 'frame'
+        if (canBgWarm && graphics.state !== 'lost' && !renderer.getContext().isContextLost()) {
+          geoWarmScene ||= new THREE.Scene(); geoWarmCam ||= new THREE.PerspectiveCamera(); geoWarmTarget ||= new THREE.WebGLRenderTarget(1, 1)
+          const up = new THREE.InstancedMesh(mesh.geometry, ghost, P.n); up.instanceMatrix = M; up.instanceColor = Q; up.frustumCulled = false; up.userData.faustRings = k; geoWarmDraw(up)
+        }
         yield 'frame'
       }
       mesh.boundingSphere = sphere
@@ -18368,6 +18389,7 @@ function geoWarmPartPrime() {
   try { geoWarmDraw(mesh); m.userData.geoWarmFresh = false } finally { g.dispose() }
 }
 function* geometryWarmParts(g) {
+  const fast = !!arguments[1]
   const mat = geoWarmPartMatGet(), part = new THREE.BufferGeometry(), mesh = new THREE.Mesh(part, mat), seen = new Set()
   mesh.frustumCulled = false
   const pieces = Object.values(g.attributes).filter(a => a && a.itemSize <= 4 && a.gpuType !== THREE.IntType && !(a.array instanceof Int32Array || a.array instanceof Uint32Array)).map(a => [a, null])
@@ -18375,26 +18397,37 @@ function* geometryWarmParts(g) {
   if (!pieces.length) return false
   const covered = Object.values(g.attributes).every(a => !a || pieces.some(p => p[0] === a)) && (!g.index || !!g.attributes.position) && !Object.values(g.morphAttributes || {}).some(m => m?.length)
   try {
-    if (mat.userData.geoWarmFresh) { mat.userData.geoWarmFresh = false; if (renderer.compileAsync) { part.setAttribute('a', pieces[0][0]); try { yield renderer.compileAsync(mesh, geoWarmCam, geoWarmScene).catch(() => {}) } finally { part.deleteAttribute('a') } } }
+    if (mat.userData.geoWarmFresh) {
+      mat.userData.geoWarmFresh = false
+      if (renderer.compileAsync) {
+        const prevRt = renderer.getRenderTarget(); renderer.setRenderTarget(geoWarmTarget); part.setAttribute('a', pieces[0][0])
+        let p; try { p = renderer.compileAsync(mesh, geoWarmCam, geoWarmScene).catch(() => {}) } finally { renderer.setRenderTarget(prevRt) }
+        try { yield p } finally { part.deleteAttribute('a') }
+      }
+    }
+    let batchBytes = 0
     for (const [a, index] of pieces) {
       const buf = index || a.data || a, bytes = seen.has(buf) ? 0 : buf.array?.byteLength || 0
       seen.add(buf)
       if (!bytes) continue
+      if (fast && batchBytes && batchBytes + bytes > 655360) { batchBytes = 0; yield 'frame' }
       try {
-        for (let t = 0; t < 180 && (!background.gate.open || !background.uploadSlot(bytes)); t++) yield 'frame'
+        for (let t = 0; t < (fast ? 30 : 180) && ((!fast && !background.gate.open) || !background.uploadSlot(bytes)); t++) { batchBytes = 0; yield 'frame' }
         if (graphics.state === 'lost' || renderer.getContext().isContextLost()) return false
         part.setAttribute('a', a); if (index) part.setIndex(index)
         part.setDrawRange(0, 3); geoWarmDraw(mesh)
       } finally { part.deleteAttribute('a'); part.setIndex(null) }
-      yield 'frame'
+      if (fast && bytes <= 655360) batchBytes += bytes
+      else { batchBytes = 0; yield 'frame' }
     }
+    if (fast && batchBytes) yield 'frame'
     return covered
   } finally { part.dispose() }
 }
 let geoRushFrame = -1, geoRushKB = 0
 const geoRushSlot = bytes => { const fr = pageLife.frames, kb = bytes / 1024; if (geoRushFrame !== fr) { geoRushFrame = fr; geoRushKB = 0 } if (geoRushKB && geoRushKB + kb > 8192) return false; geoRushKB += kb; return true }
 const geoWarmPace = () => { const f = background.frames(5); return f.length > 1 ? (f[f.length - 1].t - f[0].t) / (f.length - 1) : 0 }
-function* geometryWarm(root, only = null, byteHint = 0, rush = false) {
+function* geometryWarm(root, only = null, byteHint = 0, rush = false, partFast = false) {
   if (!GEO_WARM.on || renderHeadless || !renderer || !rawRender || graphics.state === 'lost') return
   geoWarmScene ||= new THREE.Scene(); geoWarmCam ||= new THREE.PerspectiveCamera(); geoWarmTarget ||= new THREE.WebGLRenderTarget(1, 1)
   if (!geoWarmPartMat && !(phase === 'playing' && !startingGame)) geoWarmPartPrime()
@@ -18403,8 +18436,8 @@ function* geometryWarm(root, only = null, byteHint = 0, rush = false) {
     if (!byteHint && geoWarmDone(o.geometry)) continue
     const g = o.geometry, mat = geoWarmMatFor(g)
     let bytes = byteHint || geometryBytes({ traverse: fn => fn(o) })
-    if (phase === 'playing' && !startingGame && !landingBusy() && !rush && !byteHint && bytes > GEO_PART_BYTES && geoWarmPartMatGet()) {
-      if (yield* geometryWarmParts(g)) { const reg = new THREE.Mesh(g, geoWarmHide ||= new THREE.MeshBasicMaterial({ visible: false })); reg.frustumCulled = false; geoWarmDraw(reg); GEO_WARM.meshes++; continue }
+    if (phase === 'playing' && !startingGame && !landingBusy() && !rush && !byteHint && (bytes > GEO_PART_BYTES || partFast && bytes >= 262144) && geoWarmPartMatGet()) {
+      if (yield* geometryWarmParts(g, partFast)) { const reg = new THREE.Mesh(g, geoWarmHide ||= new THREE.MeshBasicMaterial({ visible: false })); reg.frustumCulled = false; geoWarmDraw(reg); if (typeof geoWarmMark === 'function' && graphics.state !== 'lost') geoWarmMark(g); GEO_WARM.meshes++; continue }
       bytes = 0
     }
     const proxy = new THREE.Mesh(g, mat); proxy.frustumCulled = false
@@ -20568,7 +20601,36 @@ function faustGroundWriter(cap) {
     g.setAttribute('faustGlow', new THREE.BufferAttribute(new Float32Array(n), 1)); g.setAttribute('faustLayer', new THREE.BufferAttribute(ly.slice(0, n), 1))
     g.computeBoundingSphere(); return g
   }
-  return { tri, geometry, get count() { return n } }
+  function* geometrySteps() {
+    const g = new THREE.BufferGeometry()
+    const pos = p.slice(0, n * 3); yield
+    const nrm = nr.slice(0, n * 3); yield
+    const uvs = new Float32Array(n * 2); yield
+    const clr = co.slice(0, n * 3); yield
+    const glw = new Float32Array(n), lyr = ly.slice(0, n); yield
+    g.setAttribute('position', new THREE.BufferAttribute(pos, 3)); g.setAttribute('normal', new THREE.BufferAttribute(nrm, 3))
+    g.setAttribute('uv', new THREE.BufferAttribute(uvs, 2)); g.setAttribute('color', new THREE.BufferAttribute(clr, 3))
+    g.setAttribute('faustGlow', new THREE.BufferAttribute(glw, 1)); g.setAttribute('faustLayer', new THREE.BufferAttribute(lyr, 1))
+    if (!n) { g.boundingSphere = new THREE.Sphere(); return g }
+    let x0 = Infinity, y0 = Infinity, z0 = Infinity, x1 = -Infinity, y1 = -Infinity, z1 = -Infinity, t0 = realNow()
+    for (let i = 0, end = n * 3; i < end; i += 3) {
+      const x = pos[i], y = pos[i + 1], z = pos[i + 2]
+      if (x < x0) x0 = x; if (x > x1) x1 = x
+      if (y < y0) y0 = y; if (y > y1) y1 = y
+      if (z < z0) z0 = z; if (z > z1) z1 = z
+      if ((i & 49151) === 49149 && realNow() - t0 > 1.8) { yield; t0 = realNow() }
+    }
+    const cx = (x0 + x1) * 0.5, cy = (y0 + y1) * 0.5, cz = (z0 + z1) * 0.5
+    let r2 = 0
+    for (let i = 0, end = n * 3; i < end; i += 3) {
+      const dx = pos[i] - cx, dy = pos[i + 1] - cy, dz = pos[i + 2] - cz, d2 = dx * dx + dy * dy + dz * dz
+      if (d2 > r2) r2 = d2
+      if ((i & 49151) === 49149 && realNow() - t0 > 1.8) { yield; t0 = realNow() }
+    }
+    g.boundingSphere = new THREE.Sphere(new THREE.Vector3(cx, cy, cz), Math.sqrt(r2))
+    return g
+  }
+  return { tri, geometry, geometrySteps, get count() { return n } }
 }
 function faustFieldTint(seed, S, i, j) {
   const T = FAUST_TERRAIN.tints, band = faustBandOfSite(seed, S, i, j), h = faustMix(seed ^ 0x51ed, i, j)
@@ -20658,7 +20720,7 @@ function* faustFieldsSteps(cx, cz, seed) {
     if (++n % 6 === 0 || vc > 350) { vc = 0; yield }
   }
   yield
-  return out.geometry()
+  return yield* out.geometrySteps()
 }
 function faustTerrainChunkTris(seed, S, ci, cj) {
   const T = FAUST_TERRAIN, C = T.tile, g = T.grid, n = C / g, x0 = ci * C, z0 = cj * C
@@ -20729,8 +20791,8 @@ function faustFieldsFrame() {
     let placed = false
     try {
     yield
-    { const bytes = geometryBytes({ traverse: fn => fn({ geometry: g }) }); for (let t = 0; t < 30 && !background.uploadSlot(bytes); t++) yield 'frame' }
-    f.mesh.geometry.dispose(); f.mesh.geometry = g; f.at = cx + ' ' + cz + ready; placed = true
+    { const fm = new THREE.Mesh(g, f.mesh.material); if (GEO_WARM.on && !renderHeadless && rawRender) yield* geometryWarm(fm, [fm]); else { const bytes = geometryBytes(fm); for (let t = 0; t < 30 && !background.uploadSlot(bytes); t++) yield 'frame' } }
+    { const old = f.mesh.geometry; f.mesh.geometry = g; old.dispose(); f.at = cx + ' ' + cz + ready; placed = true }
     yield 'frame'
     } finally { if (!placed) g.dispose() }
   }, { priority: () => { if (far) return 2.2; const p = String(f.at || '0 0').split(' '); return camera && Math.max(Math.abs(camera.position.x - (parseFloat(p[0]) || 0)), Math.abs(camera.position.z - (parseFloat(p[1]) || 0))) > FAUST_FIELDS.reach - 480 ? 0.85 : 0.08 }, valid: () => faustState === F && F.fields === f }).catch(e => frameFailed('fields', e)).finally(() => { if (f.job === job) f.job = null })
