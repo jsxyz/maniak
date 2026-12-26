@@ -79301,26 +79301,38 @@ function boatDeckTris(K) {
   boatTrisCache.set(name, tris)
   return tris
 }
+const boatStepOk = (a, b) => a.p[0] === b.p[0] && Math.hypot(b.p[1] - a.p[1], b.p[3] - a.p[3]) <= 40 * Math.max(0.016, (b.t - a.t) / 1000)
 function boatTrackPose(id, t) {
   const tr = objTracks.get(id)
   if (!tr || !tr.length) return null
-  const n = tr.length, last = tr[n - 1]
-  let a, b, u
-  if (t > last.t && n > 1) {
+  const n = tr.length, last = tr[n - 1], prev = n > 1 ? tr[n - 2] : null
+  const same = !!prev && prev.p[0] === last.p[0] && prev.p[1] === last.p[1] && prev.p[3] === last.p[3]
+  const stop = t > last.t && (t - last.t > 300 || same && t - last.t > 65)
+  let a, b, u, va, vb
+  if (stop) {
+    a = b = va = vb = last; u = 1
+  } else if (t > last.t && n > 1) {
     let i = n - 2
-    while (i > 0 && last.t - tr[i].t < 150) i--
-    a = tr[i]; b = last; u = 1 + Math.min(t - last.t, 300) / Math.max(1, last.t - tr[i].t)
+    if (!boatStepOk(tr[i], last)) i = n - 1
+    else while (i > 0 && last.t - tr[i].t < 150 && boatStepOk(tr[i - 1], tr[i])) i--
+    a = va = tr[i]; b = vb = last; u = same || b === a ? 1 : 1 + Math.min(t - last.t, 300) / Math.max(1, last.t - tr[i].t)
   } else {
     let j = 0
     while (j < n && tr[j].t < t) j++
-    a = tr[Math.max(0, j - 1)]; b = tr[Math.min(j, n - 1)]
-    u = b.t === a.t ? 1 : clamp((t - a.t) / (b.t - a.t), 0, 1)
+    const hi = Math.min(j, n - 1), lo = Math.max(0, j - 1)
+    a = tr[lo]; b = tr[hi]
+    if (lo < hi && !boatStepOk(a, b)) { a = b; u = 1 }
+    else u = b.t === a.t ? 1 : clamp((t - a.t) / (b.t - a.t), 0, 1)
+    const vhi = hi > 0 ? hi : Math.min(1, n - 1)
+    let vlo = vhi > 0 && boatStepOk(tr[vhi - 1], tr[vhi]) ? vhi - 1 : vhi
+    while (vlo > 0 && tr[vhi].t - tr[vlo].t < 150 && boatStepOk(tr[vlo - 1], tr[vlo])) vlo--
+    va = tr[vlo]; vb = tr[vhi]
   }
   const P = a.p, Q = b.p, sg = P[4] * Q[4] + P[5] * Q[5] + P[6] * Q[6] + P[7] * Q[7] < 0 ? -1 : 1, uq = Math.min(u, 1)
   const q = [0, 1, 2, 3].map(i => lerp(P[4 + i], sg * Q[4 + i], uq)), nq = Math.hypot(...q), fw = rotq(q.map(x => x / nq), [0, 0, -1])
-  const fa = rotq(P.slice(4, 8), [0, 0, -1]), fb = rotq(Q.slice(4, 8), [0, 0, -1])
-  const k = b.t > a.t ? 1000 / (b.t - a.t) : 0, ex = (p, r) => p + (r - p) * u
-  return { x: ex(P[1], Q[1]), y: lerp(P[2], Q[2], uq), z: ex(P[3], Q[3]), yaw: Math.atan2(-fw[0], -fw[2]), vx: (Q[1] - P[1]) * k, vy: (Q[2] - P[2]) * k, vz: (Q[3] - P[3]) * k, w: wrapPi(Math.atan2(-fb[0], -fb[2]) - Math.atan2(-fa[0], -fa[2])) * k }
+  const VP = va.p, VQ = vb.p, fa = rotq(VP.slice(4, 8), [0, 0, -1]), fb = rotq(VQ.slice(4, 8), [0, 0, -1])
+  const k = vb.t > va.t ? 1000 / (vb.t - va.t) : 0, ex = (p, r) => p + (r - p) * u
+  return { x: ex(P[1], Q[1]), y: lerp(P[2], Q[2], uq), z: ex(P[3], Q[3]), yaw: Math.atan2(-fw[0], -fw[2]), vx: (VQ[1] - VP[1]) * k, vy: (VQ[2] - VP[2]) * k, vz: (VQ[3] - VP[3]) * k, w: wrapPi(Math.atan2(-fb[0], -fb[2]) - Math.atan2(-fa[0], -fa[2])) * k }
 }
 function boatCarryTracks() {
   const live = new Set()
@@ -80120,6 +80132,8 @@ function boatModel(o, K, H) {
   const parts = lods.map(m => ({ props: m.children.filter(c => /^prop/.test(c.name)), rudder: m.getObjectByName('rudder'), oars: ['oar_l', 'oar_r'].map(k => m.getObjectByName(k)).filter(Boolean) }))
   return { root, lods, parts, file: true }
 }
+const boatDriven = (id, live, sp) => isHost ? !!(live && (live.riders?.[0] !== undefined || live.boatAI)) :
+  objSeats.has(id * 8) || (st => st === 1 || st === 3 && squadIds.has(id) && sp > 0.5)(boatCrews.get(id))
 function boatLook(o) {
   const K = OBJECTS[o.k], H = hullOf(K), key = o.id ?? o
   if (!H || !objGroup) return true
@@ -80142,7 +80156,7 @@ function boatLook(o) {
   if (lod !== v.lod) { v.lod = lod; lodChg = true; for (let i = 0; i < v.lods.length; i++) v.lods[i].visible = i === lod }
   let live = v.live
   if (!live || live.id !== o.id || objs[v.liveIdx] !== live) { const idx = objs.findIndex(x => x.id === o.id); v.liveIdx = idx; live = v.live = idx >= 0 ? objs[idx] : null }
-  const b = live?.body, at = v.parts[lod], tp = b || isHost || !K.drive ? null : boatTrackPose(o.id, renderT)
+  const b = isHost ? live?.body : null, at = v.parts[lod], tp = b || isHost || !K.drive ? null : boatTrackPose(o.id, renderT)
   const q0 = o.q[0], q1 = o.q[1], q2 = o.q[2], q3 = o.q[3]
   const poseChg = o.x !== v.lx || o.y !== v.ly || o.z !== v.lz || q0 !== v.qx || q1 !== v.qy || q2 !== v.qz || q3 !== v.qw
   if (poseChg || lodChg) {
@@ -80151,7 +80165,7 @@ function boatLook(o) {
   }
   if ((b || tp) && at && K.drive) {
     const vel = b?.getLinearVelocity(), sp = vel ? Math.hypot(vel.x(), vel.z()) : Math.hypot(tp.vx, tp.vz), wy = b ? b.getAngularVelocity().y() : tp.w, T = now() / 1000, dt = Math.min(0.1, T - (v.t ?? T)); v.t = T
-    const driven = live ? live.riders?.[0] !== undefined : objSeats.has(o.id * 8)
+    const driven = boatDriven(o.id, live, sp)
     v.spin += dt * (driven ? 6 + sp * 3 : 0)
     for (const pr of at.props || []) { pr.rotation.z = v.spin; pr.updateMatrix() }
     if (at.rudder) { const r = clamp(wy * 0.9, -0.5, 0.5); v.rud = b || v.rud === undefined ? r : v.rud + (r - v.rud) * Math.min(1, dt * 6); at.rudder.rotation.y = v.rud; at.rudder.updateMatrix() }
@@ -80162,7 +80176,7 @@ function boatLook(o) {
   if (carDentable(live || o)) for (const g of v.lods) if (g.visible) carDress(g, live || o)
   boatCrewDraw(o, K, v)
   if (K.drive) boatWakeWarm()
-  boatWake(o, K, H, v)
+  boatWake(o, K, H, v, tp)
   boatRope(o, K, v)
   return true
 }
@@ -80210,16 +80224,16 @@ function boatCrewDraw(o, K, v) {
 }
 const WAKE = { n: 48, every: 0.05, life: 2.4, spread: 0.36, start: 0.42, arm: 0.25, armGrow: 0.15, edge: 0.9, between: 0.03, churn: 0.5, churnW: 0.35,
   churnGrow: 0.6, wash: 0.9, dash: 5, dark: 0.7, break: 0.35, fadePow: 1, back: 0.25, lift: 0.04, min: 1.2, col: [0.93, 0.95, 0.96] }
-function boatWake(o, K, H, v) {
-  const live = objs.find(x => x.id === o.id), b = live?.body, S = BOAT_SHAPES[K.model || K.name], T = now() / 1000, tr = v.trail ||= { pts: [], mesh: null, seq: 0 }
-  const tp = b || isHost || !K.drive || !S ? null : boatTrackPose(o.id, renderT)
+function boatWake(o, K, H, v, tpIn = null) {
+  const live = isHost ? (v.live && v.live.id === o.id ? v.live : objs.find(x => x.id === o.id)) : null, b = live?.body, S = BOAT_SHAPES[K.model || K.name], T = now() / 1000, tr = v.trail ||= { pts: [], mesh: null, seq: 0 }
+  const tp = b || isHost || !K.drive || !S ? null : tpIn || boatTrackPose(o.id, renderT)
   while (tr.pts.length && T - tr.pts[0].t > WAKE.life) tr.pts.shift()
   v.stern = null
   if ((b || tp) && K.drive && S) {
     const vel = b?.getLinearVelocity(), sp = vel ? Math.hypot(vel.x(), vel.z()) : Math.hypot(tp.vx, tp.vz), fw = rotq(o.q, [0, 0, -1]), h = Math.hypot(fw[0], fw[2]) || 1, fx = fw[0] / h, fz = fw[2] / h
     const sx = o.x - fx * (S.l / 2 + WAKE.back), sz = o.z - fz * (S.l / 2 + WAKE.back), top = floatTop(sx, sz, renderT || now()), keel = o.y - H.at[1]
     const wet = top === top && keel <= top + 0.3 && keel + S.d >= top - 1.2
-    const driven = live ? live.riders?.[0] !== undefined || !!live.boatAI : objSeats.has(o.id * 8) || boatCrews.get(o.id) === 1, minSp = driven ? WAKE.min : Math.max(2.2, WAKE.min)
+    const driven = boatDriven(o.id, live, sp), minSp = driven ? WAKE.min : Math.max(2.2, WAKE.min)
     if (wet && sp >= minSp) {
       v.stern = { x: sx, z: sz, y: top + WAKE.lift, rx: -fz, rz: fx, w: S.b * WAKE.start, c: S.b * WAKE.churnW, sp: Math.min(sp, 25), k: clamp((sp - WAKE.min) / 8, 0.25, 1), n: 1 }
       if (T - (v.wakeT || 0) >= WAKE.every) {
@@ -80337,8 +80351,8 @@ const boatRopeGeo = new THREE.BoxGeometry(1, 1, 1), boatRopeMat = new THREE.Mesh
 function boatRope(o, K, v) {
   let g = null
   if (K.name === 'Tug') {
-    const live = objs.find(x => x.id === o.id)
-    g = live?.tow !== undefined ? objs.find(b => b.id === live.tow) : isHost ? null : boatTowView(o.id)
+    const live = isHost ? (v.live && v.live.id === o.id ? v.live : objs.find(x => x.id === o.id)) : null
+    g = live?.tow !== undefined ? drawOblById.get(live.tow) || objs.find(b => b.id === live.tow) : isHost ? null : boatTowView(o.id)
   }
   if (!g) { if (v.rope) v.rope.visible = false; return }
   const Ha = hullOf(K), Hb = hullOf(g.K), Sa = BOAT_SHAPES.Tug, Sb = BOAT_SHAPES.Barge
@@ -80376,7 +80390,9 @@ function boatWireIn(d) {
   boatTows.clear(); if (Array.isArray(d.bt)) for (const r of d.bt) if (Array.isArray(r) && Number.isInteger(r[0]) && Number.isInteger(r[1])) boatTows.set(r[0], r[1])
 }
 function boatTowView(id) {
-  const w = boatViews.get(boatTows.get(id))
+  const tid = boatTows.get(id), d = tid !== undefined && drawOblById.get(tid)
+  if (d?.K?.boat && d.q) return d
+  const w = boatViews.get(tid)
   return w && w.seen >= boatFrame - 1 && w.lx === w.lx ? { K: OBJECTS[w.k], x: w.lx, y: w.ly, z: w.lz, q: [w.qx, w.qy, w.qz, w.qw] } : null
 }
 GAME.boats = { shapes: BOAT_SHAPES, config: BOATS,
@@ -80396,6 +80412,7 @@ GAME.parts.use(boatContestedUse)
 GAME.lifecycle.onSnapshot(boatWireOut)
 GAME.lifecycle.onSnapshot(() => { const bt = objs.filter(o => o.tow !== undefined).map(o => [o.id, o.tow]); return bt.length ? { bt } : {} })
 GAME.lifecycle.onTakeItems(boatWireIn)
+GAME.lifecycle.onSessionEnd(() => { boatCrews.clear(); boatFloods.clear(); boatTows.clear(); boatWireT = boatWireAt = -Infinity })
 const planeDot = (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
 const planeCross = (a, b) => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
 function planesTick(list, inputFor, dt) {
