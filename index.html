@@ -42969,6 +42969,154 @@ function seatPose(a, R) {
   }
   sync()
 }
+const STOP_IK = { ground: 0.08, touch: 0.055, ahead: 0.04, margin: 0.18, decel: 38, flightT0: 0.08, trailOff: [0.065, 0.09], leadOff: [0.26, 0.12], reach: 0.965, max: 0.985, lift: [0.045, 0.018], yaw: 0.9 }
+const stopV = Array.from({ length: 8 }, () => new THREE.Vector3()), stopQ = Array.from({ length: 2 }, () => new THREE.Quaternion())
+function rigStopState(R) {
+  return R.stopState ||= {
+    active: false, px: NaN, pz: NaN, fv: 0,
+    bones: ['thigh_l', 'calf_l', 'foot_l', 'thigh_r', 'calf_r', 'foot_r'].map(n => R.bones.get(n)).filter(Boolean).map(b => [b, b.quaternion.clone()]),
+    prev: { l: { fx: 0, fy: 0, fz: 0, bx: 0, by: 0, bz: 0, h: 1, yaw: 0, frame: -9 }, r: { fx: 0, fy: 0, fz: 0, bx: 0, by: 0, bz: 0, h: 1, yaw: 0, frame: -9 } },
+    pins: { l: { on: false, fx: 0, fy: 0, fz: 0, bx: 0, by: 0, bz: 0, yaw: 0, lead: false }, r: { on: false, fx: 0, fy: 0, fz: 0, bx: 0, by: 0, bz: 0, yaw: 0, lead: false } }
+  }
+}
+function restoreStopPose(R) {
+  const S = R.stopState
+  if (!S?.active) return
+  for (let i = 0; i < S.bones.length; i++) S.bones[i][0].quaternion.copy(S.bones[i][1])
+  S.active = false
+}
+function rigStopStep(a, R, dt) {
+  const S = rigStopState(R), P = a.mesh.position, d = Number.isFinite(S.px) ? Math.hypot(P.x - S.px, P.z - S.pz) : 0
+  if (d > 1.5) { S.pins.l.on = S.pins.r.on = false; S.prev.l.frame = S.prev.r.frame = -9; S.fv = 0 }
+  else S.fv = dt > 1e-4 ? d / dt : a.v || 0
+  S.px = P.x; S.pz = P.z
+}
+function rigStopHold(a, R) {
+  const S = R.stopState, pel = R.bones.get('pelvis')
+  if (!S || !pel || S.prev.l.frame !== R.frame - 1) return false
+  a.mesh.updateMatrixWorld(true); pel.getWorldPosition(stopV[0])
+  const yaw = a.mesh.rotation.y, fx = -Math.sin(yaw), fz = -Math.cos(yaw)
+  const st = S.prev.l.by <= S.prev.r.by ? S.prev.l : S.prev.r
+  const ahead = (st.bx - stopV[0].x) * fx + (st.bz - stopV[0].z) * fz, fv = Math.min(a.v || 0, S.fv)
+  return st.h < STOP_IK.ground && ahead > STOP_IK.ahead && fv * fv / (2 * STOP_IK.decel) > ahead + STOP_IK.margin
+}
+function rigStopPick(a, R, M, t, step) {
+  const S = rigStopState(R), pel = R.bones.get('pelvis'), bl = R.bones.get('ball_l'), br = R.bones.get('ball_r')
+  S.pins.l.on = S.pins.r.on = false
+  if (!pel || !bl || !br) return null
+  a.mesh.updateMatrixWorld(true); pel.getWorldPosition(stopV[0])
+  const yaw = a.mesh.rotation.y, fx = -Math.sin(yaw), fz = -Math.cos(yaw), hasPrev = S.prev.l.frame === R.frame - 1
+  let leftDown, ahead
+  if (hasPrev) {
+    leftDown = S.prev.l.by <= S.prev.r.by
+    const st = leftDown ? S.prev.l : S.prev.r
+    ahead = (st.bx - stopV[0].x) * fx + (st.bz - stopV[0].z) * fz > 0
+  } else {
+    bl.getWorldPosition(stopV[1]); br.getWorldPosition(stopV[2])
+    leftDown = stopV[1].y <= stopV[2].y
+    const st = leftDown ? stopV[1] : stopV[2]
+    ahead = (st.x - stopV[0].x) * fx + (st.z - stopV[0].z) * fz > 0
+  }
+  const leadR = leftDown ? !ahead : ahead, clip = rigClip(M, M.stops[leadR ? 1 : 0])
+  if (!clip) return null
+  const stSide = leftDown ? 'l' : 'r', leadSide = leadR ? 'r' : 'l', sp = hasPrev ? S.prev[stSide] : null
+  const planted = !!sp && sp.h < STOP_IK.ground, speed = R.name === M.clips.sprint ? 1 : 1.2
+  if (planted) {
+    const pin = S.pins[stSide]
+    pin.on = true; pin.fx = sp.fx; pin.fy = sp.fy; pin.fz = sp.fz; pin.bx = sp.bx; pin.by = sp.by; pin.bz = sp.bz; pin.yaw = sp.yaw; pin.lead = stSide === leadSide
+  }
+  const stepMs = Math.min(40, Math.max(0, (step || 0) * 1000)), t0 = planted || !hasPrev ? 0 : STOP_IK.flightT0
+  return { clip, t0, at: t - stepMs, full: true, settle: true, speed, leadSide }
+}
+function rigStopPose(a, R, rigFloor, overW, t, active) {
+  const S = R.stopState
+  if (!active || !R.M.stops || !R.over?.settle) { if (S) S.pins.l.on = S.pins.r.on = false; return }
+  const St = rigStopState(R), o = R.over, ct = Math.max(0, overCt(o, t, a)), d = o.clip.duration
+  const out = Math.min(1, d > 0 ? (d - ct) / 0.15 : 1, o.until !== undefined ? (o.until - t) / 150 : 1)
+  if (out <= 0.001) { St.pins.l.on = St.pins.r.on = false; return }
+  const leadSide = o.leadSide
+  if (leadSide && !St.pins[leadSide].on && overW >= 0.45 && ct < STOP_IK.leadOff[0] - 0.02) {
+    const lf = R.bones.get('foot_' + leadSide), lb = R.bones.get('ball_' + leadSide)
+    if (lf && lb) {
+      a.mesh.updateMatrixWorld(true); lf.getWorldPosition(stopV[2]); lb.getWorldPosition(stopV[3])
+      if (stopV[3].y - rigFloor <= STOP_IK.touch) {
+        const pin = St.pins[leadSide]
+        pin.on = true; pin.fx = stopV[2].x; pin.fy = stopV[2].y; pin.fz = stopV[2].z
+        pin.bx = stopV[3].x; pin.by = stopV[3].y; pin.bz = stopV[3].z; pin.yaw = a.mesh.rotation.y; pin.lead = true
+      }
+    }
+  }
+  if (!St.pins.l.on && !St.pins.r.on) return
+  if (!St.active) {
+    for (let i = 0; i < St.bones.length; i++) St.bones[i][1].copy(St.bones[i][0].quaternion)
+    St.active = true
+  }
+  const [hipW, kneeW, footW, ballW, ankGoal, ballGoal, poleW, fwdW] = stopV
+  const yaw = a.mesh.rotation.y
+  fwdW.set(-Math.sin(yaw), 0, -Math.cos(yaw))
+  for (const s of ['l', 'r']) {
+    const pin = St.pins[s]
+    if (!pin.on) continue
+    const off = pin.lead ? STOP_IK.leadOff : STOP_IK.trailOff
+    const kCt = 1 - clamp((ct - off[0]) / off[1], 0, 1), kYaw = clamp(1 - Math.abs(wrapPi(yaw - pin.yaw)) / STOP_IK.yaw, 0, 1)
+    let w = kCt * out * kYaw; w = w * w * (3 - 2 * w)
+    if (w <= 0.001) { if (kCt <= 0.001 || kYaw <= 0.001) pin.on = false; continue }
+    const up = R.bones.get('thigh_' + s), lo = R.bones.get('calf_' + s), ft = R.bones.get('foot_' + s), bl = R.bones.get('ball_' + s)
+    if (!up || !lo || !ft || !bl) continue
+    a.mesh.updateMatrixWorld(true)
+    up.getWorldPosition(hipW); lo.getWorldPosition(kneeW); ft.getWorldPosition(footW); bl.getWorldPosition(ballW)
+    ft.getWorldQuaternion(stopQ[0])
+    const legLen = hipW.distanceTo(kneeW) + kneeW.distanceTo(footW), footLen = Math.max(0.05, Math.hypot(pin.fx - pin.bx, pin.fy - pin.by, pin.fz - pin.bz))
+    ankGoal.set(pin.fx, pin.fy, pin.fz); ballGoal.set(pin.bx, pin.by, pin.bz)
+    const flatLim = legLen * STOP_IK.reach, maxLim = legLen * STOP_IK.max
+    if (hipW.distanceTo(ankGoal) > flatLim) {
+      poleW.subVectors(hipW, ballGoal)
+      const rh = poleW.length() || 1e-4
+      poleW.divideScalar(rh)
+      if (rh > maxLim + footLen) ballGoal.addScaledVector(poleW, rh - (maxLim + footLen))
+      const rhEff = Math.min(rh, maxLim + footLen), wantD = clamp(flatLim, Math.max(0.2, rhEff - footLen + 0.002), maxLim)
+      const cPhi = clamp((rhEff * rhEff + footLen * footLen - wantD * wantD) / (2 * rhEff * footLen), -1, 1), sPhi = Math.sqrt(Math.max(0, 1 - cPhi * cPhi))
+      const u0x = (pin.fx - pin.bx) / footLen, u0y = (pin.fy - pin.by) / footLen, u0z = (pin.fz - pin.bz) / footLen
+      const dot = u0x * poleW.x + u0y * poleW.y + u0z * poleW.z
+      let px = u0x - poleW.x * dot, py = u0y - poleW.y * dot, pz = u0z - poleW.z * dot, pl = Math.hypot(px, py, pz)
+      if (pl < 1e-5) { px = -fwdW.x; py = 0; pz = -fwdW.z; pl = Math.hypot(px, py, pz) || 1 }
+      px /= pl; py /= pl; pz /= pl
+      ankGoal.set(ballGoal.x + footLen * (cPhi * poleW.x + sPhi * px), ballGoal.y + footLen * (cPhi * poleW.y + sPhi * py), ballGoal.z + footLen * (cPhi * poleW.z + sPhi * pz))
+    }
+    const lift = STOP_IK.lift[pin.lead ? 1 : 0] * 4 * w * (1 - w)
+    ankGoal.lerpVectors(footW, ankGoal, w); ankGoal.y += lift
+    ballGoal.lerpVectors(ballW, ballGoal, w); ballGoal.y += lift
+    poleW.subVectors(kneeW, hipW)
+    const axX = footW.x - hipW.x, axY = footW.y - hipW.y, axZ = footW.z - hipW.z, axL2 = axX * axX + axY * axY + axZ * axZ || 1
+    const pr = (poleW.x * axX + poleW.y * axY + poleW.z * axZ) / axL2
+    const fwdBend = (poleW.x - axX * pr) * fwdW.x + (poleW.z - axZ * pr) * fwdW.z
+    poleW.copy(kneeW)
+    if (fwdBend < 0.08) poleW.addScaledVector(fwdW, (0.08 - fwdBend) * w)
+    solveTwoBoneIK(up, lo, ft, ankGoal, poleW)
+    ft.parent.getWorldQuaternion(stopQ[1])
+    ft.quaternion.copy(stopQ[1].invert().multiply(stopQ[0]))
+    ft.updateMatrixWorld(true)
+    ft.getWorldPosition(footW); bl.getWorldPosition(ballW)
+    rigReachAim(ft, ikFrom.subVectors(ballW, footW), ikTo.subVectors(ballGoal, footW))
+    up.updateMatrixWorld(true)
+  }
+  a.mesh.updateMatrixWorld(true)
+}
+function rigStopRecord(a, R, rigFloor, grounded) {
+  if (!R.M.stops) return
+  const S = rigStopState(R)
+  if (!grounded || R.lod >= 2 || !a.mesh?.visible) { S.prev.l.frame = S.prev.r.frame = -9; return }
+  a.mesh.updateMatrixWorld(true)
+  const yaw = a.mesh.rotation.y
+  for (const s of ['l', 'r']) {
+    const ft = R.bones.get('foot_' + s), bl = R.bones.get('ball_' + s), rec = S.prev[s]
+    if (!ft || !bl) continue
+    ft.getWorldPosition(stopV[0]); bl.getWorldPosition(stopV[1])
+    rec.fx = stopV[0].x; rec.fy = stopV[0].y; rec.fz = stopV[0].z
+    rec.bx = stopV[1].x; rec.by = stopV[1].y; rec.bz = stopV[1].z
+    rec.h = stopV[1].y - rigFloor; rec.yaw = yaw; rec.frame = R.frame
+  }
+}
 function rigBlendStart(R, next, fade, w0) {
   const seen = new Set(), list = [], outs = []
   if (R.acts) for (const act of R.acts.values()) if (act) list.push(act)
@@ -42997,6 +43145,7 @@ function rigAnimate(a, want, dt, t) {
   restoreLate(R)
   restoreHelmPose(R)
   restoreMovePose(R)
+  restoreStopPose(R)
   restoreSeatPose(R)
   restoreRagePose(R)
   restoreBoxPose(R)
@@ -43016,6 +43165,7 @@ function rigAnimate(a, want, dt, t) {
   if (launch) { ox += launch.x; oy += launch.y; oz += launch.z }
   P.x += ox; P.y += oy; P.z += oz
   a.drawOff = ox || oy || oz ? [ox, oz, P.x, P.y, P.z, oy] : null
+  if (M.stops) rigStopStep(a, R, dt)
   R.frame++
   const swimReq = typeof want === 'string' && want.startsWith('swim') && !(hold === 'sit')
   a.swimming = swimReq
@@ -43064,7 +43214,7 @@ function rigAnimate(a, want, dt, t) {
     once = name === K.jump; fade = name === K.jump ? 0.08 : fade
   }
   else if (M.boxGuard && R.lod < 2 && v < BOX_STEP.max * (R.name === K.idle ? 1 : 0.85)) name = K.idle
-  else if (M.stops && v > 0.6 && (R.over?.settle ? R.brakeDv < -2 : R.brakeDv < -18 && R.brakeT > 0.05 && [K.jog, K.run, K.sprint].includes(R.name))) name = K.idle
+  else if (M.stops && v > 0.6 && (R.over?.settle ? R.brakeDv < -2 : R.brakeDv < -18 && R.brakeT > 0.05 && [K.jog, K.run, K.sprint].includes(R.name) && !rigStopHold(a, R))) name = K.idle
   else if (want === 1 || want === 'crouchRun' || !standCarry && v > 0.6) {
     const P = M.pace, Gt = M.gaits, walk = P.walk * H, run = P.run * H, sprint = P.sprint * H, at = Gt?.sprintAt ? Gt.sprintAt * H : (run + sprint) / 2
     if (Gt?.at) { const G = ['walk', 'jog', 'run', 'sprint'], cur = G.indexOf(R.gait); let g = 0; for (let i = 1; i < G.length; i++) if (v >= Gt.at[G[i]] * H * (cur >= i ? 1 - Gt.band : 1)) g = i; R.gait = G[g] }
@@ -43103,8 +43253,8 @@ function rigAnimate(a, want, dt, t) {
     const blendW = next.isRunning() ? next.getEffectiveWeight() : 0
     if (prev && name === K.idle && gaits.includes(R.name)) { prev.timeScale = 0; fade = Math.min(fade, 0.15) }
     if (prev && name === K.idle && M.stops && [K.jog, K.run, K.sprint].includes(R.name) && !R.over && !airborne && !hold && !a.held?.visible) {
-      const d = prev.getClip().duration, ph = (prev.time % d + d) % d / d, clip = rigClip(M, M.stops[(ph + 0.25) % 1 < 0.5 ? 0 : 1])
-      if (clip) R.over = { clip, t0: 0, at: t, full: true, settle: true, speed: R.name === K.sprint ? 1 : 1.2 }
+      const ov = rigStopPick(a, R, M, t, t < (a.holdTo || 0) ? 0 : dt)
+      if (ov) R.over = ov
     }
     if (R.name === K.idle && gaits.includes(name)) fade = Math.min(fade, 0.12)
     if (M.stops && (R.name === K.fall || R.name === K.jump) && gaits.includes(name)) fade = Math.min(fade, 0.08)
@@ -43259,13 +43409,16 @@ function rigAnimate(a, want, dt, t) {
   const rigFloor = a.mesh.position.y - a.spec.h - a.spec.r - R.boatDrop, faustDead = (R.M === MODELS.faust || R.M === MODELS.enforcer || R.M === MODELS.enforcer_heavy || R.M === MODELS.prison_inmate || R.M === MODELS.prison_inmate_heavy) && a.dying >= 0.25, downFloor = R.lod < 2 && (a.dying < 0 && down || faustDead) && !airborne && !a.swimming && !SOLE.holds.has(hold)
   if (R.lod < 2 && (a.dying < 0 || faustDead) && !SOLE.holds.has(hold) && (downFloor || R.downLift > 1e-4)) rigDownFloor(a, R, rigFloor, dt, downFloor)
   else R.downLift = 0
-  if (R.lod < 2 && a.dying < 0 && !down && !airborne && !a.swimming && !SOLE.holds.has(hold) && !(a.chainState?.[0] >= 3 && a.chainState[0] < 6) && (M.boxGuard || bodyOf(a.spec.model) === 'maniak')) rigSoleFloor(a, R, rigFloor, dt)
+  const stopGround = R.lod < 2 && a.dying < 0 && !down && !airborne && !a.swimming && !SOLE.holds.has(hold) && !(a.chainState?.[0] >= 3 && a.chainState[0] < 6)
+  if (stopGround && (M.boxGuard || bodyOf(a.spec.model) === 'maniak')) rigSoleFloor(a, R, rigFloor, dt)
   else R.soleLift = 0
+  rigStopPose(a, R, rigFloor, overW, t, stopGround)
   partsLate(a, R)
   if (R.carryHold) rigCarry(a, R, overW)
   partsHandSave(a, R)
   if (a.dealId !== undefined) dealRig(a, R, dt, t)
   rigInert(a, R, t, down)
+  rigStopRecord(a, R, rigFloor, stopGround)
   rigCape(a, R, dt)
   if (hold === 'held' && a.noodle && R.lod < 2) noodleRig(a, R, a.noodle.b, a.noodle.w, a.noodle.g || 0)
   goreBones(a, R)
@@ -47546,6 +47699,12 @@ function fxEvent(f) {
         burst('leaf', x + Math.cos(a) * rad, 1.4 + (i % 6) * 0.42, z + Math.sin(a) * rad, Math.cos(a) * 1.4 + dx * 0.5, 0.5, Math.sin(a) * 1.4 + dz * 0.5, [0x386c30, 0x4a843e, 0x305b29][i % 3], 2.2)
       }
       for (let i = 0; i < 6; i++) burst('woodchip', x, 1.0 + i * 0.14, z, dx + (i - 3) * 0.12, 0.5, dz, 0x4a3a2c, 1.0)
+    } else if (c === 6) {
+      if (Number.isInteger(f[10]) && VEND_TYPES[f[10]]) vendBreakFx(x, z, VEND_TYPES[f[10]])
+    } else if (c === 7) {
+      const dx = f[10] || 0, dz = f[11] || 0
+      for (let k = 0; k < 10; k++) burst('chip', x + (k % 3 - 1) * 0.4, y + 0.2 + (k % 4) * 0.5, z + ((k >> 1) % 3 - 1) * 0.4, dx, 0.8, dz, [0x4a5a52, 0x3f524b, 0x5f656d][k % 3], 1.6)
+      sfxPlay('Baton', at, 'world', 0.9)
     }
   } catch (e) { failCount('fxEvent:swallow1') }
 }
@@ -61734,6 +61893,7 @@ function vendPieces(x, y, z, t, dx, dz) {
   if (t?.grill) dsSpawnPiecesAt(x, y, z, k('Cooking pot'), 1, -dx, -dz)
 }
 function vendShatter(p, dx, dz) { vendPieces(p.x, 0.7, p.z, vendType(p.s.f.k), dx, dz) }
+function vendLooseFx(x, y, z, t) { hostFx([r2(x), r2(y), r2(z), r2(x), r2(y), r2(z), -1, 13, -1, 6, VEND_TYPES.indexOf(t)]) }
 function vendLooseBreak(o) {
   if (!isHost || !o || !objs.includes(o) || o.heldBy !== undefined) return
   if (now() - (o.vendT ?? -1e9) < VEND.grace) { o.pieceHp = o.K.hp; return }
@@ -61741,8 +61901,8 @@ function vendLooseBreak(o) {
   if (t && f) {
     const key = pk + (VEND.ds - DS_PROP) * 4294967296, enc = v => Math.max(0, Math.min(1023, Math.round(v * 10) + 512))
     if (dsState.all.has(key)) dsRemove(key)
-    if (!dsBreak(VEND.ds, key, enc(x - f.x) | enc(z - f.z) << 10)) vendBreakFx(x, z, t)
-  } else if (t) vendBreakFx(x, z, t)
+    if (!dsBreak(VEND.ds, key, enc(x - f.x) | enc(z - f.z) << 10)) vendLooseFx(x, y, z, t)
+  } else if (t) vendLooseFx(x, y, z, t)
   delete o.propKey
   lootRetire(o)
   vendPieces(x, y, z, t, 1, 0)
@@ -70883,7 +71043,8 @@ function dsStatueHit(p, power, dx, dz) {
   const hits = (dsStatueChips.get(p.key) || 0) + (power >= 2 ? 2 : 1)
   if (hits < 2) {
     dsStatueChips.set(p.key, hits)
-    try { for (let k = 0; k < 10; k++) burst('chip', p.x + (k % 3 - 1) * 0.4, 2.2 + (k % 4) * 0.5, p.z + ((k >> 1) % 3 - 1) * 0.4, dx, 0.8, dz, [0x4a5a52, 0x3f524b, 0x5f656d][k % 3], 1.6); sfxPlay('Baton', { x: p.x, y: 2, z: p.z }, 'world', 0.9) } catch (e) { failN[168]++ }
+    const y = faustGroundY(p.x, p.z) + 2
+    hostFx([r2(p.x), r2(y), r2(p.z), r2(p.x), r2(y), r2(p.z), -1, 13, -1, 7, r2(dx), r2(dz)])
     return true
   }
   dsStatueChips.delete(p.key)
