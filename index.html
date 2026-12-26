@@ -15798,18 +15798,26 @@ function faustNearPriority(c, viewPoint, spawnPoint) {
   if (phase !== 'playing' || startingGame || landingBusy()) return 0
   const at = (p, hi, mid, lo, here = hi) => {
     const dx = Math.max(Math.abs(c.ci * 96 - ARENA + 48 - p[0]) - 48, 0), dz = Math.max(Math.abs(c.cj * 96 - ARENA + 48 - p[1]) - 48, 0), d = Math.hypot(dx, dz)
-    return (d < 24 ? here : d < 60 ? hi : d < 150 ? mid : lo) - Math.min(d, 400) * 0.0004
+    return (d < 24 ? here : d <= 72 ? hi : d < 160 ? mid : lo) - Math.min(d, 400) * 0.0004
   }
-  return spawnPoint ? Math.max(at(viewPoint, 1.9, 1.55, 0.95, 2.3), at(spawnPoint, 1.7, 1.35, 0.75)) : at(viewPoint, 1.9, 1.55, 0.95, 2.3)
+  return spawnPoint ? Math.max(at(viewPoint, 2.2, 2.08, 0.95, 2.45), at(spawnPoint, 1.85, 1.55, 0.75)) : at(viewPoint, 2.2, 2.08, 0.95, 2.45)
 }
 let faustCellAddedAt = -1
 function faustPumpVisuals(F) {
   faustGroundFirst(F)
-  if (!F?.materials || !F.selection?.visuals.length) return
+  if (!F?.materials || !F.selection?.drawn.size) return
   const jobs = F.cityJobs ||= new Set(), rush = (typeof startingGame !== 'undefined' && startingGame) || landingBusy() || renderHeadless
   const vp = F.viewPoint || [0, 0, 0], sp = F.spawnPoint || null, vis = F.selection.visuals
-  let maxActP = -Infinity
-  if (!rush && jobs.size) for (const k of jobs) { const jc = F.chunks.get(k); if (jc) { const p = faustNearPriority(jc, vp, sp); if (p > maxActP) maxActP = p } }
+  for (const k of F.selection.drawn) {
+    const c = F.chunks.get(k)
+    if (c && !c.visual && !jobs.has(k) && F.visualJob?.chunk !== c && !vis.includes(c)) vis.push(c)
+  }
+  if (!vis.length) return
+  let maxActP = -Infinity, nearJobs = 0
+  if (!rush && jobs.size) for (const k of jobs) {
+    const jc = F.chunks.get(k)
+    if (jc) { const p = faustNearPriority(jc, vp, sp); if (p > maxActP) maxActP = p; if (p >= 1.4) nearJobs++ }
+  }
   while (vis.length) {
     let best = 0, bestP = -Infinity
     if (!rush) {
@@ -15818,19 +15826,27 @@ function faustPumpVisuals(F) {
         if (p > bestP) { bestP = p; best = i }
       }
     }
-    const topP = bestP > maxActP ? bestP : maxActP
+    const near = !rush && bestP >= 1.4, topP = bestP > maxActP ? bestP : maxActP
     const cap = rush ? 6 : topP >= 0.8 ? 4 : topP >= 0.16 ? 3 : 2
-    if (jobs.size >= cap) break
+    if ((near ? nearJobs : jobs.size) >= cap) break
+    if (near && jobs.size >= 8) {
+      let farK = '', farP = 1.4
+      for (const k of jobs) { const jc = F.chunks.get(k), p = jc ? faustNearPriority(jc, vp, sp) : -1; if (p < farP) { farP = p; farK = k } }
+      if (!farK) break
+      jobs.delete(farK); background.cancel('city:' + farK)
+      const fc = F.chunks.get(farK); if (fc && !fc.visual && F.selection.drawn.has(farK) && !vis.includes(fc)) vis.push(fc)
+    }
     const c = best ? vis.splice(best, 1)[0] : vis.shift()
     if (!c || c.visual || jobs.has(c.key) || !F.selection.drawn.has(c.key)) continue
     if (bestP > maxActP) maxActP = bestP
+    if (near) nearJobs++
     jobs.add(c.key); c.touched = true
     background.run('city:' + c.key, function* () {
       yield* faustVisualSteps(c)
       yield* faustCamProxySteps(c)
-    }, { priority: () => faustNearPriority(c, F.viewPoint, F.spawnPoint), cap: faustNearPriority(c, F.viewPoint, F.spawnPoint) >= 1.15 ? 24 : 12, near: () => faustChunkNear(F, c.ci, c.cj), cell: 96, stream: true, valid: () => faustState === F && F.chunks.get(c.key) === c && !!F.selection?.drawn.has(c.key) })
+    }, { priority: () => faustNearPriority(c, F.viewPoint, F.spawnPoint), cap: () => faustNearPriority(c, F.viewPoint, F.spawnPoint) >= 1.15 ? 24 : 12, near: () => faustChunkNear(F, c.ci, c.cj), cell: 96, stream: true, valid: () => faustState === F && F.chunks.get(c.key) === c && !!F.selection?.drawn.has(c.key) })
       .catch(e => frameFailed('city preparation', e))
-      .finally(() => { jobs.delete(c.key); if (faustState === F) faustPumpVisuals(F) })
+      .finally(() => { if (background.phase('city:' + c.key) === null) jobs.delete(c.key); if (faustState === F) faustPumpVisuals(F) })
   }
 }
 function faustStream(points, viewPoint) {
@@ -25395,7 +25411,7 @@ const background = (() => {
         }
         if (!next && lookOpen) { lookOpen = false; next = lookTurn(deferred); lookPick = !!next }
         if (!next) break
-        if (next.cap > extraCap && !hostLoading && !slow && !away && !inFrame) extraCap = next.cap
+        { const nextCap = typeof next.cap === 'function' ? next.cap() : next.cap; if (nextCap > extraCap && !hostLoading && !slow && !away && !inFrame) extraCap = nextCap }
         const j = next, t = realNow(), progs0 = renderer?.info.programs?.length || 0, w0 = gpuWork(), l0 = gpuOpen.links + gpuOpen.shaders, k0 = gpuOpen.upKB; current = j; j.stepAt = t; j.n = (j.n || 0) + 1
         if (fairPick) { stats.fair = (stats.fair || 0) + 1; fairTurn = false }
         j.ranAt = t
@@ -39830,6 +39846,12 @@ function initGraphicsLifecycle() {
   for (const type of ['pagehide', 'pageshow']) addEventListener(type, e => {
     lifeEvent(type + (e.persisted ? ':cached' : ''))
     if (type === 'pageshow') pageResumed()
+    else if (!e.persisted) {
+      if (loadUI.timer) { clearInterval(loadUI.timer); loadUI.timer = 0 }
+      try { peerChan?.close(); peerChan = null } catch (err) {}
+      try { peer?.destroy(); peer = null } catch (err) {}
+      mapWorkerKill(); simDrop(false)
+    }
   })
   for (const type of ['freeze', 'resume']) document.addEventListener(type, () => {
     lifeEvent(type)
