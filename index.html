@@ -17956,16 +17956,67 @@ function geoWarmMatFor(g) {
   }
   return m
 }
-let geoWarmFrame = -1, geoWarmSpent = 0
+let geoWarmFrame = -1, geoWarmSpent = 0, geoWarmPartMat = null, geoWarmHide = null
+const GEO_PART_BYTES = 1572864
+function geoWarmPartMatGet() {
+  if (geoWarmPartMat || !(renderer?.getContext() instanceof WebGL2RenderingContext)) return geoWarmPartMat
+  geoWarmPartMat = new THREE.RawShaderMaterial({ glslVersion: THREE.GLSL3, depthTest: false, depthWrite: false,
+    vertexShader: 'precision highp float;\nin vec4 a;\nvoid main() { gl_Position = vec4(a.x * 1e-30, 0.0, 0.0, 1.0); }',
+    fragmentShader: 'precision lowp float;\nout vec4 outColor;\nvoid main() { outColor = vec4(0.0); }' })
+  geoWarmPartMat.userData.geoWarm = true; geoWarmPartMat.userData.geoWarmFresh = true
+  return geoWarmPartMat
+}
+function geoWarmDraw(mesh) {
+  const out = renderer.getRenderTarget(), reset = renderer.info.autoReset, r = renderer.info.render, keep = { calls: r.calls, triangles: r.triangles, points: r.points, lines: r.lines }
+  geoWarmScene.add(mesh); renderer.info.autoReset = false; renderer.setRenderTarget(geoWarmTarget)
+  try { rawRender(geoWarmScene, geoWarmCam) } finally { geoWarmScene.remove(mesh); renderer.setRenderTarget(out); renderer.info.autoReset = reset; Object.assign(r, keep) }
+}
+function geoWarmPartPrime() {
+  const m = geoWarmPartMatGet()
+  if (!m) return
+  const g = new THREE.BufferGeometry(), mesh = new THREE.Mesh(g, m)
+  g.setAttribute('a', new THREE.BufferAttribute(new Float32Array(12), 4)); g.setDrawRange(0, 3); mesh.frustumCulled = false
+  try { geoWarmDraw(mesh); m.userData.geoWarmFresh = false } finally { g.dispose() }
+}
+function* geometryWarmParts(g) {
+  const mat = geoWarmPartMatGet(), part = new THREE.BufferGeometry(), mesh = new THREE.Mesh(part, mat), seen = new Set()
+  mesh.frustumCulled = false
+  const pieces = Object.values(g.attributes).filter(a => a && a.itemSize <= 4 && a.gpuType !== THREE.IntType && !(a.array instanceof Int32Array || a.array instanceof Uint32Array)).map(a => [a, null])
+  if (g.index && g.attributes.position) pieces.push([g.attributes.position, g.index])
+  if (!pieces.length) return false
+  const covered = Object.values(g.attributes).every(a => !a || pieces.some(p => p[0] === a)) && (!g.index || !!g.attributes.position) && !Object.values(g.morphAttributes || {}).some(m => m?.length)
+  try {
+    if (mat.userData.geoWarmFresh) { mat.userData.geoWarmFresh = false; if (renderer.compileAsync) { part.setAttribute('a', pieces[0][0]); try { yield renderer.compileAsync(mesh, geoWarmCam, geoWarmScene).catch(() => {}) } finally { part.deleteAttribute('a') } } }
+    for (const [a, index] of pieces) {
+      const buf = index || a.data || a, bytes = seen.has(buf) ? 0 : buf.array?.byteLength || 0
+      seen.add(buf)
+      if (!bytes) continue
+      try {
+        for (let t = 0; t < 180 && (!background.gate.open || !background.uploadSlot(bytes)); t++) yield 'frame'
+        if (graphics.state === 'lost' || renderer.getContext().isContextLost()) return false
+        part.setAttribute('a', a); if (index) part.setIndex(index)
+        part.setDrawRange(0, 3); geoWarmDraw(mesh)
+      } finally { part.deleteAttribute('a'); part.setIndex(null) }
+      yield 'frame'
+    }
+    return covered
+  } finally { part.dispose() }
+}
 let geoRushFrame = -1, geoRushKB = 0
 const geoRushSlot = bytes => { const fr = pageLife.frames, kb = bytes / 1024; if (geoRushFrame !== fr) { geoRushFrame = fr; geoRushKB = 0 } if (geoRushKB && geoRushKB + kb > 8192) return false; geoRushKB += kb; return true }
 const geoWarmPace = () => { const f = background.frames(5); return f.length > 1 ? (f[f.length - 1].t - f[0].t) / (f.length - 1) : 0 }
 function* geometryWarm(root, only = null, byteHint = 0, rush = false) {
   if (!GEO_WARM.on || renderHeadless || !renderer || !rawRender || graphics.state === 'lost') return
   geoWarmScene ||= new THREE.Scene(); geoWarmCam ||= new THREE.PerspectiveCamera(); geoWarmTarget ||= new THREE.WebGLRenderTarget(1, 1)
+  if (!geoWarmPartMat && !(phase === 'playing' && !startingGame)) geoWarmPartPrime()
   const meshes = only || []; if (!only) root.traverse(o => { if (o.isMesh && !o.isInstancedMesh && o.geometry?.attributes.position) meshes.push(o) })
   for (const o of meshes) {
-    const g = o.geometry, bytes = byteHint || geometryBytes({ traverse: fn => fn(o) }), mat = geoWarmMatFor(g)
+    const g = o.geometry, mat = geoWarmMatFor(g)
+    let bytes = byteHint || geometryBytes({ traverse: fn => fn(o) })
+    if (phase === 'playing' && !startingGame && !landingBusy() && !rush && !byteHint && bytes > GEO_PART_BYTES && geoWarmPartMatGet()) {
+      if (yield* geometryWarmParts(g)) { const reg = new THREE.Mesh(g, geoWarmHide ||= new THREE.MeshBasicMaterial({ visible: false })); reg.frustumCulled = false; geoWarmDraw(reg); GEO_WARM.meshes++; continue }
+      bytes = 0
+    }
     const proxy = new THREE.Mesh(g, mat); proxy.frustumCulled = false
     if (mat.userData.geoWarmFresh) {
       mat.userData.geoWarmFresh = false
@@ -19680,7 +19731,13 @@ function faustHeadStandIn(lod) {
 }
 const FAUST_STAND_IN_PX = 256
 function* faustHeadCompileIdle() {
-  for (let t = 0; t < 1800 && renderer.info.programs.some(p => !p.isReady()); t++) yield 'frame'
+  for (let t = 0; t < 1800; t++) {
+    const t0 = realNow()
+    let wait = false
+    for (const p of renderer.info.programs) if (!p.isReady() || realNow() - t0 > 2) { wait = true; break }
+    if (!wait) return
+    yield 'frame'
+  }
 }
 const FAUST_HEAD_LOD = { full: 320, low: 90, hold: 0.85, force: null }
 const faustLodV = new THREE.Vector3()
