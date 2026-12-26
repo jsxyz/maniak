@@ -7041,26 +7041,26 @@ const faustSm5 = (a, b, v) => { const t = v <= a ? 0 : v >= b ? 1 : (v - a) / (b
 function faustCityYRaw(C, x, z) {
   const m = Math.max(Math.abs(x), Math.abs(z)), outerLim = C.r0 - 38
   if (m >= outerLim) return 0
-  let mask = faustSm5(0, 300, outerLim - m) * faustSm5(198, 460, Math.hypot(x, z))
+  let mask = faustSm5(0, 300, outerLim - m) * (m >= 460 ? 1 : faustSm5(198, 460, Math.hypot(x, z)))
   if (mask <= 1e-5) return 0
   mask *= faustSm5(36, 300, Math.abs(x - C.xB)) * faustSm5(36, 300, Math.abs(z - C.zC))
   if (mask <= 1e-5) return 0
   for (let i = 0; i < C.chans.length; i++) {
     const r = C.chans[i], dx = Math.max(0, r.a0 - x, x - r.a1), dz = Math.max(0, r.b0 - z, z - r.b1)
-    mask *= faustSm5(56, 320, Math.hypot(dx, dz))
+    if (!(dx >= 320 || dz >= 320)) mask *= faustSm5(56, 320, Math.hypot(dx, dz))
     if (mask <= 1e-5) return 0
   }
   for (let i = 0; i < C.stations.length; i++) {
     const s = C.stations[i]
-    mask *= faustSm5(58, 280, Math.hypot(x - s[0], z - s[1]))
+    if (!(Math.abs(x - s[0]) >= 280 || Math.abs(z - s[1]) >= 280)) mask *= faustSm5(58, 280, Math.hypot(x - s[0], z - s[1]))
     if (mask <= 1e-5) return 0
   }
-  { const p = C.parkBox, dx = Math.max(0, p[0] - x, x - p[2]), dz = Math.max(0, p[1] - z, z - p[3]); mask *= faustSm5(20, 240, Math.hypot(dx, dz)) }
-  if (C.prisonPt) mask *= faustSm5(68, 260, Math.hypot(x - C.prisonPt[0], z - C.prisonPt[1]))
+  { const p = C.parkBox, dx = Math.max(0, p[0] - x, x - p[2]), dz = Math.max(0, p[1] - z, z - p[3]); if (!(dx >= 240 || dz >= 240)) mask *= faustSm5(20, 240, Math.hypot(dx, dz)) }
+  if (C.prisonPt && !(Math.abs(x - C.prisonPt[0]) >= 260 || Math.abs(z - C.prisonPt[1]) >= 260)) mask *= faustSm5(68, 260, Math.hypot(x - C.prisonPt[0], z - C.prisonPt[1]))
   if (mask <= 1e-5) return 0
   let h = 0
   for (let i = 0; i < C.peaks.length; i++) {
-    const [cx, cz, amp, rx, rz, cs, sn] = C.peaks[i]
+    const pk = C.peaks[i], cx = pk[0], cz = pk[1], amp = pk[2], rx = pk[3], rz = pk[4], cs = pk[5], sn = pk[6]
     const ux = ((x - cx) * cs + (z - cz) * sn) / rx, uz = (-(x - cx) * sn + (z - cz) * cs) / rz, d2 = ux * ux + uz * uz
     if (d2 < 3.6) h += amp * Math.exp(-d2 * 1.15)
   }
@@ -7095,10 +7095,13 @@ function faustPlanY(P, x, z) {
   }
   return y
 }
+const faustGyKeys = new Map()
 function faustGroundY(x, z) {
   const F = typeof faustState !== 'undefined' && faustState
   if (!F || Math.max(Math.abs(x), Math.abs(z)) >= F.S * 48 - 60) return 0
-  const ci = Math.floor((x + F.S * 48) / 96), cj = Math.floor((z + F.S * 48) / 96), c = F.chunks?.get(faustKey(ci, cj))
+  const ci = Math.floor((x + F.S * 48) / 96), cj = Math.floor((z + F.S * 48) / 96), kn = ci * 65536 + cj
+  let ks = faustGyKeys.get(kn); if (ks === undefined) faustGyKeys.set(kn, ks = faustKey(ci, cj))
+  const c = F.chunks?.get(ks)
   return c?.plan ? faustPlanY(c.plan, x, z) : faustCityY(F.seed, x, z, F.S)
 }
 function faustCarQuat(x, z, yaw) {
@@ -30262,8 +30265,9 @@ function putObject(o, s) {
 }
 
 const ridden = id => (p => p !== undefined && p !== myId)(objSeats.get(id * 8))
+const rideLowOf = new WeakMap()
 const ledCar = o => trafficRemote.get(o.id)?.[1] === 1 && !o.riders?.includes(myId)
-const rideOf = c => (r => r && { ...r, V: vehicleOf(r.K), R: objR(r.K), at0: hullAt(r.K), low: Math.min(...carPts(r.K, vehicleOf(r.K).wheels, hullAt(r.K)).map(p => p[1])),
+const rideOf = c => (r => r && { ...r, V: vehicleOf(r.K), R: objR(r.K), at0: hullAt(r.K), low: rideLowOf.get(r.K) ?? rideLowOf.set(r.K, Math.min(...carPts(r.K, vehicleOf(r.K).wheels, hullAt(r.K)).map(p => p[1]))).get(r.K),
   vs: (w => w ? Math.hypot(w[7], w[9]) : 0)(objVel?.get(r.id)) })(c.ride && (simView() ? viewObjects() : objectsAt(renderT)).find(o => o.id === c.ride[0] && vehicleOf(o.K)))
 function predictObjects(c, lead = 0) {
   const seats = new Set([...objSeats].map(([s, p]) => 2 * (s >> 3) + (p === myId))), seated = (id, mine) => seats.has(2 * id + mine)
@@ -30312,7 +30316,7 @@ function stepObjects() {
       inWorld(o); teleportBody(o.body, ...o.at, null, [0, 0, 0], [0, 0, 0]); o.body.activate()
       continue
     }
-    Object.assign(o, { x, y, z, q: [q.x(), q.y(), q.z(), q.w()] })
+    o.x = x; o.y = y; o.z = z; o.q = [q.x(), q.y(), q.z(), q.w()]
     o.row = (o.k ?? '') + ',' + (o.id ?? '') + ',' + r2(x) + ',' + r2(y) + ',' + r2(z) + ',' + Math.round(o.q[0] * OBJ_Q) + ',' + Math.round(o.q[1] * OBJ_Q) + ',' + Math.round(o.q[2] * OBJ_Q) + ',' + Math.round(o.q[3] * OBJ_Q)
   }
   if (sunk) for (const o of sunk) lootRetire(o)
@@ -30714,18 +30718,19 @@ function leave(c, o, i) {
   c.warp = (c.warp || 0) + 1
   restoreChar(c, ...p, v.x(), v.y(), v.z())
 }
+const driveFwTmp = [0, 0, 0], driveRtTmp = [0, 0, 0]
 function driveStep(c, inp) {
   const s = seatOf(c)
   if (!s || s[1]) return
   if (s[0].V.fly) return
   if (s[0].V.sail) return
   if (inp.released) inp = { ...inp, j: true }
-  const o = s[0], V = o.V, W = V.wheels, v = o.body.getLinearVelocity(), fw = rotq(o.q, [0, 0, -1]), go = v.x() * fw[0] + v.y() * fw[1] + v.z() * fw[2]
+  const o = s[0], V = o.V, W = V.wheels, v = o.body.getLinearVelocity(), fw = rotqTo(driveFwTmp, o.q, 0, 0, -1), go = v.x() * fw[0] + v.y() * fw[1] + v.z() * fw[2]
   let f = clamp(inp.f || 0, -1, 1), brake = 0
   if (f * go < -0.5) { brake = 1; f = 0 }
   else f *= clamp(((f > 0 ? V.speed : V.speed * drive(V, 'reverse')) - Math.abs(go)) / 4, 0, 1)
   const hand = o.hand = clamp((o.hand || 0) + TICK / (inp.j ? 0.08 : -drive(V, 'handBack')), 0, 1), base = Math.max(...W.at.map(a => a[2])) - W.at[0][2], B = [].concat(V.brake)
-  const rt = rotq(o.q, [1, 0, 0]), slipA = Math.atan2(Math.abs(v.x() * rt[0] + v.z() * rt[2]), Math.max(Math.abs(go), 0.1)), yw = o.body.getAngularVelocity().y()
+  const rt = rotqTo(driveRtTmp, o.q, 1, 0, 0), slipA = Math.atan2(Math.abs(v.x() * rt[0] + v.z() * rt[2]), Math.max(Math.abs(go), 0.1)), yw = o.body.getAngularVelocity().y()
   const lock = Math.min(V.steer, Math.atan(base * drive(V, 'turn') / Math.max(go * go, 1)) + (clamp(inp.r || 0, -1, 1) * yw > 0 && Math.abs(yw) > 0.3 ? Math.min(slipA, 0.5) : 0)), want = -clamp(inp.r || 0, -1, 1) * lock, was = o.steer || 0
   const out = !inp.j && want * (want - was) > 0 && (want * was < 0 || Math.abs(yw) < 0.4)
   const rate = lock / drive(V, out ? 'turnIn' : 'steerTime') * TICK * (Math.abs(want) < Math.abs(was) ? 2 : 1)
@@ -31269,13 +31274,15 @@ function parkedSeeds(x, z) {
   const A = F.S * 48, ci = Math.floor((x + A) / 96), cj = Math.floor((z + A) / 96)
   for (let i = ci - 1; i <= ci + 1; i++) for (let j = cj - 1; j <= cj + 1; j++) for (const r of parkedCellRows(i, j)) parked.set(Math.round(2 * r.x) + ' ' + Math.round(2 * r.z), r.seed)
 }
+const parkedSpotAt = new Map()
 function parkedDark(o) {
   if (o.id === undefined) return false
   if (isHost) return o.parkRow !== undefined
   const k = objFirst.get(o.id)
   if (k === undefined || !parked.has(k) || seatedIn(o.id)) return false
-  const [a, b] = k.split(' ')
-  return Math.abs(o.x - a / 2) + Math.abs(o.z - b / 2) < PARKED.moved + 0.25
+  let c = parkedSpotAt.get(k)
+  if (!c) { const [a, b] = k.split(' '); if (parkedSpotAt.size >= 4096) parkedSpotAt.clear(); parkedSpotAt.set(k, c = [a / 2, b / 2]) }
+  return Math.abs(o.x - c[0]) + Math.abs(o.z - c[1]) < PARKED.moved + 0.25
 }
 const PARKED_LENS = { cells: [[2, 1, 0x3e3d3a], [3, 1, 0x380806], [4, 1, 0x3c2507], [5, 1, 0x403c34], [1, 4, 0x56534c], [2, 4, 0x3e3d3a]], rough: 0.55, made: new Map() }
 const parkedLensLit = new WeakMap()
@@ -31791,17 +31798,21 @@ function trafficGridOk(g) {
   for (const p of g.veh) if (objs[g.idx.get(p)] !== p) return false
   return true
 }
+const trafficNearIx = [], trafficIxAsc = (a, b) => a - b
 function trafficObjsNear(o, r) {
   const g = trafficGrid
   if (!trafficGridOk(g)) return objs
   const x0 = Math.floor((o.x - r) / TRAFFIC_CELL), x1 = Math.floor((o.x + r) / TRAFFIC_CELL), z0 = Math.floor((o.z - r) / TRAFFIC_CELL), z1 = Math.floor((o.z + r) / TRAFFIC_CELL)
   const out = []
-  for (let cx = x0; cx <= x1; cx++) for (let cz = z0; cz <= z1; cz++) { const c = g.cells.get(cx * 65536 + cz); if (c) for (const p of c) out.push(p) }
-  const idx = g.idx
-  for (const p of out) if (objs[idx.get(p)] !== p) return objs
-  return out.sort((p, q) => idx.get(p) - idx.get(q))
+  const idx = g.idx, ix = trafficNearIx
+  ix.length = 0
+  for (let cx = x0; cx <= x1; cx++) for (let cz = z0; cz <= z1; cz++) { const c = g.cells.get(cx * 65536 + cz); if (c) for (const p of c) { const i = idx.get(p); if (objs[i] !== p) return objs; ix.push(i) } }
+  ix.sort(trafficIxAsc)
+  for (let k = 0; k < ix.length; k++) out.push(objs[ix[k]])
+  return out
 }
 const trafficVehicles = () => trafficGridOk(trafficGrid) ? trafficGrid.veh : objs
+const trafficNearF = [0, 0, 0]
 function trafficThink(o, dt, people) {
   const a = o.traffic, e = a.edge, fw = rotq(o.q, [0, 0, -1]), yaw = Math.atan2(-fw[0], -fw[2]), speed = speedOf(o)
   const along = (o.x - e.from.x) * e.dx + (o.z - e.from.z) * e.dz, left = e.length - along
@@ -31865,7 +31876,7 @@ function trafficThink(o, dt, people) {
   for (const p of near) if (p !== o && p.heldBy === undefined) {
     if (Math.abs(p.x - o.x) > 60 || Math.abs(p.z - o.z) > 60) continue
     if (!p.V) { obstacle(p.x, p.y, p.z, p.R, p.R, p); continue }
-    const f = rotq(p.q, [0, 0, -1]), along = Math.abs(f[0] * fw[0] + f[2] * fw[2]), across = Math.abs(f[0] * -fw[2] + f[2] * fw[0])
+    const f = rotqTo(trafficNearF, p.q, 0, 0, -1), along = Math.abs(f[0] * fw[0] + f[2] * fw[2]), across = Math.abs(f[0] * -fw[2] + f[2] * fw[0])
     obstacle(p.x, p.y, p.z, across * p.V.l / 2 + along * p.V.w / 2, along * p.V.l / 2 + across * p.V.w / 2, p)
   }
   const pathGap = (x, z, r) => {
@@ -32734,6 +32745,7 @@ function trafficSeatFit(v, K) {
   }
   seatPose(v.fit.a, v.fit.R)
 }
+const trafficSeatAtOut = [0, 0, 0], trafficFwdOut = [0, 0, 0]
 function trafficDrawOne(id, hasDriver, ex, byId, list, t, M) {
   trafficKnown.add(id)
   const o = byId ? byId.get(id) : list.find(v => v.id === id); if (!o) return
@@ -32746,8 +32758,8 @@ function trafficDrawOne(id, hasDriver, ex, byId, list, t, M) {
   } else {
     V = vehicleOf(OBJECTS[o.k]); if (!V) return
     trafficSeatObj.x = o.x; trafficSeatObj.y = o.y; trafficSeatObj.z = o.z; trafficSeatObj.q = o.q; trafficSeatObj.at0 = hullAt(OBJECTS[o.k])
-    const p = seatAt(trafficSeatObj, V.seats[0]); x = p[0]; y = p[1] + 0.1032; z = p[2]
-    const f = rotq(o.q, trafficFwd); yaw = Math.atan2(-f[0], -f[2])
+    const st = V.seats[0], a0 = trafficSeatObj.at0, p = rotqTo(trafficSeatAtOut, o.q, st[0] - a0[0], st[1] - a0[1], st[2] - a0[2]); p[0] += o.x; p[1] += o.y; p[2] += o.z; x = p[0]; y = p[1] + 0.1032; z = p[2]
+    const f = rotqTo(trafficFwdOut, o.q, trafficFwd[0], trafficFwd[1], trafficFwd[2]); yaw = Math.atan2(-f[0], -f[2])
   }
   const dx = x - camera.position.x, dy = y - camera.position.y, dz = z - camera.position.z
   if (dx * dx + dy * dy + dz * dz > 65 * 65) return
@@ -35397,19 +35409,22 @@ function drawSeat(m, c, seat, list) {
   return true
 }
 function drawTurned(m, c, on, dt, ticks) {
-  let k = wallTurns.get(m) || 0, r = wallRolls.get(m) || 0, th = 0, yaw = 0
+  let k = wallTurns.get(m) || 0, r = wallRolls.get(m) || 0, th = 0, yaw = 0, px = 0, py = 0, pz = 0
   const h = c.h ?? GAME.participant(c.id, c.cid).h, n = ticks ? ticks.length : 1
-  const step = (c, on, dt) => {
-    k = eased(k, on, dt)
-    if (c.rpn) { th = k * c.lean; yaw = Math.atan2(c.rpn[0], c.rpn[1]); r = 0; const d = RAPPEL.body * Math.sin(th) - RAPPEL.face * k; return [c.x + c.rpn[0] * d, c.y - RAPPEL.body * (1 - Math.cos(th)), c.z + c.rpn[1] * d] }
-    th = k * Math.PI / 2; yaw = c.wy ?? c.yaw
-    const s = Math.sin(yaw), q = Math.cos(yaw), [ax, ay, az] = on ? [s, 0, q] : [0, 1, 0]
-    const want = on ? Math.atan2((c.vz || 0) * s - (c.vx || 0) * q, c.vy || 0) : 0, e = r + Math.atan2(Math.sin(want - r), Math.cos(want - r)) * timeShare(dt, TICK / WALL_EASE)
-    r = Math.atan2(Math.sin(e), Math.cos(e))
-    return [c.x - ax * h + Math.sin(th) * s * h, c.y - ay * h + Math.cos(th) * h, c.z - az * h + Math.sin(th) * q * h]
+  for (let i = 0, end = n > 1 ? n - 1 : 0; i <= end; i++) {
+    const last = i === end, o = last ? c : ticks[i], oOn = last ? on : o.turned, oDt = last ? (ticks ? n && TICK : dt) : TICK
+    k = eased(k, oOn, oDt)
+    if (o.rpn) { th = k * o.lean; yaw = Math.atan2(o.rpn[0], o.rpn[1]); r = 0; const d = RAPPEL.body * Math.sin(th) - RAPPEL.face * k; px = o.x + o.rpn[0] * d; py = o.y - RAPPEL.body * (1 - Math.cos(th)); pz = o.z + o.rpn[1] * d }
+    else {
+      th = k * Math.PI / 2; yaw = o.wy ?? o.yaw
+      const s = Math.sin(yaw), q = Math.cos(yaw), ax = oOn ? s : 0, ay = oOn ? 0 : 1, az = oOn ? q : 0
+      const want = oOn ? Math.atan2((o.vz || 0) * s - (o.vx || 0) * q, o.vy || 0) : 0, e = r + Math.atan2(Math.sin(want - r), Math.cos(want - r)) * timeShare(oDt, TICK / WALL_EASE)
+      r = Math.atan2(Math.sin(e), Math.cos(e))
+      px = o.x - ax * h + Math.sin(th) * s * h; py = o.y - ay * h + Math.cos(th) * h; pz = o.z - az * h + Math.sin(th) * q * h
+    }
+    if (!last) { o.px = px; o.py = py; o.pz = pz }
   }
-  for (let i = 0; i < n - 1; i++) { const s = ticks[i]; [s.px, s.py, s.pz] = step(s, s.turned, TICK) }
-  m.position.set(...step(c, on, ticks ? n && TICK : dt))
+  m.position.set(px, py, pz)
   wallTurns.set(m, k); wallRolls.set(m, r)
   const sr = Math.sin(r / 2), cr = Math.cos(r / 2), sy = Math.sin(yaw / 2), cy = Math.cos(yaw / 2), sx = Math.sin(th / 2), cx = Math.cos(th / 2), x = cy * sx, y = sy * cx, z = -sy * sx, w = cy * cx
   if (k) m.quaternion.set(x * cr - z * sr, w * sr + y * cr, z * cr + x * sr, w * cr - y * sr)
@@ -37145,14 +37160,14 @@ function inkTarget(width, height, outlines, displayWidth = width, displayHeight 
   if (inkPost.outlines && !inkPost.field && (inkPost.aaTarget.width !== displayWidth || inkPost.aaTarget.height !== displayHeight)) inkPost.aaTarget.setSize(displayWidth, displayHeight)
   return inkPost
 }
+const inkNormalSkip = m => !m.depthWrite || m.alphaTest > 0 || (m.userData?.ghostDither && m.opacity < 1) || (m.userData?.periodFade && !m.userData.periodAttribute && m.userData.periodFade.value[1] <= m.userData.periodFade.value[0])
 function inkNormals(render, s, cam, post) {
   const sky = faustState?.skyScene, hidden = [], previous = s.overrideMaterial, skyPrevious = sky?.overrideMaterial
   const background = s.background, clear = renderer.getClearColor(new THREE.Color()), alpha = renderer.getClearAlpha()
   const shadowUpdate = renderer.shadowMap.autoUpdate, shadowNeeds = renderer.shadowMap.needsUpdate
   const beforeRender = s.onBeforeRender, skyDraw = faustState?.lastSkyDraw
   for (const root of [s, sky]) root?.traverse(o => {
-    const materials = Array.isArray(o.material) ? o.material : [o.material]
-    if (o.visible && o.material && (!o.isMesh || materials.every(m => !m.depthWrite || m.alphaTest > 0 || (m.userData?.ghostDither && m.opacity < 1) || (m.userData?.periodFade && !m.userData.periodAttribute && m.userData.periodFade.value[1] <= m.userData.periodFade.value[0])))) { hidden.push(o); o.visible = false }
+    if (o.visible && o.material && (!o.isMesh || (Array.isArray(o.material) ? o.material : (inkOne[0] = o.material, inkOne)).every(inkNormalSkip))) { hidden.push(o); o.visible = false }
   })
   try {
     s.onBeforeRender = () => {}
@@ -39355,14 +39370,33 @@ function* realEnvironmentSteps(R) {
 }
 function realPlaceLamps(R, cam, n) {
   const F = faustState, p = cam.position, f = cam.getWorldDirection(R.v3), list = R.lampList; list.length = 0
-  if (F) for (const c of F.chunks.values()) if (c.visual) {
+  let top = Number.isInteger(n) && n > 0
+  if (F && top) for (const c of F.chunks.values()) {
+    if (!top) break
+    if (!c.visual) continue
     const sites = faustLamp.sites.get(c.key) || faustLamps(c.plan)
     for (let q = 0; q < sites.length; q += 4) {
       const x = sites[q], z = sites[q + 2], dx = x - p.x, dz = z - p.z
-      list.push([(dx * dx + dz * dz + (8.5 - p.y) ** 2) * (dx * f.x + dz * f.z > -8 ? 1 : 4), x, z])
+      const d = (dx * dx + dz * dz + (8.5 - p.y) ** 2) * (dx * f.x + dz * f.z > -8 ? 1 : 4)
+      if (d !== d) { top = false; break }
+      let i = list.length
+      if (i >= n && !(d < list[i - 1][0])) continue
+      while (i > 0 && d < list[i - 1][0]) i--
+      list.splice(i, 0, [d, x, z])
+      if (list.length > n) list.length = n
     }
   }
-  list.sort((a, b) => a[0] - b[0])
+  if (!top) {
+    list.length = 0
+    if (F) for (const c of F.chunks.values()) if (c.visual) {
+      const sites = faustLamp.sites.get(c.key) || faustLamps(c.plan)
+      for (let q = 0; q < sites.length; q += 4) {
+        const x = sites[q], z = sites[q + 2], dx = x - p.x, dz = z - p.z
+        list.push([(dx * dx + dz * dz + (8.5 - p.y) ** 2) * (dx * f.x + dz * f.z > -8 ? 1 : 4), x, z])
+      }
+    }
+    list.sort((a, b) => a[0] - b[0])
+  }
   R.litLamps = list.slice(0, n)
 }
 function realGlobeMaterial(orig) {
@@ -41012,7 +41046,11 @@ function* bodySteps(M, id, cid, key, C) {
 }
 function bodyFor(M, id, cid, key, C) { return drain(bodySteps(M, id, cid, key, C)) }
 
-function avatarFor(id, cid, cap, body) { return drain(avatarSteps(id, cid, cap, body)) }
+function avatarFor(id, cid, cap, body) {
+  const a = avatars.get(id)
+  if (a && a.cid === cid) { const M = modelFor(id, cid); if (a.model === (M.kind === 'built' || !!M.proto)) { updateCap(a, cap, id); return a.mesh } }
+  return drain(avatarSteps(id, cid, cap, body))
+}
 function* avatarSteps(id, cid, cap, body) {
   const M = modelFor(id, cid)
   const prof = profOf(id, cid)
@@ -41784,6 +41822,7 @@ function restoreSeatAim(a) {
 }
 
 
+const animShift0 = [0, 0, 0]
 function setAnim(id, want, dt, t, hold, still, ticks, shift) {
   if (hold === 'ceiling') want = 'ceiling'
   const a = avatars.get(id)
@@ -41795,7 +41834,7 @@ function setAnim(id, want, dt, t, hold, still, ticks, shift) {
     avatarDetail(id, distance > (a.far ? 32 : 40))
   }
   if (id >= 0) drawAvatarShadow(a)
-  const m = a.mesh.position, sh = shift || [0, 0, 0]
+  const m = a.mesh.position, sh = shift || animShift0
   a.hasTicks = !!ticks
   if (ticks) {
     const n = ticks.length
@@ -42621,9 +42660,10 @@ function rigAction(R, name) {
   return x
 }
 function rigPose(R, clip, time, w, mask) {
-  const key = clip.name + (mask ? ':' + mask.source : ':all')
-  let list = R.poses.get(key)
-  if (!list) R.poses.set(key, list = clip.tracks.flatMap(tr => {
+  let byMask = R.poses.get(mask || null)
+  if (!byMask) R.poses.set(mask || null, byMask = new Map())
+  let list = byMask.get(clip.name)
+  if (!list) byMask.set(clip.name, list = clip.tracks.flatMap(tr => {
     const dot = tr.name.lastIndexOf('.'), bone = R.bones.get(tr.name.slice(0, dot)), path = tr.name.slice(dot + 1)
     if (!bone || mask && !mask.test(bone.name) || path !== 'quaternion' && !(path === 'position' && (bone.name === 'pelvis' || bone.name.startsWith('clavicle_')))) return []
     return [[bone, path, tr.createInterpolant(new Float32Array(path === 'quaternion' ? 4 : 3))]]
@@ -44360,7 +44400,7 @@ function perfDrop(a) {
 }
 const perfEls = [], perfAt = new THREE.Vector3()
 function perfBubbles() {
-  const T = isHost ? now() : renderT, view = renderer?.domElement?.getBoundingClientRect()
+  const T = isHost ? now() : renderT, view = perfSays.size ? renderer?.domElement?.getBoundingClientRect() : undefined
   let k = 0
   for (const [id, s] of perfSays) {
     const age = T - s.at, a = avatars.get(id)
@@ -45070,20 +45110,23 @@ function periodInstInit(F) {
   }
   F.inst = { mat, tiles, meshes, queue: [], n: 0, counts: new Map() }
 }
+const periodInstNames = new WeakMap()
 function periodInstPush(F, P, o, H, r, dark, coverage, state, d) {
-  const I = F.inst, tile = I.tiles.get((P.paint ? P.paint.join(',') : '') + (dark ? ':1' : ':0'))
+  let nm = periodInstNames.get(P)
+  if (!nm) { const pk = P.paint ? P.paint.join(',') : '', ps = P.style + ':' + P.wheels + ':' + P.shape; periodInstNames.set(P, nm = { t0: pk + ':0', t1: pk + ':1', sk: ps, lods: [ps + ':0', ps + ':1', ps + ':2'] }) }
+  const I = F.inst, tile = I.tiles.get(dark ? nm.t1 : nm.t0)
   if (!tile) return false
   const L = periodLods(), a = periodBlend(state, 'body0', d, L[0]), b = Math.max(a, periodBlend(state, 'body1', d, L[1]))
   const r1 = coverage * a, r2 = coverage * b, r3 = coverage
-  const sk = P.style + ':' + P.wheels + ':' + P.shape
-  if (!I.meshes.has(sk + ':2')) return false
+  const sk = nm.sk, lods = nm.lods
+  if (!I.meshes.has(lods[2])) return false
   for (let lod = 0; lod < 3; lod++) {
     const lo = lod === 0 ? 0 : lod === 1 ? r1 : r2, hi = lod === 0 ? r1 : lod === 1 ? r2 : r3
-    if (hi > lo && (I.counts.get(sk + ':' + lod) || 0) >= PERIOD_INST_CAP) return false
+    if (hi > lo && (I.counts.get(lods[lod]) || 0) >= PERIOD_INST_CAP) return false
   }
   for (let lod = 0; lod < 3; lod++) {
     const lo = lod === 0 ? 0 : lod === 1 ? r1 : r2, hi = lod === 0 ? r1 : lod === 1 ? r2 : r3
-    if (hi > lo) I.counts.set(sk + ':' + lod, (I.counts.get(sk + ':' + lod) || 0) + 1)
+    if (hi > lo) I.counts.set(lods[lod], (I.counts.get(lods[lod]) || 0) + 1)
   }
   let q = I.queue[I.n]
   if (!q) I.queue[I.n] = q = { sk: '', x: 0, y: 0, z: 0, qx: 0, qy: 0, qz: 0, qw: 1, hx: 0, hy: 0, hz: 0, r: 4, tx: 0, ty: 0, r1: 0, r2: 0, r3: 0 }
@@ -45092,6 +45135,7 @@ function periodInstPush(F, P, o, H, r, dark, coverage, state, d) {
   q.hx = H.at[0]; q.hy = H.at[1]; q.hz = H.at[2]; q.r = r; q.tx = tile[0]; q.ty = tile[1]; q.r1 = r1; q.r2 = r2; q.r3 = r3
   return true
 }
+const periodLodNames = new Map()
 function periodInstFlush() {
   const F = periodFleet, I = F?.inst
   if (!I || !objGroup) return
@@ -45108,7 +45152,7 @@ function periodInstFlush() {
     for (let lod = 0; lod < 3; lod++) {
       const lo = lod === 0 ? 0 : lod === 1 ? c.r1 : c.r2, hi = lod === 0 ? c.r1 : lod === 1 ? c.r2 : c.r3
       if (hi <= lo) continue
-      const m = I.meshes.get(c.sk + ':' + lod)
+      const m = I.meshes.get((periodLodNames.get(c.sk) || periodLodNames.set(c.sk, [c.sk + ':0', c.sk + ':1', c.sk + ':2']).get(c.sk))[lod])
       if (!m || m.userData.n >= PERIOD_INST_CAP) continue
       const n = m.userData.n++
       m.setMatrixAt(n, T[0])
@@ -48627,8 +48671,8 @@ function drawChains(me, others, t) {
       const at = (i + 0.5) * pitch
       while (seg < points.length - 1 && at > lens[seg]) seg++
       const b = points[seg], a = points[seg - 1], k = (at - lens[seg - 1]) / Math.max(0.0001, lens[seg] - lens[seg - 1])
-      chainMatrix.position.set(...a.map((n, j) => n + (b[j] - n) * k))
-      chainDir.set(...b.map((n, j) => n - a[j])).normalize()
+      chainMatrix.position.set(a[0] + (b[0] - a[0]) * k, a[1] + (b[1] - a[1]) * k, a[2] + (b[2] - a[2]) * k)
+      chainDir.set(b[0] - a[0], b[1] - a[1], b[2] - a[2]).normalize()
       chainMatrix.quaternion.setFromUnitVectors(chainUp, chainDir)
       if (i % 2) chainMatrix.quaternion.multiply(chainTwist)
       chainMatrix.scale.setScalar(CHAIN_SCALE * big); chainMatrix.updateMatrix()
@@ -48646,7 +48690,7 @@ function drawChains(me, others, t) {
     v.heardPhase = 0; chainWhirlSound(id, null, false, 0)
     if (!avatars.has(id)) { v.root.removeFromParent(); v.near.dispose(); v.far.dispose(); chainViews.delete(id) }
   }
-  drawChainCracks(t,isHost?objs:objectsAt(renderT))
+  drawChainCracks(t,isHost||!chainMarksRemote.length?objs:objectsAt(renderT))
   for (const p of [me, ...others]) {
     const C = GAME.participant(p === me ? myId : p.id, p.cid), q = C.spring && clamp((p.springT || 0) / C.spring.full, 0, 1)
     if (!q || p.dead > 0) continue
@@ -50687,6 +50731,7 @@ function carEngineMix(u) {
   for (let i = 0; i < f0.length; i++) { w[i] = Math.sqrt(w[i] / n); r[i] = clamp(P / f0[i], 0.67, 1.5) }
   return carSndMixOut
 }
+const carSndFwdOut = [0, 0, 0]
 function carSounds(list, dt) {
   if (!actx || !(dt > 0)) return
   const t = actx.currentTime, live = sfxLive(), want = carSndWant, k = Math.min(1, dt / 0.1), kf = Math.min(1, dt / 0.04), ms = now(), seen = carSndSeen
@@ -50735,18 +50780,18 @@ function carSounds(list, dt) {
     S.fast = fast; S.dec += ((was - fast) / step - S.dec) * Math.min(1, step / 0.1); S.peak = Math.max(fast, S.peak - 20 * step)
     if (sp > 0.4) S.moved = ms
     if (!live) continue
-    const at = { x: o.x, y: o.y, z: o.z }, drop = S.peak - fast
+    const drop = S.peak - fast
     if (!kin && S.peak > 6 && drop > Math.max(5, S.peak * 0.45) && !(ms - S.crash < 800)) {
-      S.crash = ms; S.peak = fast; S.pend = null; sfxPlay('Car crash', at, 'world', clamp(drop / 16, 0.35, 1))
+      S.crash = ms; S.peak = fast; S.pend = null; sfxPlay('Car crash', { x: o.x, y: o.y, z: o.z }, 'world', clamp(drop / 16, 0.35, 1))
     } else if (!kin && !(ms - S.crash < 800)) {
       S.brake = S.dec > 7 && S.dec < 35 ? S.brake + step : 0
       if (fast > 6 && !(ms - S.skid < 1400)) {
-        const f = rotq(o.q, [0, 0, -1]), fl = Math.hypot(f[0], f[2]) || 1, side = Math.abs(S.vx * f[2] / fl - S.vz * f[0] / fl)
+        const f = rotqTo(carSndFwdOut, o.q, 0, 0, -1), fl = Math.hypot(f[0], f[2]) || 1, side = Math.abs(S.vx * f[2] / fl - S.vz * f[0] / fl)
         const skid = Math.max((side - CAR_SND.slip) / 6, S.brake >= 0.12 ? (S.dec - 7) / 10 : -1)
         if (skid > 0) { S.skid = ms; S.pend = [ms + CAR_SND.hold, clamp(0.4 + skid, 0.4, 1)] }
       }
     }
-    if (S.pend && ms >= S.pend[0]) { if (!kin && !(ms - S.crash < 800)) sfxPlay('Tyre screech', at, 'world', S.pend[1]); S.pend = null }
+    if (S.pend && ms >= S.pend[0]) { if (!kin && !(ms - S.crash < 800)) sfxPlay('Tyre screech', { x: o.x, y: o.y, z: o.z }, 'world', S.pend[1]); S.pend = null }
     if (d < CAR_SND.near && (d < 3 || ms - S.moved < 4000)) want.push([d, o, sp])
   }
   for (const id of carSnd.keys()) if (!seen.has(id)) carSnd.delete(id)
@@ -53596,6 +53641,7 @@ const tracks = new Map()
 const TRACK_KEEP = 8, TRACK_GONE_MS = 1500
 const SNAP_WIN_MS = 2000, SNAP_WIN_MAX = 256
 let snapArr = [], snapGap = 1000 / 30, snapLastT = 0, offBase = 0, interpD = INTERP_MS
+const snapLate = new Float64Array(SNAP_WIN_MAX)
 function noteSnap(t) {
   const at = now()
   snapArr.push({ at, off: at - t })
@@ -53607,8 +53653,10 @@ function noteSnap(t) {
   let base = Infinity
   for (const s of snapArr) base = Math.min(base, s.off)
   offBase = base
-  const late = snapArr.map(s => s.off - base).sort((a, b) => a - b)
-  interpD = clamp(snapGap + late[Math.floor(late.length * 0.95)] + 4, TICK * 1000, interpCap(snapGap))
+  const n = snapArr.length, late = snapLate.subarray(0, n)
+  for (let i = 0; i < n; i++) late[i] = snapArr[i].off - base
+  late.sort()
+  interpD = clamp(snapGap + late[Math.floor(n * 0.95)] + 4, TICK * 1000, interpCap(snapGap))
 }
 const extrapMs = () => TIER_MS + 2 * snapGap
 function trackAt(tr, t) {
@@ -53656,7 +53704,7 @@ function track(into, id, cap, t, p) {
 function takeObjects(o, t) {
   if (!Number.isFinite(t) || !flatList(o, 9, OBJ_MAX * 9)) return
   for (let i = 0; i < o.length; i += 9) {
-    const [k, id, x, y, z, ...q] = o.slice(i, i + 9), n = Math.hypot(...q)
+    const k = o[i], id = o[i + 1], x = o[i + 2], y = o[i + 3], z = o[i + 4], q = [o[i + 5], o[i + 6], o[i + 7], o[i + 8]], n = Math.hypot(q[0], q[1], q[2], q[3])
     if (!OBJECTS[k] || !Number.isInteger(id) || id < 0 || id >= OBJ_MAX) continue
     if (!OBJECTS[k].drive) for (let seat = 0; seat < 8; seat++) objSeats.delete(id * 8 + seat)
     const was = objTracks.get(id)?.at(-1).p[0], V = was !== k && vehicleOf(OBJECTS[was])
@@ -53664,7 +53712,7 @@ function takeObjects(o, t) {
     if (was === undefined && objFirst.has(id) && !parked.has(objFirst.get(id))) planSpots(x, z)
     if (V && OBJECTS[k].name === V.wreck) GAME.audio.play('boom', { x, y, z }, 'world', 1, 0, 0, OBJECTS[was].name)
     track(objTracks, id, OBJ_MAX, t, [k, clamp(x, -WORLD, WORLD), clamp(y, VOID_Y, Math.max(ARENA, LV.theme.lid)),
-      clamp(z, -WORLD, WORLD), ...(n > 1e-9 && n < Infinity ? q.map(v => v / n) : [0, 0, 0, 1])])
+      clamp(z, -WORLD, WORLD), n > 1e-9 && n < Infinity ? q[0] / n : 0, n > 1e-9 && n < Infinity ? q[1] / n : 0, n > 1e-9 && n < Infinity ? q[2] / n : 0, n > 1e-9 && n < Infinity ? q[3] / n : 1])
   }
 }
 function takeHeld(h) {
@@ -53724,8 +53772,8 @@ function objectsAt(t) {
     const a = on ? prev : tr[Math.max(0, j - 1)], b = tr[Math.min(j, tr.length - 1)], P = a.p, Q = b.p
     const u = b.t === a.t ? 1 : (t - a.t) / (b.t - a.t)
     const s = P[4] * Q[4] + P[5] * Q[5] + P[6] * Q[6] + P[7] * Q[7] < 0 ? -1 : 1
-    const v = P.map((x, i) => lerp(x, (i > 3 ? s : 1) * Q[i], u)), q = v.slice(4), n = Math.hypot(...q)
-    const r = { id, held, k: Q[0], K: OBJECTS[Q[0]], x: v[1], y: v[2], z: v[3], q: q.map(x => x / n), seed }
+    const qa = lerp(P[4], s * Q[4], u), qb = lerp(P[5], s * Q[5], u), qc = lerp(P[6], s * Q[6], u), qd = lerp(P[7], s * Q[7], u), n = Math.hypot(qa, qb, qc, qd)
+    const r = { id, held, k: Q[0], K: OBJECTS[Q[0]], x: lerp(P[1], Q[1], u), y: lerp(P[2], Q[2], u), z: lerp(P[3], Q[3], u), q: [qa / n, qb / n, qc / n, qd / n], seed }
     if (last.t < t && !on) settledAt.set(id, { at: last, r })
     out.push(r)
   }
@@ -54833,14 +54881,31 @@ function viewPose(c, v) {
   c.ceil = v.anim === 4 && !!C?.climb && !C.wallRun && ceilAbove(v.x, v.y, v.z, C.r, 0.1)
   c.wy = v.anim === 4 && C?.wallRun ? wallYawAt(v.x, v.y, v.z, C.h + C.r + 0.4) : undefined
 }
+const viewLeadTop = []
+function viewLeadPick() {
+  const a = viewLeads, n = a.length >> 1, m = n - Math.floor((n - 1) * 0.95), top = viewLeadTop
+  if (!n) return undefined
+  let c = 0
+  for (let i = 1; i < a.length; i += 2) {
+    const v = a[i]
+    if (c < m) {
+      let j = c++
+      while (j > 0 && top[j - 1] > v) { top[j] = top[j - 1]; j-- }
+      top[j] = v
+    } else if (v > top[0]) {
+      let j = 0
+      while (j + 1 < m && top[j + 1] < v) { top[j] = top[j + 1]; j++ }
+      top[j] = v
+    }
+  }
+  return top[0]
+}
 function viewClock(r, t) {
-  const cap = MAX_CATCHUP * TICK * 1000, step = Math.min(lastGapMs, cap), L = []
+  const cap = MAX_CATCHUP * TICK * 1000, step = Math.min(lastGapMs, cap)
   if (!buf.length || !snapLastT) return r + step
   viewLeads.push(t, t - snapLastT)
   while (viewLeads[0] < t - 2000) viewLeads.splice(0, 2)
-  for (let i = 1; i < viewLeads.length; i += 2) L.push(viewLeads[i])
-  L.sort((a, b) => a - b)
-  const want = t - L[Math.floor((L.length - 1) * 0.95)] - VIEW_PAD_MS, gap = want - r - step
+  const want = t - viewLeadPick() - VIEW_PAD_MS, gap = want - r - step
   if (Math.abs(gap) > VIEW_SNAP_MS) return want
   const most = Math.min(VIEW_GAIN * step, VIEW_GAIN_MS), gain = lastGapMs > cap ? 0 : most
   return r + step + clamp(gap * (1 - Math.exp(-step / 1000 * SYNC_RATE)), -most, gain)
@@ -56915,7 +56980,7 @@ function partsRecParse(r, a) {
 const partsGore = new Map(), partsGoreAt = new Map()
 const partsGoreOf = id => partsGore.get(id) | 0
 function partsGoreSet(id, m, T) { partsGore.delete(id); partsGore.set(id, m | 0); partsGoreAt.set(id, T); if (partsGore.size > 64) { const k = partsGore.keys().next().value; partsGore.delete(k); partsGoreAt.delete(k) } }
-const partsGoreWord = id => { const m = (slNow() - (partsGoreAt.get(id) ?? 0)) / 1000 > STREET.deadS + 5 && !slDeathOf(id, slNow()) ? 0 : partsGoreOf(id); if ((m & 12) !== 12) return m; const age = (slNow() - (partsGoreAt.get(id) ?? 0)) / 1000; return m + clamp(1 - age / 0.6, 0, 1) * 0.49 }
+const partsGoreWord = id => { if (!partsGoreOf(id)) return 0; const m = (slNow() - (partsGoreAt.get(id) ?? 0)) / 1000 > STREET.deadS + 5 && !slDeathOf(id, slNow()) ? 0 : partsGoreOf(id); if ((m & 12) !== 12) return m; const age = (slNow() - (partsGoreAt.get(id) ?? 0)) / 1000; return m + clamp(1 - age / 0.6, 0, 1) * 0.49 }
 const partsRecOk = a => (a[0] === 12 && a.length === 5 && a[3] >= 0 && a[3] < 32 || a[0] === 8 && (a.length === 8 || a.length === 10) || a[0] === 9 && (a.length === 18 || a.length === 19)) && a.every(Number.isFinite)
 const partsGrabbed = new Map()
 function partsStreetHeldBy(id) {
@@ -62921,13 +62986,16 @@ const slFrozen = new Map()
 let slFreezing = false
 let slDrops = 0, slDropPrev = 0, slDropFrame = 0
 const slLie = []
+const slLiePool = []
 function slLieNote(ag, p, cx, cz, T) {
   if (p.hidden || p.scale <= 0.01 || !(p.down || p.dead) || !slFrus.intersectsSphere(slSph.set(slV.set(p.x, (p.y || 0) + 1, p.z), 2.2))) return
   const d = Math.hypot(p.x - cx, p.z - cz), L = STREET.qualityLod[settings.quality] || STREET.lod, kit = slKit
   const km = kit && (ag.kind === SL_K.stray ? kit.dog : kit.bodies?.[ag.body] || kit.bodies?.[3]), C = km?.clips.get(p.clip)
   const lift = C?.abs || !km ? 0 : -(km.footY || 0) * p.scale * Math.cos(p.roll || 0)
-  slLie.push({ id: ag.id, kind: ag.kind, x: p.x, y: p.y + lift, z: p.z, yaw: p.yaw, roll: p.roll || 0, pitch: p.pitch || 0, base: [p.x, p.y, p.z], lift, path: 'instanced', lod: d < L[0] ? 0 : d < L[1] ? 1 : 2, dist: d,
-    clip: p.clip, ct: p.ct, fw: p.fw || 0, rec: p.rec ? p.rec.kind : null, tau: p.rec ? (T - p.rec.t) / 1000 : null, dead: !!p.dead, down: !!p.down, bike: p.bikeDown ? p.bikeDown.slice() : null })
+  const n = slLie.length, e = slLiePool[n] || (slLiePool[n] = { id: 0, kind: 0, x: 0, y: 0, z: 0, yaw: 0, roll: 0, pitch: 0, base: [0, 0, 0], lift: 0, path: 'instanced', lod: 0, dist: 0, clip: '', ct: 0, fw: 0, rec: null, tau: null, dead: false, down: false, bike: null })
+  e.id = ag.id; e.kind = ag.kind; e.x = p.x; e.y = p.y + lift; e.z = p.z; e.yaw = p.yaw; e.roll = p.roll || 0; e.pitch = p.pitch || 0; e.base[0] = p.x; e.base[1] = p.y; e.base[2] = p.z; e.lift = lift; e.lod = d < L[0] ? 0 : d < L[1] ? 1 : 2; e.dist = d
+  e.clip = p.clip; e.ct = p.ct; e.fw = p.fw || 0; e.rec = p.rec ? p.rec.kind : null; e.tau = p.rec ? (T - p.rec.t) / 1000 : null; e.dead = !!p.dead; e.down = !!p.down; e.bike = p.bikeDown ? p.bikeDown.slice() : null
+  slLie.push(e)
 }
 const slBodiesBuf = [], slBodyPool = []
 function slPanicTouchesBox(ag, p) {
@@ -63654,11 +63722,11 @@ function slLinesNear(x, z, R) {
   const st = slState, A = st.S * 48, out = []
   for (let k = Math.ceil((x - R - 32) / 96); k * 96 <= x + R + 32; k++) {
     const c = k * 96; if (Math.abs(c) >= A) continue
-    slBikeRuns('z', k).forEach(([s0, s1, w], ri) => { if (z + R >= s0 && z - R <= s1) out.push(slLine('z', c, 1, ri, s0, s1, w), slLine('z', c, -1, ri, s0, s1, w)) })
+    { const rs = slBikeRuns('z', k); for (let ri = 0; ri < rs.length; ri++) { const q = rs[ri]; if (z + R >= q[0] && z - R <= q[1]) out.push(q.slLp || (q.slLp = slLine('z', c, 1, ri, q[0], q[1], q[2])), q.slLn || (q.slLn = slLine('z', c, -1, ri, q[0], q[1], q[2]))) } }
   }
   for (let k = Math.ceil((z - R - 32) / 96); k * 96 <= z + R + 32; k++) {
     const c = k * 96; if (Math.abs(c) >= A) continue
-    slBikeRuns('x', k).forEach(([s0, s1, w], ri) => { if (x + R >= s0 && x - R <= s1) out.push(slLine('x', c, 1, ri, s0, s1, w), slLine('x', c, -1, ri, s0, s1, w)) })
+    { const rs = slBikeRuns('x', k); for (let ri = 0; ri < rs.length; ri++) { const q = rs[ri]; if (x + R >= q[0] && x - R <= q[1]) out.push(q.slLp || (q.slLp = slLine('x', c, 1, ri, q[0], q[1], q[2])), q.slLn || (q.slLn = slLine('x', c, -1, ri, q[0], q[1], q[2]))) } }
   }
   return festLines(out)
 }
@@ -82030,7 +82098,7 @@ function sendSnapshot(s, light = false) {
   const seats = JSON.stringify(objs.flatMap(o => o.V ? o.riders.flatMap((p, i) => p === undefined ? [] : [o.id, i, p]) : []))
   const held = JSON.stringify(objs.flatMap(o => o.heldBy === undefined ? [] : [o.id, o.heldBy]))
   const cars = trafficCars(), carIds = new Set(cars.map(o => o.id)), live = objLiveRow()
-  const tuned = JSON.stringify(objs.flatMap(o => o.V && o.radio !== RADIO_START ? [o.id, o.radio] : []))
+  const tuned = light ? '' : JSON.stringify(objs.flatMap(o => o.V && o.radio !== RADIO_START ? [o.id, o.radio] : []))
   const rows = s.P.map(r => ({ id: r[GAME.schema.col.id], json: JSON.stringify(wireRow(r)), state: rowState(r), c: players.get(r[GAME.schema.col.id]) }))
   const head = '{"k":"' + (light ? 'v' : 's') + '","t":' + JSON.stringify(s.t) + ',"P":['
   const rest = Object.assign({}, s, { k: undefined, t: undefined, P: undefined })
@@ -82388,6 +82456,13 @@ function weatherRoofs() {
     g.ix[s] = ix; g.iz[s] = iz; g.t[s] = t; g.o[s] = oy; g.y[s] = d < K.range - 0.01 ? oy + d : -1e9
   }
 }
+function dockCanopyNear(x, z, pad) {
+  const F = faustState
+  if (!F) return false
+  for (const ch of faustChannels(F.seed, F.S).list) if (Math.abs((ch.axis ? x : z) - ch.c) <= 22.0 + pad) return true
+  for (const b of faustWater(F.seed, F.S).bodies) if (b.docks) for (const k of b.docks) if (Math.abs(x - k.x) <= 16 + pad && Math.abs(z - k.z) <= 16 + pad) return true
+  return false
+}
 function dockCanopyAt(x, y, z) {
   const F = faustState
   if (!F) return false
@@ -82401,7 +82476,7 @@ function dockCanopyAt(x, y, z) {
       if (p.kind === 'canal_dock' && au >= 14.05 && au <= 17.35 && Math.abs(s - (p.s + p.stairDir * 2.2)) <= 3.4 && y < p.deck + 3.45) return true
     }
   }
-  for (const b of faustWater(F.seed, F.S).bodies) for (const k of b.docks || []) {
+  for (const b of faustWater(F.seed, F.S).bodies) if (b.docks) for (const k of b.docks) {
     if (!(k.len >= 40 || k.id.endsWith(':d:0')) || Math.abs(x - k.x) > 16 || Math.abs(z - k.z) > 16) continue
     const dx = -Math.cos(k.a), dz = -Math.sin(k.a), sx = -dz, sz = dx, rx = x - k.x, rz = z - k.z
     const ll = rx * dx + rz * dz, vv = rx * sx + rz * sz
@@ -82462,8 +82537,8 @@ function faustBuildingIndoor(x, y, z) {
   }
   return false
 }
-function weatherUnder(x, y, z) {
-  if (skyLairIndoor(x, y, z) || dockCanopyAt(x, y, z) || faustPortIndoor(x, y, z) || rainInBuilding(x, y, z)) return 1
+function weatherUnder(x, y, z, dockFar) {
+  if (skyLairIndoor(x, y, z) || !dockFar && dockCanopyAt(x, y, z) || faustPortIndoor(x, y, z) || rainInBuilding(x, y, z)) return 1
   const R = rainState, g = R.g
   if (!g) return R.indoor
   const ix = Math.floor(x / ROOF.cell), iz = Math.floor(z / ROOF.cell), s = roofSlot(ix, iz)
@@ -82555,6 +82630,7 @@ function rainDraw(dt, level, fx, look) {
   const pix = 1.3 * 2 * Math.tan(camera.fov * Math.PI / 360) / Math.max(1, renderer.domElement.height)
   const near0 = look.near?.[0] ?? 0.7, nearSpan = look.near?.[1] ?? 2.5, wpx = look.wpx || 0
   rainBoxesFill(c.x, c.z, RAIN.box * 0.5 + 6)
+  const dockFar = !dockCanopyNear(c.x, c.z, RAIN.box * 0.5 + 1)
   for (let i = 0; i < n; i++) {
     const v = A.v[i]
     const rx = rainWrap(A.x[i] + R.ox - c.x, B) - B / 2, rz = rainWrap(A.z[i] + R.oz - c.z, B) - B / 2
@@ -82568,7 +82644,7 @@ function rainDraw(dt, level, fx, look) {
     const k = i * 12
     pa[k] = px - sx; pa[k + 1] = py - sy; pa[k + 2] = pz - sz; pa[k + 3] = px + sx; pa[k + 4] = py + sy; pa[k + 5] = pz + sz
     pa[k + 6] = tx - sx; pa[k + 7] = ty - sy; pa[k + 8] = tz - sz; pa[k + 9] = tx + sx; pa[k + 10] = ty + sy; pa[k + 11] = tz + sz
-    const near = Math.min(1, Math.max(0, (dist - near0) / nearSpan)), far = 1 - Math.min(1, Math.max(0, (dist - 14) / 16)), under = weatherUnder(px, py, pz) || (rainBoxesN > 0 && rainInBuilding(tx, ty, tz) ? 1 : 0), a = amax * A.a[i] * near * far * (1 - weatherInside(rx, rz)) * (1 - Math.max(under, cab ? weatherCabin(px, py, pz, me, gy) : 0))
+    const near = Math.min(1, Math.max(0, (dist - near0) / nearSpan)), far = 1 - Math.min(1, Math.max(0, (dist - 14) / 16)), under = weatherUnder(px, py, pz, dockFar) || (rainBoxesN > 0 && rainInBuilding(tx, ty, tz) ? 1 : 0), a = amax * A.a[i] * near * far * (1 - weatherInside(rx, rz)) * (1 - Math.max(under, cab ? weatherCabin(px, py, pz, me, gy) : 0))
     const q = i * 16, col = i & 1 ? col1 : col0
     ka[q] = col[0]; ka[q + 1] = col[1]; ka[q + 2] = col[2]; ka[q + 3] = a
     ka[q + 4] = col[0]; ka[q + 5] = col[1]; ka[q + 6] = col[2]; ka[q + 7] = a
