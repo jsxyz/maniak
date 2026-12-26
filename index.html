@@ -15824,7 +15824,7 @@ function faustReset() {
   faustState = { seed: LV.grow.seed, S: LV.grow.S, chunks: new Map(), skyline: null, materials: null,
     stats: { plans: 0, dropped: 0, maxPlanMs: 0, maxPhysicsMs: 0, maxVisualMs: 0, maxStreamMs: 0, maxTickMs: 0, maxFrameMs: 0 },
     last: '', revision: 0, ringStamp: '' }
-  dsReset(); slReset(); festReset()
+  dsReset(); slReset(); festReset(); econReset()
 }
 function faustChunkNear(F, ci, cj) {
   const p = camera?.position, A = F.S * 48, x0 = ci * 96 - A, z0 = cj * 96 - A
@@ -74999,7 +74999,11 @@ const ECON = {
 const ECON_ID = { gun: Object.fromEntries(Object.keys(ECON.price.gun).map(n => [n, gunNamed(n)])), heal: Object.fromEntries(Object.keys(ECON.price.heal).map(n => [n, healNamed(n)])),
   power: Object.fromEntries(Object.keys(ECON.price.power).map(n => [n, powerNamed(n)])) }
 const econId = (k, n) => (k === 'gun' ? gunNamed(n) : k === 'heal' ? healNamed(n) : powerNamed(n)) || ECON_ID[k]?.[n] || 0
-const econState = { t: 0, shops: new Map(), dumps: [], open: new Set(), tagPrep: false, log: [] }
+const econState = { t: 0, shops: new Map(), dumps: [], open: new Set(), recent: [], tagPrep: false, log: [] }
+function econReset() {
+  for (let i = pickups.length - 1; i >= 0; i--) if (pickups[i].econ) pickups.splice(i, 1)
+  econState.t = 0; econState.shops.clear(); econState.dumps.length = 0; econState.open.clear(); econState.recent.length = 0; econState.log.length = 0
+}
 const econLog = (what, o) => { const L = econState.log; L.push({ t: Math.round(tickAt || now()), what, ...o }); if (L.length > 24) L.shift() }
 Object.assign(PROP_MODELS, {
   Bills(k) {
@@ -75169,6 +75173,7 @@ function econDump(d, c) {
   econState.open.add(d.key)
   const st = econStash(d)
   if (!st) return
+  if (!econState.recent.includes(d.key)) { econState.recent.push(d.key); if (econState.recent.length > 16) econState.recent.shift() }
   const feet = c.y - c.h - c.r, [ux, uz] = econOut(d, feet), sx = d.x + ux * d.out + uz * (Math.random() - 0.5) * 0.6, sz = d.z + uz * d.out - ux * (Math.random() - 0.5) * 0.6, gy = econGround(sx, feet, sz)
   if (st[0] === 'cash') econPk(sx, gy, sz, null, { cash: st[1] })
   else econPk(sx, gy, sz, st)
@@ -75196,7 +75201,7 @@ function econUse(c) {
     if (Math.hypot(p[0] - px, p[1] - py, p[2] - pz) - c.r < bd) return true
   }
   for (const d of econDumpsNear(c.x, c.z, 4)) {
-    if (econDumpGap(c, d) > ECON.dump.reach || econState.open.has(d.key)) continue
+    if (econDumpGap(c, d) > ECON.dump.reach || econState.open.has(d.key) || !econStash(d)) continue
     if (isHost) { econLog('open', { id: c.id, key: d.key, kind: d.kind, how: 'use' }); econDump(d, c) }
     return true
   }
@@ -75301,6 +75306,19 @@ function econTick(dt, all) {
   if (loose.length > ECON.max) for (const pk of loose.sort((a, b) => a.t - b.t).slice(0, loose.length - ECON.max)) pickups.splice(pickups.indexOf(pk), 1)
 }
 onHostAfter(t => { if (LV.faust) econTick(t.dt, t.all) })
+function econWireOut() {
+  if (!isHost || !econState.open.size) return {}
+  const out = [...econState.recent]
+  for (const d of econState.dumps) if (out.length < 48 && econState.open.has(d.key) && econStash(d) && !out.includes(d.key)) out.push(d.key)
+  return out.length ? { eo: out } : {}
+}
+function econWireIn(d) {
+  if (isHost || !Array.isArray(d.eo) || d.eo.length > 64) return
+  for (const k of d.eo) if (typeof k === 'string' && k.length <= 40) econState.open.add(k)
+}
+GAME.lifecycle.onSnapshot(econWireOut)
+GAME.lifecycle.onTakeItems(econWireIn)
+GAME.lifecycle.onSessionEnd(econReset)
 const econTags = new Map()
 let econTagGeo = null
 function econTagTex(n) {
