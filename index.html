@@ -36261,7 +36261,7 @@ function warmSetup(name, target, R, normal = false, sky = false) {
       if (orig && !Array.isArray(orig)) {
         if (R.ready && (o.fxKind === 'box' || o.fxKind === 'orb' || o.fxKind === 'flame' || o.fxSolid)) realFxPatch(orig)
         let m = R.swaps.get(orig)
-        if (m === undefined) R.swaps.set(orig, m = realSwapFor(R, orig, o))
+        if (m === undefined) R.swaps.set(orig, m = R.ready ? realSwapFor(R, orig, o) : null)
         if (m && m !== 'beam') {
           if (m === R.mats.facade || m === R.mats.ornament) realBoxes(o.geometry)
           if (m === R.mats.ornament && o.userData.feat && o.geometry?.attributes.position && !o.geometry.attributes.faustLayer)
@@ -36518,6 +36518,7 @@ function* realPrepSteps(w, h, ratio) {
         if (realState !== R) { arrays.forEach(t => t.dispose()); throw new Error('Look preparation cancelled') }
         return arrays
       }))
+      if (R.owned.size) { for (const r of R.owned) { if (r.userData?.realOrig) { r.userData.realOrig.removeEventListener('dispose', realOnOrigDispose); delete r.userData.realOrig } r.dispose() } R.owned.clear(); R.keepers.clear() }
       R.uniforms.albedo.value = albedo; R.uniforms.normal.value = normal; R.size = tier.tex; R.ready = true; R.swaps = new WeakMap()
       realStats.textureMB = +(2 * tier.tex * tier.tex * 4 * REAL_LAYERS.length * 4 / 3 / 1048576).toFixed(1); realStats.ready = true
     } catch (e) { R.failed = true; realStats.error = String(e.message || e) }
@@ -39312,7 +39313,7 @@ function* realExtraWarm(R, hdrTarget) {
   addMesh(tri, pStd, false, false); addMesh(tri, pStd, true, true); addMesh(tri, pVc, false, false); addMesh(tri, pHero, false, false)
   const pCrown = new THREE.MeshStandardMaterial({ color: 0x739854, flatShading: true })
   mats.push(pCrown)
-  R.swaps.set(pCrown, realOwn(R, realCrownMaterial(pCrown, R), { geometry: tri }, false))
+  R.swaps.set(pCrown, realOwn(R, realCrownMaterial(pCrown, R), { geometry: tri }, false, pCrown))
   addMesh(tri, pCrown, true, true)
   const skyGrp = new THREE.Group(); skyGrp.name = 'real sky extra'; skyGrp.userData.skyWarm = true
   if (typeof airCabinSky === 'function') { const cm = new THREE.Mesh(tri, airCabinSky()); cm.castShadow = true; skyGrp.add(cm) }
@@ -39617,8 +39618,48 @@ function realCrownMaterial(orig, R) {
   m.customProgramCacheKey = () => 'real-crown-3'
   return m
 }
+function realOwnedSet() {
+  const s = new Set()
+  Object.defineProperty(s, 'length', { get: () => s.size })
+  return s
+}
+const REAL_SWAP_TEX = ['map', 'normalMap', 'bumpMap', 'roughnessMap', 'metalnessMap', 'alphaMap', 'aoMap', 'emissiveMap', 'lightMap', 'displacementMap']
+function realStripSwapTex(r) {
+  for (const k of REAL_SWAP_TEX) if (k in r && r[k]) r[k] = null
+}
+function realDropSwap(R, r) {
+  const orig = r.userData?.realOrig
+  if (orig) {
+    orig.removeEventListener('dispose', realOnOrigDispose)
+    if (R.swaps.get(orig) === r) R.swaps.delete(orig)
+    delete r.userData.realOrig
+  }
+  if (R.keeperEpoch !== graphics.lost) {
+    for (const k of new Set(R.keepers.values())) if (k !== r) { R.owned.delete(k); k.dispose() }
+    R.keepers.clear()
+    R.keeperEpoch = graphics.lost
+  }
+  const progs = renderer?.properties?.get(r)?.programs
+  if (progs?.size && graphics.state !== 'lost') {
+    let keep = false
+    for (const p of progs.values()) if (p && !R.keepers.has(p)) { R.keepers.set(p, r); keep = true }
+    if (keep) { realStripSwapTex(r); return }
+  }
+  R.owned.delete(r)
+  r.dispose()
+}
+function realOnOrigDispose(e) {
+  const orig = e?.target, R = realState
+  if (!orig || !R) return
+  orig.removeEventListener('dispose', realOnOrigDispose)
+  const r = R.swaps.get(orig)
+  R.swaps.delete(orig)
+  if (r && typeof r === 'object' && R.owned.has(r)) realDropSwap(R, r)
+}
 function realOwn(R, r, o, inSky) {
-  R.owned.push(r)
+  const orig = arguments[4] || null
+  R.owned.add(r)
+  if (orig) { r.userData.realOrig = orig; orig.addEventListener('dispose', realOnOrigDispose) }
   if (!inSky && !inkPatched.has(r)) inkPrepare({ traverse: fn => fn({ material: r, geometry: o?.geometry }) }, false)
   return r
 }
@@ -39644,29 +39685,29 @@ function realSwapFor(R, m, o, inSky = false) {
   if (key.startsWith('faust-downlight-')) return 'beam'
   if (key.startsWith('faust-water-') || m.userData?.inkWater) return null
   if (key.startsWith('gore-') || key.startsWith('maniak-pipe-glass-')) return null
-  if (key.startsWith('faust-globe-building-1')) { const r = realGlobeMaterial(m); r.userData.isRealSwap = true; return realOwn(R, r, o, true) }
-  if (key.startsWith('faust-head-eyes-red-')) return realOwn(R, realSkyHeadMaterial(m, R), o, true)
-  if (key.startsWith('faust-head-eyes-1')) return realOwn(R, realSkyStoneMaterial(m, R), o, true)
-  if (key.startsWith('faust-interior-1')) return realOwn(R, realInteriorMaterial(m, R), o, inSky)
-  if (key.startsWith('sl-skin')) return realOwn(R, realSlSkinMaterial(m, R, o), o, inSky)
-  if (m instanceof PeriodCarMaterial || key.startsWith('period-car-pbr-')) return realOwn(R, realCarMaterial(m, R), o, inSky)
-  if (key.startsWith('faust-rail-1')) return realOwn(R, realRailMaterial(m, R), o, inSky)
-  if (key.startsWith('air-haze-')) return realOwn(R, realAirMaterial(m, R), o, true)
+  if (key.startsWith('faust-globe-building-1')) { const r = realGlobeMaterial(m); r.userData.isRealSwap = true; return realOwn(R, r, o, true, m) }
+  if (key.startsWith('faust-head-eyes-red-')) return realOwn(R, realSkyHeadMaterial(m, R), o, true, m)
+  if (key.startsWith('faust-head-eyes-1')) return realOwn(R, realSkyStoneMaterial(m, R), o, true, m)
+  if (key.startsWith('faust-interior-1')) return realOwn(R, realInteriorMaterial(m, R), o, inSky, m)
+  if (key.startsWith('sl-skin')) return realOwn(R, realSlSkinMaterial(m, R, o), o, inSky, m)
+  if (m instanceof PeriodCarMaterial || key.startsWith('period-car-pbr-')) return realOwn(R, realCarMaterial(m, R), o, inSky, m)
+  if (key.startsWith('faust-rail-1')) return realOwn(R, realRailMaterial(m, R), o, inSky, m)
+  if (key.startsWith('air-haze-')) return realOwn(R, realAirMaterial(m, R), o, true, m)
   if (m.isMeshStandardMaterial && o?.geometry?.type === 'PlaneGeometry' && !m.map && m.color.getHex() === 0x303741) return R.mats.ground
   if (m.isMeshBasicMaterial && !m.map && m.color.getHex() === 0xf1f6ff) return R.mats.lens
   if (typeof faustPrisonLensMat !== 'undefined' && m === faustPrisonLensMat) return R.mats.searchLens
   if (m.isMeshBasicMaterial && m.map && typeof FAUST_POSTER_MATS !== 'undefined') {
-    for (const pm of FAUST_POSTER_MATS.values()) if (m === pm) return realOwn(R, realPosterWallMaterial(m, R), o, inSky)
+    for (const pm of FAUST_POSTER_MATS.values()) if (m === pm) return realOwn(R, realPosterWallMaterial(m, R), o, inSky, m)
   }
   if (m.isSpriteMaterial && m.map?.userData.faustOwned && m.color.getHex() === 0xb3c2d6) return R.mats.cloud
   if (!realGenericKey(key)) return null
-  if (m.isMeshStandardMaterial && m.transparent && m.opacity < 0.9 && !m.map && m.blending === THREE.NormalBlending) return realOwn(R, realRailGlassMaterial(m), o, inSky)
-  if (m.isMeshStandardMaterial && o?.isInstancedMesh && typeof weatherCrowns !== 'undefined' && weatherCrowns.has(o)) return realOwn(R, realCrownMaterial(m, R), o, inSky)
+  if (m.isMeshStandardMaterial && m.transparent && m.opacity < 0.9 && !m.map && m.blending === THREE.NormalBlending) return realOwn(R, realRailGlassMaterial(m), o, inSky, m)
+  if (m.isMeshStandardMaterial && o?.isInstancedMesh && typeof weatherCrowns !== 'undefined' && weatherCrowns.has(o)) return realOwn(R, realCrownMaterial(m, R), o, inSky, m)
   const isCharRig = m.isMeshStandardMaterial && !m.userData?.gunFinish && (o?.isSkinnedMesh || capeShaded.has(m) || !!m.userData?.boxPaint || !!m.userData?.capCloth || m.name === 'maniak' || m.name === 'maniak_alistair' || m.name === 'puppet_felt' || m.name === 'faust_regalia')
-  if (isCharRig) return realOwn(R, realRigMaterial(m, R, o), o, inSky)
+  if (isCharRig) return realOwn(R, realRigMaterial(m, R, o), o, inSky, m)
   const skyMat = inSky || !!m.userData?.inkSky || m.fog === false
   if ((m.isMeshStandardMaterial || m.isMeshLambertMaterial) && m.blending === THREE.NormalBlending && m.colorWrite !== false && m.toneMapped !== false && !skyMat) {
-    return realOwn(R, realPropMaterial(m, R, o), o, false)
+    return realOwn(R, realPropMaterial(m, R, o), o, false, m)
   }
   return null
 }
@@ -39972,7 +40013,7 @@ void main() {
 let realState = null
 const realStats = { passes: 0, calls: 0, triangles: 0, targetMB: 0, textureMB: 0, cpuMs: 0, tier: '', ready: false, error: '' }
 function* realInitSteps() {
-  const R = { ready: false, failed: false, size: 0, swaps: new WeakMap(), owned: [], lamps: [], lampList: [], litLamps: [],
+  const R = { ready: false, failed: false, size: 0, swaps: new WeakMap(), owned: realOwnedSet(), keepers: new Map(), keeperEpoch: graphics.lost, lamps: [], lampList: [], litLamps: [],
     lampGroup: new THREE.Group(), v3: new THREE.Vector3(), v2: new THREE.Vector2(), t: null, tier: null, frame: 0,
     moonDir: new THREE.Vector3(...REAL_SKY.moon).normalize(),
     uniforms: { albedo: { value: null }, normal: { value: null }, time: { value: 0 }, wet: { value: 1 } } }
@@ -40164,7 +40205,10 @@ function realTeardown(paced = false) {
   realState = null
   if (faustState) faustState.beamShafts = false
   Object.assign(realStats, { ready: false, targetMB: 0, textureMB: 0 })
+  for (const r of R.owned) if (r.userData?.realOrig) { r.userData.realOrig.removeEventListener('dispose', realOnOrigDispose); delete r.userData.realOrig }
+  R.keepers.clear()
   const items = [...(R.t?.all || []), R.t?.hdr?.depthTexture, ...Object.values(R.mats), ...Object.values(R.pass), ...R.owned, R.dome?.material, R.dome?.geometry, R.quad?.geometry, R.env, R.uniforms.albedo.value, R.uniforms.normal.value].filter(Boolean)
+  R.owned.clear()
   R.t = null
   if (!paced || !renderer || typeof background === 'undefined' || phase !== 'playing') { for (const x of items) x.dispose?.(); return }
   background.run('real-teardown:' + (++realTeardownSeq), function* () {
@@ -45848,6 +45892,7 @@ function drawPickups(list, t) {
     const id = cash ? econTier(p[10]) : kind === 'heal' ? p[5] - 1 : kind === 'power' ? p[4] - 1 : p[3]
     const key = kind + ':' + id + ':' + weaponKitVer + (rest ? p[11] > 0 ? ':r' : ':g' : ''), m = poolMesh(pickPool, pickGroup, () => new THREE.Group())
     if (m.userData.model !== key) {
+      m.userData.tag?.material.dispose()
       m.clear()
       const model = propModel(kind, id).clone(), wrap = new THREE.Group()
       if (rest && kind === 'gun') model.rotation.z = Math.PI / 2
@@ -73005,12 +73050,14 @@ function festFbMat(src, kind, U) {
   return m
 }
 function festFbReal(R, m, o, inSky) {
-  const src = FB.src.get(m), base = realSwapFor(R, src, o, inSky)
+  const src = FB.src.get(m)
+  let base = src ? R.swaps.get(src) : null
+  if (src && base === undefined) R.swaps.set(src, base = R.ready ? realSwapFor(R, src, o, inSky) : null)
   if (!base || typeof base === 'string') return base
   const c = FB.real.get(m)
-  if (c && c.b === base) return c.m
+  if (c && c.b === base && R.owned.has(c.m)) return c.m
   const w = festFbMat(base, FB.kind.get(m), FB.u.get(m)); w.userData.isRealSwap = true
-  FB.real.set(m, { b: base, m: w })
+  FB.real.set(m, { b: base, m: realOwn(R, w, o, inSky, m) })
   return w
 }
 function festFbTex(W, H) {
