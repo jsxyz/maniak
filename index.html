@@ -30308,10 +30308,10 @@ function predictObjects(c, lead = 0) {
     if (objs.length >= OBJ_MAX || objs.some(o => o.id === id) || K.shape === 'hull' && !H ||
         objHeld.has(id) && objHeld.get(id) !== myId || !mine && (seated(id, false) ||
         !near(p[1], p[2], p[3], objR(K), 1.5))) continue
-    const d = c.ride?.[0] === id && rideOf(c), o = addObject(p[0], p.slice(1, 4), id)
-    if (o) putObject(o, (d || !o.V && !o.K.boat) && objVel?.get(id) || [...p.slice(1), 0, 0, 0, 0, 0, 0])
+    const d = c.ride?.[0] === id && rideOf(c), o = addObject(p[0], p.slice(1, 4), id), s = o && (d || !o.K.boat) && objVel?.get(id) || [...p.slice(1), 0, 0, 0, 0, 0, 0]
+    if (o && o.V) seatFrom(o, s)
+    if (o) putObject(o, s)
     if (o && !o.V && !o.K.boat) carrierPredictObj(o)
-    if (o && o.V) seatFrom(o)
     if (o && d) { o.off = [d.x - o.x, d.y - o.y, d.z - o.z]; o.offQ = qmulTo([0, 0, 0, 1], d.q, [-o.q[0], -o.q[1], -o.q[2], o.q[3]]); keepPose(o, o.q) }
   }
   const s = [...objSeats].find(([s, p]) => p === myId && ridden(s >> 3) && OBJECTS[objTracks.get(s >> 3)?.at(-1)?.p[0]]?.drive), was = c.ride, inWorld = c.body && A.getPointer(c.body.getBroadphaseHandle())
@@ -30442,10 +30442,10 @@ function holdObjects() {
   for (const o of objs) {
     const shoved = o.shoveT !== undefined && mcClock() - o.shoveT < SHOVE.hold
     if (o.shoveBrake && o.riders.some(id => id !== undefined)) o.shoveBrake = false
-    if ((o.shoveT !== undefined || o.car && !o.traffic && (speedOf(o) < SHOVE.rest || -GRAV * Math.sqrt(Math.max(0, 1 - upOf(o) ** 2)) > drive(o.V, 'bail'))) && !shoved && !o.shoveBrake && o.car && !o.parked && o.riders.every(id => id === undefined)) {
+    if ((o.shoveT !== undefined || o.car && !o.traffic && !ledCar(o) && (speedOf(o) < SHOVE.rest || -GRAV * Math.sqrt(Math.max(0, 1 - upOf(o) ** 2)) > drive(o.V, 'bail'))) && !shoved && !o.shoveBrake && o.car && !o.parked && o.riders.every(id => id === undefined)) {
       const B = [].concat(o.V.brake); o.shoveBrake = true; o.V.wheels.at.forEach((w, k) => o.car.setBrake(w[3] ? B[0] : B[1] ?? B[0], k))
     }
-    if (o.car && !o.parked && !o.traffic && !shoved && o.riders.every(id => id === undefined)) {
+    if (o.car && !o.parked && !o.traffic && !ledCar(o) && !shoved && o.riders.every(id => id === undefined)) {
       const lv = o.body.getLinearVelocity(), h = Math.hypot(lv.x(), lv.z()), dh = Math.abs(h - (o.parkH ?? h)); o.parkH = h
       if (o.body.getAngularVelocity().length() < PARK_LIFT.spin && h < (o.shoveBrake ? SHOVE.rest : 0.1) && dh < PARK_LIFT.acc * TICK && Math.abs(lv.y()) < PARK_LIFT.vy && carGrounded(o)) { setParked(o, true); delete o.shoveT; o.shoveBrake = false; delete o.parkH }
     }
@@ -53852,14 +53852,21 @@ const takeOwn = v => { ownExact = Array.isArray(v) && v.length === 6 && v.every(
 function takeVel(v) {
   objVel = Array.isArray(v) && v.length <= 16 && v.every(exactRow) && new Set(v.map(e => e[0])).size === v.length ? new Map(v.map(e => [e[0], e.slice(1)])) : null
 }
-function seatFrom(o) {
+function seatRolling(o, s) {
+  return !!(s && !objHeld.has(o.id) && o.heldBy === undefined && o.thrownBy === undefined && 1 - 2 * (s[3] * s[3] + s[5] * s[5]) > 0.7 && Math.hypot(s[10] || 0, s[12] || 0) < 2 && Math.hypot(s[7], s[9]) > SHOVE.rest)
+}
+function seatFrom(o, s) {
   const was = o.riders.includes(predicted.id)
   o.riders = o.V.seats.map((_, i) => { const p = objSeats.get(o.id * 8 + i); return p === myId ? predicted.id : p })
   const k = seatClaim
   if (k && (predicted.dead > 0 || [...objSeats.values()].includes(myId) || k.o === o.id && (o.riders[k.i] !== undefined || now() - k.at > SEAT_CLAIM_MS))) seatClaim = null
   else if (k?.o === o.id && predicted.ack >= k.seq) o.riders[k.i] = predicted.id
   if (was !== o.riders.includes(predicted.id)) was ? world.addRigidBody(predicted.body, ...COLLIDE.capsule) : world.removeRigidBody(predicted.body)
-  if (o.riders.some(id => id !== undefined)) setParked(o, false)
+  const roll = seatRolling(o, s)
+  if (o.riders.some(id => id !== undefined) || roll) {
+    setParked(o, false)
+    if (o.car && o.shoveBrake && roll) { o.shoveBrake = false; o.V.wheels.at.forEach((_, j) => o.car.setBrake(0, j)) }
+  }
   const i = o.riders.indexOf(predicted.id)
   if (i >= 0) predicted.seat = [o, i]
 }
@@ -55060,20 +55067,22 @@ function reconcile(a) {
   if (predAt && Number.isFinite(a[F.face]) && Number.isFinite(predAt.face)) predicted.faceFix = wrapPi(a[F.face] - predAt.face)
 
   let objErr = 0
-  const auth = objs.map(o => {
+  const lead = pending.length * TICK, auth = objs.map(o => {
     const tr = objTracks.get(o.id), m = predAt && predAt.ob && predAt.ob.find(e => e[0] === o.id), w = objVel?.get(o.id)
     if (!tr) return null
     o.still = !w && carrierSnapT - tr.at(-1).t > 250
     const h = w ? [o.id, ...w] : tr.at(-1).p
     const dot = m ? Math.abs(h[4] * m[4] + h[5] * m[5] + h[6] * m[6] + h[7] * m[7]) : 0
-    objErr = Math.max(objErr, m && !ledCar(o) ? Math.hypot(h[1] - m[1], h[2] - m[2], h[3] - m[3]) +
-      2 * Math.acos(Math.min(1, dot)) * o.R : 0)
+    const unheld = !m && !ledCar(o) && o.heldBy === undefined && !objHeld.has(o.id) && !(o.carryId !== undefined && !w), lv = unheld && w ? o.body.getLinearVelocity() : null
+    objErr = Math.max(objErr, ledCar(o) ? 0 : m ? Math.hypot(h[1] - m[1], h[2] - m[2], h[3] - m[3]) +
+      2 * Math.acos(Math.min(1, dot)) * o.R : unheld ? Math.hypot(h[1] + (w ? w[7] * lead : 0) - o.x, h[2] + (w ? w[8] * lead : 0) - o.y, h[3] + (w ? w[9] * lead : 0) - o.z) +
+      (lv ? Math.hypot(w[7] - lv.x(), w[8] - lv.y(), w[9] - lv.z()) * TICK : 0) : 0)
     return w || [...h.slice(1), ...(m && !o.still ? m.slice(8) : [0, 0, 0, 0, 0, 0])]
   })
   const restore = () => objs.forEach((o, i) => {
     if (!auth[i]) return
     holdBy(o, objHeld.get(o.id) === myId ? predicted : null)
-    if (o.V) seatFrom(o)
+    if (o.V) seatFrom(o, auth[i])
     o.was = [o.x, o.y, o.z, o.q, o.off, o.offQ]
     putObject(o, auth[i])
     if (!o.V && !o.K.boat) carrierRestoreObj(o)
@@ -55095,6 +55104,7 @@ function reconcile(a) {
   const follow = () => { const lead = pending.length * TICK
     objs.forEach((o, i) => { const s = auth[i]
       if (!s || !ledCar(o)) return
+      if (o.parked && seatRolling(o, s)) setParked(o, false)
       o.was ||= [o.x, o.y, o.z, o.q, o.off, o.offQ]
       putObject(o, [s[0] + s[7] * lead, s[1] + s[8] * lead, s[2] + s[9] * lead, ...s.slice(3)])
       if (A.getPointer(o.body.getBroadphaseHandle())) world.updateSingleAabb(o.body) }) }
