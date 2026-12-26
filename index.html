@@ -19683,6 +19683,7 @@ function faustRender(render, s, cam) {
   faustHeadLodPick(skyCam)
   F.skyScene.background = background
   if (F.inkSky) { F.inkSky.visible = activeLook === 'ink'; F.inkSky.position.copy(cam.position); if (s.fog) F.inkSkyFog.value.set(s.fog.color.r, s.fog.color.g, s.fog.color.b, weatherInkK()) }
+  if (cam === camera) airDraw()
   if (F.globeCut) {
     const G = FAUST.globe, p = cam.position, far = activeLook === 'ink' && Math.hypot(p.x - G.x, p.y - G.y, p.z - G.z) > G.radius + FAUST.globeShut
     for (const m of F.globeShells) m.geometry = far ? F.globeCut.userData.shut : F.globeCut
@@ -76922,7 +76923,7 @@ const AIR = {
   carry: { x: 17.5, z: [-55, 62], y: [-21, 40] }, inherit: 4,
   speed: 20, accel: 0.8, decel: 0.6, dwell: 22, back: 40, backT: 14, turn: 0.22, lift: 40, rise: 2.5, ramp: 420, level: 140,
   slope: 0.32, corridor: 700, clear: 160, swing: 260, cruise: 700, level2: 60, express: 820, headway: 170, perLine: 4,
-  globe: [[-60, 840, -950], [-150, 840, -2060], [-150, 716, -2660], [0, 712, -3080], [150, 716, -2660], [150, 840, -2060], [60, 840, -950]],
+  globe: [[-120, 840, -1350], [-150, 840, -2060], [-150, 716, -2660], [-150, 712, -2930], [0, 712, -3080], [150, 712, -2930], [150, 716, -2660], [150, 840, -2060], [120, 840, -1350]],
   lod: [260, 900], near: 1900,
   fade: [3000, 6000] }
 const airRadius = z => { const H = AIR.hull; if (z <= H[0][0]) return 0; for (let i = 1; i < H.length; i++) if (z <= H[i][0]) {
@@ -76937,29 +76938,49 @@ function airRun(L) {
     at: t => t <= 0 ? 0 : t < ta ? a * t * t / 2 : t < ta + tc ? v * ta / 2 + v * (t - ta) : t < ta + tc + td ? L - d * (ta + tc + td - t) ** 2 / 2 : L,
     speed: t => t <= 0 ? 0 : t < ta ? a * t : t < ta + tc ? v : t < ta + tc + td ? d * (ta + tc + td - t) : 0 }
 }
-function airPath(keys) {
-  const pts = [keys[0], ...keys, keys.at(-1)], out = [], d = (a, b) => Math.max(1e-6, Math.hypot(b[0] - a[0], b[1] - a[1], b[2] - a[2]) ** 0.5)
+function airPathYaw(P, loop = false, yaw0, yaw1) {
+  const N = P.length
+  for (let i = 0; i < N; i++) {
+    if (!loop && i === 0 && yaw0 !== undefined) { P[i][4] = yaw0; continue }
+    if (!loop && i === N - 1 && yaw1 !== undefined) { P[i][4] = yaw1; continue }
+    if (!loop && (i === 0 || i === N - 1)) {
+      const a = P[i === 0 ? 0 : N - 2], b = P[i === 0 ? 1 : N - 1]
+      P[i][4] = airYaw(b[0] - a[0], b[2] - a[2]); continue
+    }
+    const u = P[i === 0 ? N - 2 : i - 1], p = P[i], w = P[i === N - 1 ? 1 : i + 1]
+    const d1 = Math.max(1e-4, i === 0 ? P[N - 1][3] - u[3] : p[3] - u[3]), d2 = Math.max(1e-4, i === N - 1 ? w[3] : w[3] - p[3])
+    P[i][4] = airYaw((w[0] - p[0]) * d1 / d2 + (p[0] - u[0]) * d2 / d1, (w[2] - p[2]) * d1 / d2 + (p[2] - u[2]) * d2 / d1)
+  }
+  return P
+}
+function airPath(keys, opts) {
+  const loop = opts === true || !!opts?.loop, t0 = opts?.t0, t1 = opts?.t1
+  const len = (a, b) => Math.hypot(b[0] - a[0], b[1] - a[1], b[2] - a[2]), ext = (a, b) => a.map((v, j) => 2 * v - b[j])
+  const d0 = len(keys[0], keys[1]), dN = len(keys.at(-2), keys.at(-1))
+  const pre = loop ? keys.at(-2) : t0 ? keys[1].map((v, j) => v - 2 * d0 * t0[j]) : ext(keys[0], keys[1])
+  const post = loop ? keys[1] : t1 ? keys.at(-2).map((v, j) => v + 2 * dN * t1[j]) : ext(keys.at(-1), keys.at(-2))
+  const pts = [pre, ...keys, post], out = [], d = (a, b) => Math.max(1e-6, len(a, b) ** 0.5)
   for (let i = 1; i < pts.length - 2; i++) {
-    const [p0, p1, p2, p3] = [pts[i - 1], pts[i], pts[i + 1], pts[i + 2]], t1 = d(p0, p1), t2 = t1 + d(p1, p2), t3 = t2 + d(p2, p3)
-    const n = Math.max(2, Math.ceil(Math.hypot(p2[0] - p1[0], p2[1] - p1[1], p2[2] - p1[2]) / 2))
+    const [p0, p1, p2, p3] = [pts[i - 1], pts[i], pts[i + 1], pts[i + 2]]
+    const t1k = !loop && i === 1 && t0 ? d(p1, p2) : d(p0, p1), t2k = t1k + d(p1, p2), t3k = t2k + (!loop && i === pts.length - 3 && t1 ? d(p1, p2) : d(p2, p3))
+    const n = Math.max(2, Math.ceil(len(p1, p2) / 2))
     for (let k = i === 1 ? 0 : 1; k <= n; k++) {
-      const t = t1 + (t2 - t1) * k / n, L = (a, b, ta, tb) => a.map((v, j) => ta === tb ? v : (tb - t) / (tb - ta) * v + (t - ta) / (tb - ta) * b[j])
-      const A1 = L(p0, p1, 0, t1), A2 = L(p1, p2, t1, t2), A3 = L(p2, p3, t2, t3), B1 = L(A1, A2, 0, t2), B2 = L(A2, A3, t1, t3)
-      out.push(L(B1, B2, t1, t2))
+      const t = t1k + (t2k - t1k) * k / n, L = (a, b, ta, tb) => a.map((v, j) => ta === tb ? v : (tb - t) / (tb - ta) * v + (t - ta) / (tb - ta) * b[j])
+      const A1 = L(p0, p1, 0, t1k), A2 = L(p1, p2, t1k, t2k), A3 = L(p2, p3, t2k, t3k), B1 = L(A1, A2, 0, t2k), B2 = L(A2, A3, t1k, t3k)
+      out.push(L(B1, B2, t1k, t2k))
     }
   }
   let s = 0
-  const P = out.map((p, i) => { if (i) s += Math.hypot(p[0] - out[i - 1][0], p[1] - out[i - 1][1], p[2] - out[i - 1][2]); return [p[0], p[1], p[2], s] })
+  const P = out.map((p, i) => { if (i) s += len(out[i - 1], p); return [p[0], p[1], p[2], s, 0] })
   let n = 0; P.keyS = [0]
-  for (let i = 1; i < pts.length - 2; i++) { n += Math.max(2, Math.ceil(Math.hypot(pts[i + 1][0] - pts[i][0], pts[i + 1][1] - pts[i][1], pts[i + 1][2] - pts[i][2]) / 2)); P.keyS.push(P[n][3]) }
-  return P
+  for (let i = 1; i < pts.length - 2; i++) { n += Math.max(2, Math.ceil(len(pts[i], pts[i + 1]) / 2)); P.keyS.push(P[n][3]) }
+  return airPathYaw(P, loop, t0 && airYaw(t0[0], t0[2]), t1 && airYaw(t1[0], t1[2]))
 }
 function airAlong(P, s) {
   let lo = 0, hi = P.length - 1
   if (s <= 0) lo = hi = 0; else if (s >= P[hi][3]) lo = hi; else while (hi - lo > 1) { const m = (lo + hi) >> 1; if (P[m][3] <= s) lo = m; else hi = m }
   const a = P[lo], b = P[Math.min(lo + 1, P.length - 1)], k = b[3] > a[3] ? (s - a[3]) / (b[3] - a[3]) : 0
-  const i = Math.min(lo, P.length - 2), u = P[i], w = P[i + 1]
-  return [a[0] + (b[0] - a[0]) * k, a[1] + (b[1] - a[1]) * k, a[2] + (b[2] - a[2]) * k, airYaw(w[0] - u[0], w[2] - u[2])]
+  return [a[0] + (b[0] - a[0]) * k, a[1] + (b[1] - a[1]) * k, a[2] + (b[2] - a[2]) * k, a[4] + airWrap(b[4] - a[4]) * k]
 }
 const airDock = (m, yaw) => [m.x + Math.sin(yaw) * AIR.nose, m.y - AIR.deck, m.z + Math.cos(yaw) * AIR.nose]
 let airLinesMemo = null
@@ -77016,21 +77037,29 @@ function* airLinesSteps(seed, S, planOf = (i, j) => faustPlan(seed, i, j, S)) {
       const P0 = [dock[0] + Math.sin(yaw0) * AIR.back, dock[1] + AIR.lift, dock[2] + Math.cos(yaw0) * AIR.back]
       const end = airDock(leg.to, leg.yawIn), fx = -Math.sin(leg.yawIn), fz = -Math.cos(leg.yawIn)
       const Apt = [end[0] - fx * AIR.level, end[1], end[2] - fz * AIR.level]
-      const span = Math.hypot(Apt[0] - P0[0], Apt[2] - P0[2]), last = leg.via.length ? leg.via.at(-1) : P0
-      const dl = Math.hypot(Apt[0] - last[0], Apt[2] - last[2]) || 1, dx = (Apt[0] - last[0]) / dl, dz = (Apt[2] - last[2]) / dl, q2 = Math.min(AIR.ramp, 0.45 * dl)
-      const Q2 = [Apt[0] - dx * q2, 0, Apt[2] - dz * q2], first = leg.via.length ? leg.via[0] : span > 2 * AIR.ramp ? Q2 : Q2
-      const ux = first[0] - P0[0], uz = first[2] - P0[2], ul = Math.hypot(ux, uz) || 1
+      const last = leg.via.length ? leg.via.at(-1) : P0, span0 = Math.hypot(Apt[0] - last[0], Apt[2] - last[2])
+      const side = (last[0] - Apt[0]) * -fz + (last[2] - Apt[2]) * fx >= 0 ? 1 : -1, nx = -fz * side, nz = fx * side
+      const R = Math.min(120, 0.42 * span0), ox = Apt[0] + R * nx, oz = Apt[2] + R * nz
+      const cu = (last[0] - ox) * fx + (last[2] - oz) * fz, cv = (last[0] - ox) * nx + (last[2] - oz) * nz, D2 = cu * cu + cv * cv, lStr = Math.sqrt(Math.max(0, D2 - R * R))
+      const th = D2 > 1e-6 ? (Math.atan2(-R * cu + cv * lStr, -R * cv - cu * lStr) + 2 * Math.PI) % (2 * Math.PI) : 0
+      const arcPt = (a, y) => [ox - R * Math.sin(a) * fx - R * Math.cos(a) * nx, y, oz - R * Math.sin(a) * fz - R * Math.cos(a) * nz]
+      const Tent = arcPt(th, 0), first = leg.via.length ? leg.via[0] : Tent
+      const ux = first[0] - P0[0], uz = first[2] - P0[2], ul = Math.hypot(ux, uz) || 1, q1 = Math.min(AIR.ramp, 0.45 * ul)
       const yawOut = airYaw(ux, uz)
       const cruise = line.express === i || leg.skip ? AIR.express : AIR.cruise + (Math.sin(yawOut) <= 0 ? 0 : AIR.level2), yIn = leg.via.length ? leg.via[0][1] : cruise, yOut = leg.via.length ? leg.via.at(-1)[1] : cruise
       const keys = [[P0[0], yIn, P0[2]]]
-      if (leg.via.length || span > 2 * AIR.ramp) keys.push([P0[0] + ux / ul * AIR.ramp, yIn, P0[2] + uz / ul * AIR.ramp], ...leg.via)
-      keys.push([Q2[0], yOut, Q2[2]], [Apt[0] - fx * 40, yOut, Apt[2] - fz * 40], [Apt[0], yOut, Apt[2]])
-      const path = airPath(keys), K = path.keyS
-      const sA = path.at(-1)[3], sQ2 = Math.max(sA / 2, K.at(-3)), sQ1 = Math.min(keys.length > 4 ? K[1] : sA / 2, sQ2)
+      if (leg.via.length || ul > 2 * AIR.ramp) keys.push([P0[0] + ux / ul * q1, yIn, P0[2] + uz / ul * q1], ...leg.via)
+      const mArc = Math.max(1, Math.ceil(R * th / 45))
+      if (R * th >= 16) for (let k = mArc; k >= 1; k--) keys.push(arcPt(th * k / mArc, yOut))
+      else if (lStr > 60) keys.push([last[0] + (Tent[0] - last[0]) * 0.55, yOut, last[2] + (Tent[2] - last[2]) * 0.55])
+      keys.push([Apt[0], yOut, Apt[2]])
+      const path = airPath(keys, { t0: [ux / ul, 0, uz / ul], t1: [fx, 0, fz] })
+      const sA = path.at(-1)[3], sQ2 = Math.max(sA / 2, sA - Math.max(AIR.ramp, R * th)), sQ1 = Math.min(leg.via.length ? path.keyS[1] : AIR.ramp, sA / 2, sQ2)
       const base = Math.max(P0[1], end[1]), lift = Math.min(1, AIR.slope * Math.min(sQ1, sA - sQ2) / 1.5 / Math.max(1, cruise - base))
       for (const p of path) { if (!leg.via.length) p[1] = base + (p[1] - base) * lift
         p[1] = p[3] < sQ1 ? P0[1] + (p[1] - P0[1]) * airSmooth(p[3] / sQ1) : p[3] > sQ2 ? end[1] + (p[1] - end[1]) * airSmooth((sA - p[3]) / (sA - sQ2)) : p[1] }
-      for (let s = 2; s <= AIR.level; s += 2) path.push([Apt[0] + fx * s, end[1], Apt[2] + fz * s, sA + s])
+      for (let s = 2; s <= AIR.level; s += 2) path.push([Apt[0] + fx * s, end[1], Apt[2] + fz * s, sA + s, leg.yawIn])
+      airPathYaw(path, false, yawOut, leg.yawIn)
       const run = airRun(path.at(-1)[3]), turn = Math.max(Math.abs(airWrap(yawOut - yaw0)) / AIR.turn, 1.5 * AIR.lift / AIR.rise)
       const call = { stop: leg.from, next: leg.to, dock, yaw0, P0, yawOut, turnT: turn, path, run, t0: T }
       T += AIR.dwell + AIR.backT + turn + run.T
@@ -80936,7 +80965,7 @@ function planeCircuits(seed, S) {
   out.push({ id: 'face', path: ring(0, 1437, -577, 260, 32), speed: 40, fleet: 1 })
   out.push({ id: 'globe', path: ring(0, 3050, -3000, 1500, 64), speed: 48, fleet: 2 })
   for (const [n, C] of out.entries()) {
-    C.loop = airPath([...C.path, C.path[0]])
+    C.loop = airPath([...C.path, C.path[0]], true)
     C.L = C.loop.at(-1)[3]; C.T = C.L / C.speed; C.phase = (faustMix(seed, 5300 + n, 7) % 100000) / 100000 * C.T
   }
   return out
