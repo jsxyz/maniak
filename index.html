@@ -31082,7 +31082,7 @@ function parkedStandPack(S, C) {
 const TRAFFIC = { cap: 128, fleet: ['Car','Sports car','Van','Truck','Bus'], density: {core:98,civic:78,tenement:62,industrial:34}, radius: 278, retire: 335, think: 0.1, cruise: [7, 11], trim: 15, stop: 21 }
 let trafficState = null
 TRAFFIC.far = 95; TRAFFIC.thinkFar = 0.28; TRAFFIC.thinkBudget = 20; TRAFFIC.thinkMs = 2.2; TRAFFIC.holdS = 0.25; TRAFFIC.spawnMin = 38; TRAFFIC.nearR = 145; TRAFFIC.farVis = 108
-TRAFFIC.kinOut = 80; TRAFFIC.kinIn = 62; TRAFFIC.kinMax = 6; TRAFFIC.kinCool = 6
+TRAFFIC.kinOut = 80; TRAFFIC.kinIn = 62; TRAFFIC.kinMax = 6; TRAFFIC.kinCool = 6; TRAFFIC.fire = 4; TRAFFIC.firePad = 1.2
 const trafficFar = (o, a, people) => o.trafficAmbient && !a.urgent && !a.follow && people.length > 0 && people.every(p => Math.hypot(o.x - p.x, o.z - p.z) > TRAFFIC.far)
 const trafficScale = () => Math.max(0.1, Math.min(1, GAME.perfScale?.() ?? 1, IS_TOUCH ? 0.4 : 1))
 const trafficK = () => Math.max(0, TRAFFIC.scale ?? 1)
@@ -31416,14 +31416,14 @@ function trafficThink(o, dt, people) {
   let offset = R ? R.shift : 0, hold = null
   const obstacle = (x, y, z, radius, length = radius, p = null) => {
     if (Math.abs(y - o.y) > 3.5) return
-    const dx = x - o.x, dz = z - o.z, f = dx * fw[0] + dz * fw[2], side = dx * -fw[2] + dz * fw[0]
-    if (f <= 0 || f > 38 || Math.abs(side) > o.V.w / 2 + radius + 0.35) return
+    const dx = x - o.x, dz = z - o.z, f = dx * fw[0] + dz * fw[2], side = dx * -fw[2] + dz * fw[0], burn = trafficBurning(p), pad = burn ? TRAFFIC.firePad : 0
+    if (f <= 0 || f > 38 + (burn ? TRAFFIC.fire : 0) || Math.abs(side) > o.V.w / 2 + radius + 0.35 + pad) return
     const pq = p?.V && rotq(p.q, [0, 0, -1]), across = pq ? Math.abs(pq[0] * -e.dz + pq[2] * e.dx) * p.V.l / 2 + Math.abs(pq[0] * e.dx + pq[2] * e.dz) * p.V.w / 2 : radius
-    let s = Math.max(0, f - o.V.l / 2 - length - 2.5)
-    if (R && (!a.path || p === R.p) && Math.abs(trafficLaneLat(e, x, z) - R.shift) > o.V.w / 2 + across + 0.25) {
+    let s = Math.max(0, f - o.V.l / 2 - length - 2.5 - (burn && Math.abs(side) <= o.V.w / 2 + radius + 0.35 ? TRAFFIC.fire : 0))
+    if (R && (!a.path || p === R.p) && Math.abs(trafficLaneLat(e, x, z) - R.shift) > o.V.w / 2 + across + 0.25 + pad) {
       const d = Math.max(0.6, speed * 0.5)
       if (trafficBoxGap({ x: o.x + fw[0] * d / 2, z: o.z + fw[2] * d / 2, fx: fw[0], fz: fw[2], hw: o.V.w / 2, hl: o.V.l / 2 + d / 2 },
-        pq ? { x, z, fx: pq[0], fz: pq[2], hw: p.V.w / 2, hl: p.V.l / 2 } : { x, z, fx: fw[0], fz: fw[2], hw: radius, hl: radius }) > ROUND.clear + 0.08) return
+        pq ? { x, z, fx: pq[0], fz: pq[2], hw: p.V.w / 2, hl: p.V.l / 2 } : { x, z, fx: fw[0], fz: fw[2], hw: radius, hl: radius }) > ROUND.clear + 0.08 + pad) return
       s = 0
     }
     if (s < stop) stop = s
@@ -31524,14 +31524,15 @@ function trafficBoxGap(a, b) {
   }
   return gap
 }
+const trafficBurning = p => !!p && (p.fuse !== undefined || (tickAt || now()) - (p.wreckAt ?? -Infinity) < WRECK_FIRE_S * 1000)
 const trafficLaneLat = (e, x, z) => (x - e.from.x - e.ox) * -e.dz + (z - e.from.z - e.oz) * e.dx
 const trafficSolid = q => !!q.body && q.heldBy === undefined && (!!q.V || vehicleBody(q.K))
 function trafficOverClear(o, e, shift, p, reach) {
-  const oL = e.ox * -e.dz + e.oz * e.dx, toC = oL > 0 ? -1 : 1
+  const oL = e.ox * -e.dz + e.oz * e.dx, toC = oL > 0 ? -1 : 1, edge = Math.abs(oL) + (e.width || 2 * Math.abs(oL) + 3) / 2
   for (const q of objs) {
-    if (q === o || q === p || !trafficSolid(q)) continue
+    if (q === o || q === p || !trafficSolid(q) || Math.abs(q.y - o.y) > 3.5) continue
     const qw = (q.V?.w ?? 2) / 2, ql = (q.V?.l ?? 4.5) / 2, lat = trafficLaneLat(e, q.x, q.z)
-    if (Math.abs(lat - shift) > o.V.w / 2 + qw + ROUND.margin && (lat * toC + qw) < Math.abs(oL)) continue
+    if (Math.abs(lat - shift) > o.V.w / 2 + qw + ROUND.margin && ((q.parked || !q.V) && speedOf(q) < 0.3 || lat * toC + qw < Math.abs(oL) || lat * toC - qw > edge)) continue
     const qf = (q.x - o.x) * e.dx + (q.z - o.z) * e.dz
     if (qf > -(o.V.l / 2 + ql + 1) && qf < reach + ql + 3 * speedOf(q)) return false
   }
@@ -31609,15 +31610,15 @@ function trafficRound(o, a, e, fw, speed, stop, hold, people, dt) {
   }
   if (!hold || stop < hold.stop - 0.5) { if (speed > 0.3) a.stuck = 0; a.roundGap = 0; return null }
   const p = hold.p
-  if ((p.traffic && !a.urgent) || !trafficSolid(p) && !(p.R > 0.6) || speedOf(p) > (a.urgent ? 0.8 : 0.3) || hold.f > ROUND.ahead + speed) return null
+  if ((p.traffic && !a.urgent) || !trafficSolid(p) && !(p.R > 0.6) || speedOf(p) > (a.urgent ? 0.8 : 0.3) || hold.f > ROUND.ahead + (trafficBurning(p) ? TRAFFIC.fire * 2 : 0) + speed) return null
   if (p.riders?.some(v => v !== undefined) && a.wait < ROUND.sat) return null
-  const pl = trafficLaneLat(e, p.x, p.z), need = half + hold.r + ROUND.margin + Math.max(0, trafficBase(o.V) - 2.8) * 0.25, own = Math.abs(oL) - half - 0.15, over = 2 * Math.abs(oL)
+  const pl = trafficLaneLat(e, p.x, p.z), need = half + hold.r + ROUND.margin + Math.max(0, trafficBase(o.V) - 2.8) * 0.25 + (trafficBurning(p) ? TRAFFIC.firePad : 0), own = Math.abs(oL) - half - 0.15, over = 2 * Math.abs(oL)
   const kerb = Math.max(0, (e.width || 2 * Math.abs(oL) + 3) / 2 - Math.abs(oL) - half - 0.2)
   let waitGap = 0
   for (const shift of [pl + need, pl - need].sort((u, v) => Math.abs(u) - Math.abs(v))) {
     const c = shift * toC
     if (c > over || -c > kerb) continue
-    const isOver = c > own
+    const isOver = c > Math.max(0, own)
     if (isOver && !trafficOverClear(o, e, shift, p, hold.f + hold.len + 20)) { waitGap ||= pull(shift - lat); continue }
     if (a.next && (p.x - e.from.x) * e.dx + (p.z - e.from.z) * e.dz + hold.len > e.length - trafficTrim(e) - 1 && !trafficTurnClear(o, a, a.next, shift, p)) {
       const alt = trafficOtherExit(a, n => trafficTurnClear(o, a, n, shift, p))
@@ -55100,7 +55101,7 @@ function boom(o, list, credit) {
   tracers.push(f)
   sfxPlay('boom', { x: at[0], y: at[1], z: at[2] }, 'world', 1, 0, 0, o.K.name)
   dropCar(o)
-  o.k = OBJECTS.findIndex(K => K.name === o.V.wreck); o.K = OBJECTS[o.k]; o.V = null; o.row = ''
+  o.k = OBJECTS.findIndex(K => K.name === o.V.wreck); o.K = OBJECTS[o.k]; o.V = null; o.row = ''; o.wreckAt = tickAt || now()
   const m = o.K.mass, a = rng() * Math.PI * 2
   o.body.activate(); impVec.setValue(Math.cos(a) * m * 1.5, m * 9, Math.sin(a) * m * 1.5); o.body.applyCentralImpulse(impVec)
   const s = rng() * Math.PI * 2; velVec.setValue(Math.cos(s) * 2, 0, Math.sin(s) * 2); o.body.setAngularVelocity(velVec)
