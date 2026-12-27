@@ -7971,10 +7971,16 @@ function faustCityParks(seed, S = 20) {
   out.push({ kind: 'plaza', name: 'FAUST PLAZA', poly: box(-192, -192, 192, 192) })
   return out
 }
+let faustPlanMemo = null
 function faustPlan(seed, ci, cj, S = 20) {
-  if (faustPartsMemo) return faustPlanOf(seed, ci, cj, S)
-  faustPartsMemo = new WeakMap()
-  try { return faustPlanOf(seed, ci, cj, S) } finally { faustPartsMemo = null }
+  const mk = (seed >>> 0) + '/' + S, ck = ci * 64 + cj
+  if (faustPlanMemo?.key !== mk) faustPlanMemo = { key: mk, map: new Map() }
+  const hit = faustPlanMemo.map.get(ck); if (hit) return hit
+  let res
+  if (faustPartsMemo) res = faustPlanOf(seed, ci, cj, S)
+  else { faustPartsMemo = new WeakMap(); try { res = faustPlanOf(seed, ci, cj, S) } finally { faustPartsMemo = null } }
+  if (ci >= 0 && cj >= 0 && ci < S && cj < S && faustPlanMemo.map.size < 1024) faustPlanMemo.map.set(ck, res)
+  return res
 }
 function faustPlanOf(seed, ci, cj, S = 20) {
   const gx = ci - S / 2, gz = cj - S / 2, X = gx * 96, Z = gz * 96
@@ -9995,7 +10001,7 @@ function faustSolids() {
     yield* faustSolidSteps('sky head', skyLairTrimHeadTris(faustHeadTrisMemo), 1000, true, FAUST_POSE.chunks)
     for (const c of FAUST_POSE.chunks) c.ray?.body.setActivationState(CF_NEVER_SLEEP)
     faustPoseSolid()
-  }, { valid: () => gen === faustSolidsGen && LV === lv && world === w }).catch(e => console.warn('Faust solids: the head is not solid yet,', e?.message || e))
+  }, { priority: () => loadRush() ? -0.4 : 0.2, valid: () => gen === faustSolidsGen && LV === lv && world === w }).catch(e => console.warn('Faust solids: the head is not solid yet,', e?.message || e))
 }
 
 const FAUST_ROADS = { version: 3, taper: 60, access: [1500, 3000], accessGrade: 0.045, accessDrift: 8, cell: 1000, ring: 3000, corner: 700, deck: 12, ringDeck: 24, bridge: 30, fill: 1.2,
@@ -16062,6 +16068,7 @@ function faustDrop(c) {
   if (c.camProxy) { dropBody(c.camProxy); A.destroy(c.camProxy.mesh); c.camProxy = null }
   if (c.visual) { scarChunkDrop(c); worldGroup.remove(c.visual); c.visual.traverse(n => n.geometry?.dispose()); faustSkyCell(c, true) }
   faustGroundFirstOff(c)
+  if (c.plan) c.plan.shopV = c.plan.glassV = c.plan.featV = c.plan.siteV = c.plan.propV = null
   faustState.chunks.delete(c.key); faustState.stats.dropped++
 }
 function faustDropQueue(F) {
@@ -16074,8 +16081,22 @@ function faustDropQueue(F) {
     }
   }, { priority: 1, valid: () => faustState === F }).catch(e => frameFailed('city', e)).finally(() => { F.dropJob = null; if (faustState === F) faustDropQueue(F) })
 }
+function faustSpawnPoint() {
+  const me = isHost ? players.get(0) : predicted
+  return me ? [me.x, me.z] : SPAWNS[0] ? [SPAWNS[0][0], SPAWNS[0][2]] : [0, 144]
+}
+function faustSpawnCellKey() {
+  if (!LV.faust || !LV.grow) return ''
+  const [x, z] = faustSpawnPoint(), S = LV.grow.S, ci = Math.floor((x + ARENA) / 96), cj = Math.floor((z + ARENA) / 96)
+  return ci >= 0 && cj >= 0 && ci < S && cj < S ? faustKey(ci, cj) : ''
+}
+function faustSpawnKeys(p = faustSpawnPoint()) {
+  if (!LV.faust || !LV.grow) return new Set()
+  return faustRange([[p[0] - 36, p[1] - 36], [p[0] + 36, p[1] + 36]], 0)
+}
 function faustNearPriority(c, viewPoint, spawnPoint) {
-  if (phase !== 'playing' || startingGame || landingBusy()) return 0
+  if (!SIM_WORKER && document.body?.classList?.contains('starting') && faustSpawnKeys().has(c.key)) return 3.5
+  if (phase !== 'playing' || startingGame || landingBusy() || typeof loadRush === 'function' && loadRush()) return 0
   const at = (p, hi, mid, lo, here = hi) => {
     const dx = Math.max(Math.abs(c.ci * 96 - ARENA + 48 - p[0]) - 48, 0), dz = Math.max(Math.abs(c.cj * 96 - ARENA + 48 - p[1]) - 48, 0), d = Math.hypot(dx, dz)
     return (d < 24 ? here : d <= 72 ? hi : d < 160 ? mid : lo) - Math.min(d, 400) * 0.0004
@@ -18574,10 +18595,12 @@ function* initTexturePaced(texture) {
   const gl = renderer.getContext(), img = texture.image, w = img?.width || 0, h = img?.height || 0, bytes = w * h * 4
   const sliceable = glSliceHooks && gl instanceof WebGL2RenderingContext && bytes >= 2097152 && !texture.flipY && !texture.premultiplyAlpha && !texture.isDataTexture && !texture.isDataArrayTexture && !texture.isCompressedTexture && !Array.isArray(img)
   if (!sliceable) {
-    for (let k = 0; k < 180 && (!background.gate.open || !background.uploadSlot(bytes)); k++) yield 'frame'
+    const paceTex = !loadRush() || background.yielding
+    if (paceTex) for (let k = 0; k < 180 && (!background.gate.open || !background.uploadSlot(bytes)); k++) yield 'frame'
     if (graphics.state === 'lost' || gl.isContextLost()) return
     renderer.initTexture(texture)
-    if (bytes >= 262144) yield 'frame'
+    if (paceTex && bytes >= 262144) yield 'frame'
+    else if (background.over(8)) yield
     return
   }
   glSliceHooks.begin()
@@ -19656,7 +19679,7 @@ function* faustSkylineSteps() {
   sky.name = 'far-buildings'; sky.userData.cells = []; F.farDraws = []; const horizon = F.skyHorizonData = []
   const col = new THREE.Color(), point = new THREE.Vector3(), T = FAUST_FAR_TILE
   for (let x = 0; x < F.S; x++) for (let z = 0; z < F.S; z++) {
-    yield
+    if (background.over(4)) yield
     const plan = faustPlan(F.seed, x, z, F.S), key = (x / T | 0) + ' ' + (z / T | 0)
     let mesh = tiles.get(key)
     if (!mesh) {
@@ -20635,7 +20658,7 @@ function* faustFarLightsSteps() {
     return spans
   }
   for (let ci = 0; ci < F.S; ci++) for (let cj = 0; cj < F.S; cj++) {
-    yield
+    if (background.over(4)) yield
     const plan = faustPlan(F.seed, ci, cj, F.S), key = (ci / T | 0) + ' ' + (cj / T | 0)
     let tile = tiles.get(key)
     if (!tile) tiles.set(key, tile = { lights: faustBatch(T * T * 576), warnings: [] })
@@ -20979,8 +21002,8 @@ function* faustBuildWorldSteps() {
   yield* faustOutskirtsSteps()
   yield
   for (const c of faustState.chunks.values()) { c.visual = null; c.groundFirst = null }
-  const me = isHost ? players.get(0) : predicted, p = me ? [me.x, me.z] : [0, 144]
-  for (const key of faustRange([p], 1)) { yield* faustVisualSteps(faustGet(...key.split(' ').map(Number))); yield }
+  const p = faustSpawnPoint()
+  for (const key of faustSpawnKeys(p)) { yield* faustVisualSteps(faustGet(...key.split(' ').map(Number))); yield }
   still(worldGroup)
   yield
   airViewBuild()
@@ -25948,8 +25971,16 @@ const HULL_LIB = { url: 'https://cdn.jsdelivr.net/npm/three@0.171.0/examples/jsm
   sri: 'sha384-XgyJyta94KWI7lZhmHx5tVSnRPNxypE/N3sLoba4Rf0lsIu+G8r0T48ohgz3zm+x' }
 const HULL_MAX = 4096
 
+function faustBootLevel(L) {
+  const S = Math.max(16, Math.min(32, (L.gen.size || 20) & ~1)), A = S * 48, seed = L.gen.seed >>> 0
+  return { faust: true, boot: true, A, W: FAUST.world, theme: { ...THEME, ...L.theme, size: A, height: FAUST.lid, lid: FAUST.lid, navTop: FAUST.navTop,
+    fog: [0x243044, 360 / A, 2300 / A], ramp: [0, 340], pad: 0xd6c5a0 },
+    boxes: [], pads: [[0, 0, 130], [130, 0, 0], [-130, 0, 0], [0, 0, -130], [192, 0, 96], [-192, 0, -96]],
+    spawns: [[0, 3, 144, 0]], objects: [], scenery: [{ kind: 'faustland' }], screens: [], screenRule: null,
+    grow: { seed, S, ring: [], kind: 'faustland' } }
+}
 let levelId = 0
-let LV = compileLevel(LEVELS[levelId]), ARENA = LV.A, WORLD = LV.W || LV.A
+let LV = faustBootLevel(LEVELS[levelId]), ARENA = LV.A, WORLD = LV.W || LV.A
 let BOXES = LV.boxes, PADS = LV.pads, SPAWNS = LV.spawns
 
 const JUMP_V = 19.4
@@ -26031,8 +26062,8 @@ const background = (() => {
   let secOpen = null, planKB = 0, accT = 0
   let gateFrame = 0, signaledFrame = 0, fenceOn = false, gateHeld = 0, gateAt = 0
   const paceOff = () => softGL()
-  const livePlay = () => typeof phase !== 'undefined' && phase === 'playing' && !(typeof startingGame !== 'undefined' && startingGame) && !(typeof landingBusy === 'function' && landingBusy())
-  const uploadCapKB = () => !document.hasFocus() ? UPLOAD_AWAY_KB : livePlay() ? 2048 : UPLOAD_KB
+  const livePlay = () => typeof phase !== 'undefined' && phase === 'playing' && !(typeof startingGame !== 'undefined' && startingGame) && !(typeof landingBusy === 'function' && landingBusy()) && !(typeof loadRush === 'function' && loadRush())
+  const uploadCapKB = () => (typeof peerPlaying === 'function' && peerPlaying() || !loadRush() && !document.hasFocus()) ? UPLOAD_AWAY_KB : livePlay() ? 2048 : UPLOAD_KB
   const gpuEvent = e => { gpuLog.push({ t: Math.round(performance.now()), i: frameNo + 1, ...e }); if (gpuLog.length > 3000) gpuLog.shift() }
   const UPLOAD_KB = 4096, LOAD_AWAY_MS = 20, UPLOAD_AWAY_KB = 256, PEND_YIELD_MAX = 1, PEND_MAX = 8, LEASE_MS = 800, GPU_PHASE = /warm|upload|shadow|menu hold|^compile draw/, YIELD_DUTY = 10, YIELD_MIN_MS = 16, YIELD_SIB_DUTY = 2, YIELD_SIB_MAX_MS = 50, SIB_BATCH = 3, PLAY_BATCH = 4
   let strict = false
@@ -26103,7 +26134,8 @@ const background = (() => {
       else if (typeof requestIdleCallback === 'function') requestIdleCallback(pump, { timeout: 32 })
       else setTimeout(() => pump(null), 0)
     }
-    if (document.hidden) setTimeout(after, 32); else requestAnimationFrame(() => setTimeout(after, 0))
+    if (loadRush() && !(typeof peerPlaying === 'function' && peerPlaying())) setTimeout(() => pump(null), 0)
+    else if (document.hidden) setTimeout(after, 32); else requestAnimationFrame(() => setTimeout(after, 0))
     lookPumpSoon()
   }
   function lookPumpSoon() {
@@ -26121,7 +26153,7 @@ const background = (() => {
     try { slice(deadline) } finally { if ([...jobs.values()].some(j => !j.waiting)) schedule() }
   }
   function slice(deadline, onlyLook = false, inFrame = false) {
-    const rush = typeof startingGame !== 'undefined' && startingGame
+    const rush = loadRush()
     const hidden = typeof document !== 'undefined' && document.hidden, lastFr = frameLog.at(-1)
     let slow = false
     if ((lastFr?.ms || 0) >= 40) for (const k of jobs.keys()) if (k.startsWith('rig:') || k === 'street-kit') { slow = true; break }
@@ -26131,9 +26163,10 @@ const background = (() => {
     if (onlyLook) for (const j of jobs.values()) if (j.key !== 'look' && j.key !== 'real-textures') deferred.add(j)
     let steps = 0
     const soft = paceOff(), upCap = uploadCapKB()
-    const rest = (!rush || !document.hasFocus()) && !soft && (gpuLast.links || gpuLast.upKB > upCap)
+    const yieldSib = typeof peerPlaying === 'function' && peerPlaying()
+    const rest = (!rush || yieldSib) && !soft && (gpuLast.links || gpuLast.upKB > upCap)
     if (rest && !inFrame) { stats.rests = (stats.rests || 0) + 1; gpuLast = gpuNone }
-    const gated = !rest && !soft && fenceOn && signaledFrame < gateFrame && gateHeld < 120 && realNow() - gateAt < 100
+    const gated = !rush && !rest && !soft && fenceOn && signaledFrame < gateFrame && gateHeld < 120 && realNow() - gateAt < 100
     if (gated) { if (!inFrame) gateHeld++; stats.gated = (stats.gated || 0) + 1 }
     else if (!rest && !inFrame) gateHeld = 0
     const yieldGpu = typeof peerPlaying === 'function' && peerPlaying()
@@ -26154,7 +26187,7 @@ const background = (() => {
         else { const p = j._p = prio(j); if (!j.waiting && !(j.gpu && gpuPause) && p > maxRunP && !j.calm?.()) maxRunP = p }
       }
       const urgent = maxRunP >= 0.16
-      const away = yieldGpu || (rush || hidden || hostLoading) && !document.hasFocus()
+      const away = yieldGpu || (hidden || hostLoading) && !document.hasFocus()
       const cap = inFrame ? (urgent ? FRAME_SLICE_URGENT_MS : FRAME_SLICE_MS) : away ? LOAD_AWAY_MS : hostLoading ? 4 : rush ? 30 : hidden ? 50 : slow ? 10 : (play && !urgent) ? ((lastFr?.js || 0) >= 11 ? 0.7 : Math.min(1.6, Math.max(0.7, (deadline?.timeRemaining() || 2) * 0.5))) : Math.min(4, Math.max(urgent ? 2 : 1, deadline?.timeRemaining() || 4))
       while (realNow() - start < Math.max(cap, extraCap) || !steps || fairOpen || lookOpen) {
         if (jobListTmp.length !== jobs.size) { jobListTmp.length = 0; for (const j of jobs.values()) jobListTmp.push(j) }
@@ -26200,7 +26233,7 @@ const background = (() => {
         if (!(stepMs <= j.maxMs)) j.maxMs = stepMs
         if (!(stepMs <= bgKindMax.get(bgKindOf(j)))) bgKindMax.set(j.kind, stepMs)
         if (fairPick) { fairMs += stepMs; if (urgent || fairMs >= FAIR_BUDGET_MS || ++fairN >= FAIR_GATE_STEPS) fairOpen = false }
-        if (linked > 0 && !soft) { stats.last = j.key; stats.steps++; open.steps.push((fairPick ? '~' : '') + j.key + (j.phase ? '/' + j.phase : '') + ' ' + Math.round(stepMs) + ' +' + linked + 'p'); break }
+        if (linked > 0 && !soft && !rush) { stats.last = j.key; stats.steps++; open.steps.push((fairPick ? '~' : '') + j.key + (j.phase ? '/' + j.phase : '') + ' ' + Math.round(stepMs) + ' +' + linked + 'p'); break }
         if ((stepMs >= 1 || linked > 0) && open.steps.length < 40) open.steps.push((fairPick ? '~' : '') + j.key + (j.phase ? '/' + j.phase : '') + ' ' + Math.round(stepMs) + (linked > 0 ? ' +' + linked + 'p' : ''))
         if (stepMs >= 50) { stats.long.push(j.key + (j.phase ? '/' + j.phase : '') + ' ' + Math.round(stepMs)); if (stats.long.length > 12) stats.long.shift() }
         stats.last = j.key; stats.maxStepMs = Math.max(stats.maxStepMs, stepMs); stats.steps++; steps++
@@ -26310,7 +26343,8 @@ const background = (() => {
 })()
 GAME.background = background
 GAME.geoWarm = window.__geoWarm = GEO_WARM
-let worldPreparing = false, startingGame = false, worldPreparation = Promise.resolve(true), loadingScene = null
+let worldPreparing = false, startingGame = false, simBusy = false, worldPreparation = Promise.resolve(true), loadingScene = null
+const loadRush = () => !!(startingGame || simBusy || !SIM_WORKER && typeof document !== 'undefined' && document.body?.classList?.contains('starting'))
 const landingBusy = () => worldPreparing && phase === 'menu'
 function loadingText(text) {
   document.body.dataset.loading = text
@@ -26327,7 +26361,7 @@ const loadStepOf = p => !p ? '' : p === 'level compile' ? 'layout' : p === 'leve
   : /^(match|bots|hostIn|avatar|pose|props|draw0|effects)$/.test(p) ? 'streets' : ''
 function loadBlocks() {
   if (!LV.faust || !faustState || !LV.grow) return null
-  const me = isHost ? players.get(0) : predicted, keys = faustRange([me ? [me.x, me.z] : [0, 144]], 1)
+  const keys = faustSpawnKeys()
   let n = 0
   for (const k of keys) if (faustState.chunks.get(k)?.visual) n++
   return [n, keys.size]
@@ -26335,17 +26369,18 @@ function loadBlocks() {
 const loadN = (k, n, m = 0) => TEXT.loading.n[k].replace('{n}', (n | 0).toLocaleString()).replace('{m}', (m | 0).toLocaleString())
 function loadSet(sel, v) { const e = el(sel); if (e && e.textContent !== v) e.textContent = v }
 function loadStart() {
-  Object.assign(loadUI, { t0: realNow(), mode: '', at: -1, frac: 0, play: 0, wait: 0, gh: -1, calm: 0, end: 0, key: '', log: [] })
-  loadUI.timer = setInterval(loadTick, 150)
+  Object.assign(loadUI, { t0: realNow(), mode: '', at: -1, frac: 0, play: 0, wait: 0, gh: gateHits, calm: 0, end: 0, key: '', log: [] })
+  loadUI.timer = setInterval(loadTick, 60)
   loadTick()
 }
 function loadTick() {
   const L = loadUI, B = document.body, t = realNow()
   if (serving || !B.classList.contains('starting')) { clearInterval(L.timer); L.timer = 0; L.kind = ''; L.mode = ''; return }
   const mode = simWorker || simBusy ? 'sim' : isHost ? 'host' : L.kind === 'sim' || L.kind === 'host' ? L.kind : 'join'
-  if (L.end) { if (t - L.end >= 150) B.classList.remove('starting'); return }
+  if (L.end) { if (t - L.end >= 60) B.classList.remove('starting'); return }
   if (mode === 'join' && !startingGame && (phase === 'ended' || phase === 'connecting' && el('#status')?.classList.contains('err'))) return void B.classList.remove('starting')
-  const ready = !startingGame && phase === 'playing' && (isHost || haveT)
+  const me = isHost ? players.get(0) : predicted, sks = faustSpawnKeys(), spawnVis = !sks.size || !faustState || !me || [...sks].every(k => !!faustState.chunks.get(k)?.visual), lookOk = activeLook === settings.look || t - L.t0 > LOAD_WAIT_MS
+  const ready = !startingGame && phase === 'playing' && (isHost || haveT) && spawnVis && lookOk
   if (startingGame) Object.assign(L, { play: 0, wait: 0, calm: 0 })
   else if (ready) L.play ||= t
   else if (phase === 'playing') L.wait ||= t
@@ -26362,8 +26397,8 @@ function loadTick() {
   if (cur === 'floors' && floors.boxes === BOXES && BOXES.length > 128) { inner = floors.n / BOXES.length; count = loadN('floors', floors.n, BOXES.length) }
   else if (cur === 'blocks') { const b = loadBlocks(); if (b?.[1]) { inner = b[0] / b[1]; count = loadN('blocks', b[0], b[1]) } }
   else if (cur === 'chars' && modelDiag.rigs.size) { const n = [...modelDiag.rigs.values()].filter(v => v !== 'fetching' && v !== 'building').length; inner = n / modelDiag.rigs.size; count = loadN('rigs', n, modelDiag.rigs.size) }
-  if (ready) { L.calm = gateHits === L.gh ? L.calm + 1 : 0; L.gh = gateHits; inner = L.calm / 2 }
-  if (ready && (L.calm >= 2 || t - L.play > LOAD_WAIT_MS) || !ready && L.wait && t - L.wait > LOAD_WAIT_MS) { inner = 1; L.end = t }
+  if (ready) { L.calm = gateHits === L.gh ? L.calm + 1 : 0; L.gh = gateHits; inner = Math.min(1, L.calm) }
+  if (ready && (L.calm >= 1 || t - L.play >= 3000) || !ready && L.wait && t - L.wait > LOAD_WAIT_MS) { inner = 1; L.end = t }
   let sum = 0, done = 0
   for (let i = 0; i < plan.length; i++) { sum += plan[i][1]; if (i < L.at) done += plan[i][1] }
   L.frac = L.end ? 1 : Math.max(L.frac, (done + plan[Math.max(L.at, 0)][1] * Math.min(inner, 1)) / sum)
@@ -26412,7 +26447,7 @@ function* menuPreUpload() {
   const nodes = yield* sceneNodes(scene)
   yield* uploadTextures(scene, nodes)
   const meshes = nodes.filter(o => o.isMesh && !o.isInstancedMesh && o.geometry?.attributes.position)
-  if (meshes.length) yield* geometryWarm(null, meshes)
+  if (meshes.length) yield* geometryWarm(null, meshes, 0, loadRush())
 }
 function* uploadTextures(root, preNodes = null) {
   const seen = new Set(), textures = [], mats = new Set()
@@ -26483,10 +26518,10 @@ function* compileObjects(root, cam = camera, target = scene, setup = null, lit =
       if (ownWalk) target.traverseVisible = walk; else delete target.traverseVisible
       undo()
     }
-    const maxBatch = background.yielding ? (background.strict ? 1 : 3) : startingGame ? 4 : 3
-    if (made && !softGL() && made >= maxBatch || realNow() - t0 > 2.5) {
+    const rush = loadRush(), maxBatch = background.yielding ? 1 : rush ? 8 : 1
+    if (made && !softGL() && (heavy || made >= maxBatch) || realNow() - t0 > (rush ? 10 : 1.5)) {
       if (pend) { if (pendAdd(pend, batch)) yield* pendRoom(pend); else yield } else if (batch.length) yield Promise.all(batch); else yield
-      if (made && !startingGame && (background.strict || !background.yielding) && (background.frames(1)[0]?.ms || 0) >= QUIET_FRAME_MS) yield* quietFrames()
+      if (made && !rush && (background.strict || !background.yielding) && (background.frames(1)[0]?.ms || 0) >= QUIET_FRAME_MS) yield* quietFrames()
       batch = []; made = 0; heavy = false; t0 = realNow()
     }
   }
@@ -26503,9 +26538,24 @@ function prepareLanding(seed) {
   worldPreparing = true
   const ownSeed = landingSeed
   worldPreparation = background.run('world', function* () {
-    try { yield* loadLevelSteps(0, { seed: ownSeed }); background.mark('floors'); yield* floorsSteps(); warmEffectsBuild(); yield* skinWarmSteps('plain'); yield* warmSceneSteps('plain'); yield* geoWarmPrimeSteps(); yield* menuPreUpload(); yield* menuHoldSteps(); landingReady = levelGen ? levelGen.seed + '/' + levelGen.size : '' }
+    try {
+      const bootLook = Object.hasOwn(LOOKS, settings.look) ? settings.look : 'plain'
+      if (bootLook !== 'plain') yield* bootEarlyLookPrep(bootLook)
+      yield* loadLevelSteps(0, { seed: ownSeed }); background.mark('floors'); yield* floorsSteps(); warmEffectsBuild()
+      const wantLook = Object.hasOwn(LOOKS, settings.look) ? settings.look : bootLook
+      yield* bootLookSteps(wantLook)
+      if (wantLook === 'plain') yield* menuHoldSteps()
+      landingReady = levelGen ? levelGen.seed + '/' + levelGen.size : ''
+    }
     finally { worldPreparing = false }
-  }, { priority: 1 }).then(ok => { if (ok && phase === 'menu') applyLook(); return ok }).catch(e => { frameFailed('world preparation', e); return false })
+  }, { priority: () => loadRush() ? 3 : 1 }).then(ok => {
+    if (ok) {
+      if (activeLook === settings.look && activeLook) lookRestStart(activeLook)
+      else if (activeLook !== settings.look) requestLook(settings.look).catch(e => frameFailed('look preparation', e))
+      else if (phase === 'menu') applyLook()
+    }
+    return ok
+  }).catch(e => { frameFailed('world preparation', e); return false })
   return worldPreparation
 }
 function landingSeedChanged() {
@@ -26520,10 +26570,21 @@ function* uploadArray(texture) {
   let epoch
   do {
     epoch = graphics.lost
-    for (let layer = 0; layer < texture.image.depth; layer++) {
+    const paceArr = !loadRush() || background.yielding
+    if (!paceArr) {
       while (graphics.state === 'lost' || renderer.getContext().isContextLost()) yield 'frame'
+      texture.clearLayerUpdates?.(); texture.needsUpdate = true; renderer.initTexture(texture)
+      if (background.over(4)) yield
+      continue
+    }
+    const gl = renderer.getContext(), rawMip = gl.generateMipmap, wantMips = !!texture.generateMipmaps, last = texture.image.depth - 1
+    for (let layer = 0; layer <= last; layer++) {
+      while (graphics.state === 'lost' || gl.isContextLost()) yield 'frame'
       for (let k = 0; k < 30 && !background.gate.open; k++) yield 'frame'
-      texture.addLayerUpdate(layer); texture.needsUpdate = true; renderer.initTexture(texture)
+      if (wantMips && layer < last) gl.generateMipmap = t => { if (t !== gl.TEXTURE_2D_ARRAY) return rawMip.call(gl, t) }
+      try { texture.addLayerUpdate(layer); texture.needsUpdate = true; renderer.initTexture(texture) }
+      finally { if (wantMips && layer < last) gl.generateMipmap = rawMip }
+      background.gpu('cell')
       yield 'frame'
     }
   } while (epoch !== graphics.lost)
@@ -28211,9 +28272,14 @@ const rise = (v, g = 1) => v * Math.abs(v) / (-2 * GRAV * g)
 let spawnAvoid = []
 
 function pickSpawn(c) {
+  if (!c?.bot && c && !c._spawnedOnce && SPAWNS.length) {
+    c._spawnedOnce = true
+    if (![...players.values()].some(p => !p.bot && p !== c && (p.x - SPAWNS[0][0]) ** 2 + (p.z - SPAWNS[0][2]) ** 2 < 100)) return SPAWNS[0]
+  }
   let best = SPAWNS[0], bestScore = -Infinity
   const F = LV.faust && faustState
   for (const s of SPAWNS) {
+    if (c?.bot && SPAWNS.length > 4 && s === SPAWNS[0] && ![...players.values()].some(p => !p.bot)) continue
     let near = 1e6
     for (const o of spawnAvoid) {
       if (o === c || o.dead > 0) continue
@@ -35365,10 +35431,39 @@ function onModelLoaded(M, gltf) {
 }
 
 const rigsLater = []
+let extrasQueued = false, rigCharByName = null
 const ownModel = () => { try { return GAME.participant(0, myCid).model || 'man' } catch (e) { failN[11]++; return 'man' } }
+function rigEnsure(name) {
+  if (!name || renderHeadless || serving || SIM_WORKER) return
+  const i = rigsLater.findIndex(r => r[0] === name)
+  if (i >= 0) { const [n, M] = rigsLater.splice(i, 1)[0]; rigLoad(n, M, () => loadRush() ? 2.6 : 1.1) }
+}
+function rigEnsureNear(x, z, modelName) {
+  if (!modelName || !Number.isFinite(x) || !Number.isFinite(z)) return
+  const [sx, sz] = faustSpawnPoint()
+  if ((x - sx) * (x - sx) + (z - sz) * (z - sz) <= 4225) rigEnsure(modelName)
+}
+function rigEnsureByCharacter(charName, x, z) {
+  if (!charName) return
+  if (!rigCharByName) {
+    rigCharByName = new Map()
+    for (const C of [...CHARS, ...BOTS]) if (C?.name && !rigCharByName.has(C.name)) rigCharByName.set(C.name, C.model || 'man')
+  }
+  const m = rigCharByName.get(charName)
+  if (m) rigEnsureNear(x, z, m)
+}
+function pumpRigsLater() {
+  if (serverPage() || SIM_WORKER) return
+  if (loadRush() || landingBusy()) { setTimeout(pumpRigsLater, 200); return }
+  if (!extrasQueued) { extrasQueued = true; if (typeof mcLoad === 'function') mcLoad(); if (typeof periodLoad === 'function') periodLoad(); weaponKitLoad() }
+  if (rigsLater.length) {
+    const [n, M] = rigsLater.shift()
+    rigLoad(n, M, 0.35).finally(() => setTimeout(pumpRigsLater, 60))
+  }
+}
 function loadModels() {
   deriveRows()
-  setTimeout(() => { const own = modelDiag.ownDone || Promise.resolve(); Promise.race([own, new Promise(r => setTimeout(r, 3000))]).then(() => { for (const [n, M] of rigsLater.splice(0)) rigLoad(n, M); if (typeof mcLoad === 'function') mcLoad(); if (typeof periodLoad === 'function') periodLoad(); weaponKitLoad() }) }, 0)
+  setTimeout(() => { const own = modelDiag.ownDone || Promise.resolve(); Promise.race([own, new Promise(r => setTimeout(r, 3000))]).then(pumpRigsLater) }, 0)
   for (const name of Object.keys(MODELS)) {
     const M = MODELS[name]
     if (M.kind === 'built') continue
@@ -35457,14 +35552,15 @@ function rigLoad(name, M, priority = 2) {
   rigLoader()
   const files = [M.anims].flat().filter(f => typeof f === 'string')
   modelDiag.rigs.set(name, 'fetching')
+  const pNum = typeof priority === 'function' ? priority() : priority
   const done = Promise.all([rigFetch(M.file), ...files.map(rigFetch)]).then(([g, ...a]) => { modelDiag.rigs.set(name, 'building'); return onRigLoaded(M, g, a.length ? { animations: a.flatMap(x => x.animations) } : null, priority, name) })
     .then(ok => modelDiag.rigs.set(name, ok === false ? 'cancelled' : M.proto ? 'ready' : 'no model'), e => { modelDiag.rigs.set(name, 'failed'); modelFail(name, e) })
-  if (priority > 2) modelDiag.ownDone = done
+  if (pNum > 2.8) modelDiag.ownDone = done
   return done
 }
 const rigLods = root => { const m = []; root.traverse(o => { const k = /_lod(\d)$/.exec(o.name) || /_lod(\d)$/.exec(o.parent?.name || ''); if (o.isSkinnedMesh && k) m[+k[1]] = o }); return m }
 function onRigLoaded(M, gltf, anims, priority = 2, key = M.file) {
-  if (priority > 2) {
+  if ((typeof priority === 'function' ? priority() : priority) > 2.8) {
     modelDiag.ownFetchedMs = Math.round(performance.now())
     const root = drain(rigBuildSteps(M, gltf, anims))
     if (!root) return Promise.resolve(false)
@@ -35472,9 +35568,10 @@ function onRigLoaded(M, gltf, anims, priority = 2, key = M.file) {
     rebuildAvatars()
     modelDiag.ownBuiltMs = Math.round(performance.now())
     background.run('rig-warm:' + key, function* () {
-      yield* uploadTextures(root); yield* warmSceneSteps(activeLook || 'plain', [root])
-      if (lookPending?.name && lookPending.name !== (activeLook || 'plain')) yield* warmSceneSteps(lookPending.name, [root])
-    }, { gpu: true, priority })
+      const baseLook = activeLook || settings.look || 'plain'
+      yield* uploadTextures(root); yield* warmSceneSteps(baseLook, [root])
+      if (lookPending?.name && lookPending.name !== baseLook) yield* warmSceneSteps(lookPending.name, [root])
+    }, { gpu: true, priority: 3.2 })
       .catch(e => frameFailed('model warm-up', e))
     return Promise.resolve(true)
   }
@@ -35484,8 +35581,9 @@ function onRigLoaded(M, gltf, anims, priority = 2, key = M.file) {
   inkPrepare(root)
   yield* uploadTextures(root)
   M.proto = root; const probe = rigWarmProbe(M); M.proto = null
-  yield* warmSceneSteps(activeLook || 'plain', [root, probe])
-  if (lookPending?.name && lookPending.name !== (activeLook || 'plain')) yield* warmSceneSteps(lookPending.name, [root, probe])
+  const baseLook = activeLook || settings.look || 'plain'
+  yield* warmSceneSteps(baseLook, [root, probe])
+  if (lookPending?.name && lookPending.name !== baseLook) yield* warmSceneSteps(lookPending.name, [root, probe])
   M.proto = root
   rebuildAvatars()
   }, { gpu: true, priority })
@@ -36452,8 +36550,9 @@ function* environmentSteps(env) {
   const epoch = graphics.lost
   let complete = false
   try {
-    renderer.initRenderTarget(target); yield 'frame'
-    renderer.initRenderTarget(pm._pingPongRenderTarget); yield 'frame'
+    const paceEnv = () => !loadRush() || background.yielding
+    renderer.initRenderTarget(target); if (paceEnv()) yield 'frame'; else if (background.over(8)) yield
+    renderer.initRenderTarget(pm._pingPongRenderTarget); if (paceEnv()) yield 'frame'; else if (background.over(8)) yield
     const setup = () => {
       const old = renderer.getRenderTarget(), tone = renderer.toneMapping
       renderer.setRenderTarget(target); renderer.toneMapping = THREE.NoToneMapping
@@ -36462,6 +36561,7 @@ function* environmentSteps(env) {
     yield* compileObjects(env, cam, env, setup)
     yield* compileObjects(backdrop, cam, env, setup)
     yield* compileObjects(blur, flat, new THREE.Scene(), setup)
+    yield* waitAndReflectPrograms(120)
     const up = [1, -1, 1, 1, 1, 1], sign = [1, 1, 1, -1, -1, -1]
     for (let i = 0; i < 6; i++) {
       const col = i % 3
@@ -36469,7 +36569,7 @@ function* environmentSteps(env) {
       else { cam.up.set(0, up[i], 0); cam.lookAt(col === 0 ? sign[i] : 0, 0, col === 2 ? sign[i] : 0) }
       target.viewport.set(col * 256, i > 2 ? 256 : 0, 256, 256); target.scissor.copy(target.viewport); target.scissorTest = true
       gpuState(target, () => { renderer.autoClear = false; renderer.toneMapping = THREE.NoToneMapping; gateOff++; try { renderer.render(backdrop, cam); renderer.render(env, cam) } finally { gateOff-- } })
-      yield 'frame'
+      if (paceEnv()) yield 'frame'; else if (background.over(8)) yield
     }
     const phi = (1 + Math.sqrt(5)) / 2, inv = 1 / phi
     const axes = [[-phi, inv, 0], [phi, inv, 0], [-inv, 0, phi], [inv, 0, phi], [0, phi, -inv], [0, phi, inv], [-1, 1, -1], [1, 1, -1], [-1, 1, 1], [1, 1, 1]].map(v => new THREE.Vector3(...v))
@@ -36477,9 +36577,9 @@ function* environmentSteps(env) {
     for (let i = 1; i < pm._lodPlanes.length; i++) passes.push([i - 1, i, Math.sqrt(pm._sigmas[i] ** 2 - pm._sigmas[i - 1] ** 2), axes[(pm._lodPlanes.length - i - 1) % axes.length]])
     for (const [from, to, sigma, pole] of passes) {
       gpuState(undefined, () => { renderer.autoClear = false; gateOff++; try { pm._halfBlur(target, pm._pingPongRenderTarget, from, to, sigma, 'latitudinal', pole) } finally { gateOff-- } })
-      if (from < 2) yield 'frame'
+      if (from < 2 && paceEnv()) yield 'frame'
       gpuState(undefined, () => { renderer.autoClear = false; gateOff++; try { pm._halfBlur(pm._pingPongRenderTarget, target, to, to, sigma, 'longitudinal', pole) } finally { gateOff-- } })
-      yield 'frame'
+      if (paceEnv()) yield 'frame'; else if (background.over(8)) yield
     }
     target.scissorTest = false; target.viewport.set(0, 0, target.width, target.height); target.scissor.copy(target.viewport)
     if (epoch !== graphics.lost) return yield* environmentSteps(env)
@@ -36549,7 +36649,7 @@ function* warmWithin(ms, name) {
   }
 }
 function lookNote(pending) {
-  if (!pending || pending.told || !activeLook || activeLook === pending.name) return
+  if (!pending || pending.told || !activeLook || activeLook === pending.name || loadRush()) return
   pending.told = true
   sysMsg('§7Preparing the ' + LOOKS[pending.name].label + ' look; ' + LOOKS[activeLook].label + ' until it is ready' + (softGL() ? ' (software graphics: this can take a while)' : '') + '…', 'b')
 }
@@ -36710,10 +36810,17 @@ function* lookFirstDrawSteps(name) {
   })
   const gl = renderer.getContext(), L = FIRST_DRAW.layer, box = new THREE.Vector4()
   let t0 = realNow()
+  if (!loadRush()) yield* waitAndReflectPrograms(60)
+  t0 = realNow()
   for (const [o, key] of list) {
     if (!o.parent || !o.visible || !o.material) continue
     while (graphics.state === 'lost' || gl.isContextLost()) yield 'frame'
-    const lights = sceneLights(scene).filter(l => l.layers.test(camera.layers))
+    const paceDraw = !loadRush() || background.yielding
+    if (paceDraw) for (let k = 0; k < 30 && !background.gate.open; k++) yield 'frame'
+    if (!o.parent || !o.visible || !o.material) continue
+    const lights = sceneLights(scene).filter(l => l.layers.test(camera.layers)), gh0 = gateHits
+    const g = o.geometry, drStart = g?.drawRange ? g.drawRange.start : 0, drCount = g?.drawRange ? g.drawRange.count : Infinity
+    const instCount = o.isInstancedMesh ? o.count : -1
     for (const [tg, normal] of passes) {
       const undo = warmSetup(name, tg, R, normal, false)(o) || (() => {})
       const sm = renderer.shadowMap, auto = sm.autoUpdate, need = sm.needsUpdate, culls = o.frustumCulled, mask = camera.layers.mask, own = o.layers.mask
@@ -36721,17 +36828,22 @@ function* lookFirstDrawSteps(name) {
       box.copy(tg.scissor)
       try {
         sm.autoUpdate = false; sm.needsUpdate = false; o.frustumCulled = false; scene.onBeforeRender = () => {}
+        if (g?.drawRange && drCount > 3) g.setDrawRange(drStart, 3)
+        if (instCount > 1) o.count = 1
         o.layers.enable(L); for (const l of lights) l.layers.enable(L); camera.layers.set(L)
         tg.scissorTest = true; tg.scissor.set(0, 0, 1, 1); renderer.setRenderTarget(tg)
-        gateLive++; try { rawRender(scene, camera) } finally { gateLive-- }
+        gateLive++; try { rawRender(scene, camera); if (paceDraw) background.gpu('cell') } finally { gateLive-- }
       } finally {
+        if (g?.drawRange && drCount > 3) g.setDrawRange(drStart, drCount)
+        if (instCount > 1) o.count = instCount
         camera.layers.mask = mask; o.layers.mask = own; lights.forEach((l, i) => { l.layers.mask = lightMasks[i] })
         scene.onBeforeRender = before; o.frustumCulled = culls; sm.autoUpdate = auto; sm.needsUpdate = need
         tg.scissorTest = cut; tg.scissor.copy(box); undo()
       }
     }
-    firstDrawn.add(tag + key)
-    if (background.yielding || realNow() - t0 > FIRST_DRAW.frameMs) { yield 'frame'; t0 = realNow() }
+    if (gateHits === gh0) firstDrawn.add(tag + key)
+    if (paceDraw) { yield 'frame'; t0 = realNow() }
+    else if (realNow() - t0 > 8) { yield; t0 = realNow() }
   }
 }
 function* inkPrepSteps(w, h) {
@@ -36740,19 +36852,23 @@ function* inkPrepSteps(w, h) {
   const separate = outlines && !IS_TOUCH && settings.quality === 'high' && (w !== dw || h !== dh)
   const P = inkTarget(w, h, outlines, dw, dh, separate, field)
   for (const t of new Set([P.target, P.aaTarget, P.aoTarget, P.normalTarget, P.lineTarget].filter(Boolean))) {
-    if (t.width * t.height >= 262144) for (let k = 0; k < 30 && !background.gate.open; k++) yield 'frame'
-    renderer.initRenderTarget(t); yield 'frame'
+    const paceRt = !loadRush() || background.yielding
+    if (paceRt && t.width * t.height >= 262144) for (let k = 0; k < 30 && !background.gate.open; k++) yield 'frame'
+    renderer.initRenderTarget(t); if (paceRt) yield 'frame'; else if (background.over(8)) yield
   }
   const into = t => () => { const old = renderer.getRenderTarget(); renderer.setRenderTarget(t); return () => renderer.setRenderTarget(old) }
+  const pend = !compileSignal.broken && renderer.extensions.has('KHR_parallel_shader_compile') ? [] : null
+  P.postPend = pend
   for (const r of [P.aaScene, P.aoScene, P.scene, P.composeScene]) if (r) inkPrepare(r)
-  yield* compileObjects(P.aaScene, P.camera, P.aaScene, into(P.field ? P.aaTarget : null))
-  if (P.outlines) yield* compileObjects(P.aoScene, P.camera, P.aoScene, into(P.aoTarget))
-  if (P.outlines) yield* compileObjects(P.scene, P.camera, P.scene, into(P.field ? P.lineTarget : P.aaTarget))
-  if (P.composeScene) yield* compileObjects(P.composeScene, P.camera, P.composeScene, into(null))
+  yield* compileObjects(P.aaScene, P.camera, P.aaScene, into(P.field ? P.aaTarget : null), null, null, pend)
+  if (P.outlines) yield* compileObjects(P.aoScene, P.camera, P.aoScene, into(P.aoTarget), null, null, pend)
+  if (P.outlines) yield* compileObjects(P.scene, P.camera, P.scene, into(P.field ? P.lineTarget : P.aaTarget), null, null, pend)
+  if (P.composeScene) yield* compileObjects(P.composeScene, P.camera, P.composeScene, into(null), null, null, pend)
   if (typeof impactTexOf === 'function' && camera) {
     const ws = wordScene ||= new THREE.Scene(), sp = new THREE.Sprite(new THREE.SpriteMaterial({ ...FX, map: impactTexOf('POW'), fog: false, toneMapped: false, depthTest: false }))
-    inkPrepare(sp); yield* compileObjects(sp, camera, ws, into(null))
+    inkPrepare(sp); yield* compileObjects(sp, camera, ws, into(null), null, null, pend)
   }
+  if (pend?.length && !loadRush()) yield Promise.all(pend)
 }
 const realPostTarget = (k, T, tier) =>
   k === 'ao' ? T.aoA : k === 'blur' ? T.aoB : k === 'ssr' ? T.ssrA : k === 'glossy' ? T.ssrB :
@@ -36776,39 +36892,65 @@ function* realPrepSteps(w, h, ratio) {
       realStats.textureMB = +(2 * tier.tex * tier.tex * 4 * REAL_LAYERS.length * 4 / 3 / 1048576).toFixed(1); realStats.ready = true
     } catch (e) { R.failed = true; realStats.error = String(e.message || e) }
   }
+  if (faustState) {
+    if (R.mats.cloud && !R.mats.cloud.map) {
+      const cl = faustState.skyScene && [...faustState.skyScene.children].find(o => o.isSprite)
+      if (cl) R.mats.cloud.map = cl.material.map
+    }
+    if (!R.mats.roadLights && worldGroup) {
+      const roads = [...worldGroup.children].find(o => o.material?.customProgramCacheKey?.().startsWith('faust-road-light-1'))
+      if (roads) {
+        R.mats.roadLights = roads.material.clone(); R.mats.roadLights.onBeforeCompile = roads.material.onBeforeCompile
+        R.mats.roadLights.customProgramCacheKey = () => 'faust-road-light-1|real'; R.mats.roadLights.color.multiplyScalar(0.85)
+        Object.assign(R.mats.roadLights, { blending: THREE.CustomBlending, blendSrc: THREE.SrcAlphaFactor, blendDst: THREE.OneFactor, blendSrcAlpha: THREE.ZeroFactor, blendDstAlpha: THREE.OneFactor })
+      }
+    }
+    if (faustState.poolMaterial && R.mats.pool && !R.mats.pool.map) {
+      R.mats.pool.dispose?.()
+      R.mats.pool = Object.assign(faustState.poolMaterial.clone(), { opacity: 0.16, blending: THREE.CustomBlending, blendEquation: THREE.AddEquation, blendSrc: THREE.SrcAlphaFactor, blendDst: THREE.OneFactor, blendSrcAlpha: THREE.ZeroFactor, blendDstAlpha: THREE.OneFactor })
+    }
+  }
   background.mark('real fx')
   if (R.ready) {
-    for (const o of [...effectPool, ...boxPool, ...orbPool, ...flamePool, ...(fxWarmed?.children || []).filter(c => c.fxKind === 'box' || c.fxKind === 'orb' || c.fxKind === 'flame' || c.fxSolid)]) if (o.material && (o.fxKind === 'box' || o.fxKind === 'orb' || o.fxKind === 'flame' || o.fxSolid || !o.fxKind)) realFxPatch(o.material)
+    for (const o of [...effectPool, ...boxPool, ...orbPool, ...flamePool, ...(loadRush() ? [] : fxWarmed?.children || []).filter(c => c.fxKind === 'box' || c.fxKind === 'orb' || c.fxKind === 'flame' || c.fxSolid)]) if (o.material && (o.fxKind === 'box' || o.fxKind === 'orb' || o.fxKind === 'flame' || o.fxSolid || !o.fxKind)) realFxPatch(o.material)
     if (fxWarmed && activeLook && activeLook !== 'realistic') yield* warmSceneSteps(activeLook, [fxWarmed])
   }
   background.mark('real targets')
   const T = realTargets(R, w, h, tier)
-  for (const t of T.all) { if (t.width * t.height >= 262144) for (let k = 0; k < 30 && !background.gate.open; k++) yield 'frame'; renderer.initRenderTarget(t); yield 'frame' }
-  background.mark('real post')
-  for (const [k, m] of Object.entries(R.pass)) {
-    const tg = realPostTarget(k, T, tier)
-    if (tg === undefined) continue
-    R.quad.material = m
-    yield* compileObjects(R.quad, R.postCam, R.post, warmSetup('plain', tg, R))
+  let pend = R.postCompiled === T ? R.postPend : null
+  if (R.postCompiled !== T) {
+    for (const t of T.all) { const paceRt = !loadRush() || background.yielding; if (paceRt && t.width * t.height >= 262144) for (let k = 0; k < 30 && !background.gate.open; k++) yield 'frame'; renderer.initRenderTarget(t); if (paceRt) yield 'frame'; else if (background.over(8)) yield }
+    background.mark('real post')
+    pend = !compileSignal.broken && renderer.extensions.has('KHR_parallel_shader_compile') ? [] : null
+    R.postPend = pend; R.postCompiled = T
+    for (const [k, m] of Object.entries(R.pass)) {
+      const tg = realPostTarget(k, T, tier)
+      if (tg === undefined) continue
+      R.quad.material = m
+      yield* compileObjects(R.quad, R.postCam, R.post, warmSetup('plain', tg, R), null, null, pend)
+    }
   }
   background.mark('real dome')
   inkPrepare(R.dome)
-  yield* compileObjects(R.dome, faustState?.skyCamera || camera, faustState?.skyScene || scene, warmSetup('realistic', T.hdr, R, false, !!faustState?.skyScene))
-  if (R.ready) yield* realExtraWarm(R, T.hdr)
+  yield* compileObjects(R.dome, faustState?.skyCamera || camera, faustState?.skyScene || scene, warmSetup('realistic', T.hdr, R, false, !!faustState?.skyScene), null, null, pend)
+  if (pend?.length && !loadRush()) yield Promise.all(pend)
+  if (R.ready && !loadRush()) yield* realExtraWarm(R, T.hdr)
 }
 function* inkPostDrawOnce() {
   const P = inkPost
   if (renderHeadless || !renderer || !P || !rawRender || document.hidden) return
+  if (!loadRush()) yield* waitAndReflectPrograms(180)
   for (const [sc, tg] of [[P.field ? P.aaScene : null, P.aaTarget], [P.outlines ? P.aoScene : null, P.aoTarget], [P.outlines ? P.scene : null, P.field ? P.lineTarget : P.aaTarget], [P.composeScene, null], [P.field ? null : P.aaScene, null]]) {
     if (!sc) continue
-    for (let k = 0; k < 30 && !background.gate.open; k++) yield 'frame'
+    const pacePost = !loadRush() || background.yielding
+    if (pacePost) for (let k = 0; k < 30 && !background.gate.open; k++) yield 'frame'
     const old = { rt: renderer.getRenderTarget(), sc: renderer.getScissorTest(), box: renderer.getScissor(new THREE.Vector4()), reset: renderer.info.autoReset, check: renderer.debug.checkShaderErrors }
     const ri = renderer.info.render, keep = { calls: ri.calls, triangles: ri.triangles, points: ri.points, lines: ri.lines }
     renderer.info.autoReset = false; renderer.debug.checkShaderErrors = false
     renderer.setRenderTarget(tg); renderer.setScissorTest(true); renderer.setScissor(0, 0, 1, 1)
-    try { rawRender(sc, P.camera); background.gpu('cell') } catch (e) { frameFailed('ink post warm', e) }
+    try { rawRender(sc, P.camera); if (pacePost) background.gpu('cell') } catch (e) { frameFailed('ink post warm', e) }
     finally { renderer.setScissorTest(old.sc); renderer.setScissor(old.box); renderer.setRenderTarget(old.rt); renderer.info.autoReset = old.reset; renderer.debug.checkShaderErrors = old.check; Object.assign(ri, keep) }
-    yield 'frame'
+    if (pacePost) yield 'frame'; else if (background.over(8)) yield
   }
 }
 function* realPostDrawOnce() {
@@ -36828,17 +36970,19 @@ function* realPostDrawOnce() {
   if (T.down[0]) { U.up.uniforms.tSrc.value = T.down[0].texture; U.up.uniforms.tLow.value = (T.down[1] || T.down[0]).texture; U.up.uniforms.uLowTexel.value.set(1 / T.down[0].width, 1 / T.down[0].height) }
   U.final.uniforms.tColor.value = (T.comp || T.hdr).texture; U.final.uniforms.tBloom.value = (T.up[0] || T.down[0] || T.hdr).texture
   if (T.ldr) U.fxaa.uniforms.tColor.value = T.ldr.texture
+  if (!loadRush()) yield* waitAndReflectPrograms(180)
   for (const [k, m] of Object.entries(U)) {
     const tg = realPostTarget(k, T, tier)
     if (tg === undefined) continue
-    for (let j = 0; j < 30 && !background.gate.open; j++) yield 'frame'
+    const pacePost = !loadRush() || background.yielding
+    if (pacePost) for (let j = 0; j < 30 && !background.gate.open; j++) yield 'frame'
     const old = { rt: renderer.getRenderTarget(), sc: renderer.getScissorTest(), box: renderer.getScissor(new THREE.Vector4()), ac: renderer.autoClear, reset: renderer.info.autoReset, check: renderer.debug.checkShaderErrors }
     const ri = renderer.info.render, keep = { calls: ri.calls, triangles: ri.triangles, points: ri.points, lines: ri.lines }
     R.quad.material = m; renderer.autoClear = false; renderer.info.autoReset = false; renderer.debug.checkShaderErrors = false
     renderer.setRenderTarget(tg); renderer.setScissorTest(true); renderer.setScissor(0, 0, 1, 1)
-    try { rawRender(R.post, R.postCam); background.gpu('cell') } catch (e) { frameFailed('real post warm', e) }
+    try { rawRender(R.post, R.postCam); if (pacePost) background.gpu('cell') } catch (e) { frameFailed('real post warm', e) }
     finally { renderer.setScissorTest(old.sc); renderer.setScissor(old.box); renderer.setRenderTarget(old.rt); renderer.autoClear = old.ac; renderer.info.autoReset = old.reset; renderer.debug.checkShaderErrors = old.check; Object.assign(ri, keep) }
-    yield 'frame'
+    if (pacePost) yield 'frame'; else if (background.over(8)) yield
   }
 }
 const compileTimes = []
@@ -36877,16 +37021,14 @@ function* compileStep() {
   loadingText(TEXT.loading.compile)
   try { if (!rainState.group) rainBuild(); if (rainState.group.parent !== scene) scene.add(rainState.group); rainState.group.visible = false } catch (e) { frameFailed('rain warm', e) }
   warmEffectsBuild()
-  background.mark('compile plain'); yield* skinWarmSteps('plain'); yield* warmSceneSteps('plain')
-  if (activeLook && activeLook !== 'plain') { next(LOOKS[activeLook]?.label || activeLook); background.mark('compile ' + activeLook); yield* skinWarmSteps(activeLook); yield* warmSceneSteps(activeLook) }
-  yield* geoWarmPrimeSteps()
-  yield* menuPreUpload()
+  const wantLook = Object.hasOwn(LOOKS, settings.look) ? settings.look : 'plain'
+  background.mark('compile ' + wantLook)
+  yield* bootLookSteps(wantLook)
   next('first frame'); background.mark('compile draw')
   compileDrawing = true
   try { if (!serving && (isHost ? players.has(0) : !!predicted)) draw(0, now()); renderer.render(scene, camera) } catch (e) { frameFailed('compile draw', e) } finally { compileDrawing = false }
-  if (!compileSignal.broken) for (let w = 0; w < 60 && renderer.info.programs.some(p => p?.program && !readyPrograms.has(p) && !p.isReady()); w++) yield 'frame'
-  reflectDrain()
-  { const prevCheck = renderer.debug.checkShaderErrors; renderer.debug.checkShaderErrors = false; try { for (const p of renderer.info.programs) if (p?.program && !readyPrograms.has(p) && (compileSignal.broken || p.isReady())) { readyPrograms.add(p); p.getUniforms(); p.getAttributes() } } finally { renderer.debug.checkShaderErrors = prevCheck } }
+  if (!loadRush()) yield* waitAndReflectPrograms(180)
+  if (activeLook) lookRestStart(activeLook)
   yield 'frame'
   next('done')
   } finally { clearInterval(ticker) }
@@ -36895,11 +37037,73 @@ function* skinWarmSteps(name) {
   if (renderHeadless || !renderer || !camera || !scene.fog) return
   background.mark('characters')
   if (modelDiag.ownDone) yield Promise.race([modelDiag.ownDone, new Promise(r => setTimeout(r, 20000))])
-  while (background.pending.some(k => k.startsWith('rig-warm:') || k.startsWith('rig:'))) yield 'frame'
-  const skin = new Set()
-  for (const root of [scene, rigWarmProbe(), ...(periodFleet?.warmRoots || []), ...(boatFleet?.warmRoots || []), ...(weaponKit?.warmRoots || []), chainAssets().warm, ...(mcWarmProbes || []), slBabyWarmProbe || slBabyKit?.pool?.[0]?.o].filter(Boolean))
+  while (background.pending.includes('rig-warm:' + ownModel())) yield 'frame'
+  const skin = new Set(), roots = loadRush() ? [scene, MODELS[ownModel()]?.proto && rigWarmProbe(MODELS[ownModel()])].filter(Boolean)
+    : [scene, rigWarmProbe(), ...(periodFleet?.warmRoots || []), ...(boatFleet?.warmRoots || []), ...(weaponKit?.warmRoots || []), chainAssets().warm, ...(mcWarmProbes || []), slBabyWarmProbe || slBabyKit?.pool?.[0]?.o].filter(Boolean)
+  for (const root of roots)
     for (const o of yield* sceneNodes(root)) if (o.isSkinnedMesh) skin.add(o)
   if (skin.size) yield* warmSceneSteps(name, [{ name: 'skinned', userData: {}, children: [...skin] }])
+}
+function startupWarmRoots(includeFx = true) {
+  const vis = []
+  scene.traverseVisible(o => { if (o !== scene && o.material) vis.push(o) })
+  const rigs = !includeFx && typeof MODELS !== 'undefined' && Object.values(MODELS).some(M => M?.kind === 'rig' && M.proto) ? rigWarmProbe() : null
+  return [{ name: 'visible', userData: {}, children: vis }, faustState?.skyScene, faustState?.skyOccluder, includeFx ? fxWarmed : rigs].filter(Boolean)
+}
+function bootLookDims(name) {
+  const Q = QUALITY[settings.quality] || QUALITY.high
+  const ratio = Math.min(devicePixelRatio || 1, Q.ratio, IS_TOUCH ? 1.5 : Infinity, xboxPixCap()) * govPixD * (softGL() ? SOFT_SCALE : 1) * (LOOKS[name]?.scale?.(settings.quality) ?? 1)
+  return [Math.floor(innerWidth * ratio), Math.floor(innerHeight * ratio), ratio]
+}
+function* bootEarlyLookPrep(name) {
+  if (renderHeadless || !renderer) return
+  const [w, h, ratio] = bootLookDims(name)
+  if (name === 'ink') {
+    if (!inkPost) { yield* inkPrepSteps(w, h); if (inkPost) inkPost.preppedKey = w + 'x' + h }
+  } else if (name === 'realistic') {
+    if (!realState?.ready) realFetchDecoded(realTier().tex).catch(() => {})
+    if (!realState) yield* realInitSteps()
+    const R = realState
+    if (!R.env) R.env = yield* realEnvironmentSteps(R)
+    const tier = realTier(); tier.msaa = ratio >= 1.5 ? 0 : { ...(REAL_TIERS[settings.quality] || REAL_TIERS.high), ...realOverride }.msaa
+    const T = realTargets(R, w, h, tier)
+    for (const t of T.all) { renderer.initRenderTarget(t); if (background.over(8)) yield }
+    const pend = !compileSignal.broken && renderer.extensions.has('KHR_parallel_shader_compile') ? [] : null
+    R.postPend = pend; R.postCompiled = T
+    for (const [k, m] of Object.entries(R.pass)) {
+      const tg = realPostTarget(k, T, tier)
+      if (tg === undefined) continue
+      R.quad.material = m
+      yield* compileObjects(R.quad, R.postCam, R.post, warmSetup('plain', tg, R), null, null, pend)
+    }
+  }
+}
+function* bootLookSteps(name) {
+  const [w, h, ratio] = bootLookDims(name)
+  const faceStyle = name === 'ink' || name === 'realistic' ? name : 'plain'
+  if (name === 'realistic') yield* realPrepSteps(w, h, ratio)
+  else if (name === 'ink' && (!inkPost || inkPost.preppedKey !== w + 'x' + h)) yield* inkPrepSteps(w, h)
+  if (faceStyle !== FAUST_FACE_STYLE) yield* faustPostersStage(faceStyle)
+  if (name === 'plain') {
+    yield* skinWarmSteps('plain')
+    yield* warmSceneSteps('plain', startupWarmRoots(true))
+    yield* geoWarmPrimeSteps()
+    yield* menuPreUpload()
+  } else {
+    if (modelDiag.ownDone) yield Promise.race([modelDiag.ownDone, new Promise(r => setTimeout(r, 2500))])
+    yield* warmSceneSteps(name, startupWarmRoots(false))
+  }
+  const postPend = name === 'ink' ? inkPost?.postPend : name === 'realistic' ? realState?.postPend : null
+  if (postPend?.length) yield Promise.all(postPend)
+  yield* waitAndReflectPrograms(240)
+  if (name === 'ink' && inkPost) yield* inkPostDrawOnce()
+  else if (name === 'realistic' && realState?.t) yield* realPostDrawOnce()
+  if (name !== 'plain') yield* lookFirstDrawSteps(name)
+  const previous = activeLook
+  activeLook = name; inkUniforms.inkEnabled.value = name === 'ink'
+  lookPreparedKey = lookKey(name); lookBooted = true
+  if (previous && previous !== name) { if (previous === 'realistic') realTeardown(true); else LOOKS[previous]?.teardown?.(renderer, scene) }
+  applySettings()
 }
 function lookVisibleRoots() {
   const vis = []
@@ -36909,9 +37113,16 @@ function lookVisibleRoots() {
 }
 function lookRestStart(name) {
   background.run('look-rest:' + name, function* () {
+    while (loadRush()) yield 'frame'
+    for (let k = 0; k < 90; k++) yield 'frame'
+    if (name === 'realistic' && realState?.ready) {
+      for (const c of fxWarmed?.children || []) if (c.material && (c.fxKind === 'box' || c.fxKind === 'orb' || c.fxKind === 'flame' || c.fxSolid)) realFxPatch(c.material)
+      if (realState.t?.hdr) yield* realExtraWarm(realState, realState.t.hdr)
+    }
     yield* warmSceneSteps(name)
+    yield* waitAndReflectPrograms(60)
     yield* lookFirstDrawSteps(name)
-  }, { gpu: true, priority: 0, valid: () => activeLook === name && settings.look === name }).catch(e => frameFailed('look rest', e))
+  }, { gpu: true, priority: -0.4, valid: () => activeLook === name && settings.look === name }).catch(e => frameFailed('look rest', e))
 }
 function requestLook(name) {
   const key = lookKey(name)
@@ -36931,25 +37142,35 @@ function requestLook(name) {
       else if (name === 'ink') yield* inkPrepSteps(w, h)
       if (name === 'ink' && inkPost) yield* inkPostDrawOnce()
       else if (name === 'realistic' && realState?.t) yield* realPostDrawOnce()
-      const faceStyle = name === 'ink' || name === 'realistic' ? name : 'plain', boot = !lookBooted
+      const faceStyle = name === 'ink' || name === 'realistic' ? name : 'plain', boot = !lookBooted, fastBoot = boot || loadRush()
       if (faceStyle !== FAUST_FACE_STYLE) yield* faustPostersStage(faceStyle)
-      yield* warmSceneSteps(name, boot ? null : lookVisibleRoots())
-      if (lookPending !== pending || lookKey(name) !== key) return
-      yield* lookFirstDrawSteps(name)
-      if (lookPending !== pending || lookKey(name) !== key) return
-      yield* warmSceneSteps(name, lookVisibleRoots())
-      yield* lookFirstDrawSteps(name)
-      if (lookPending !== pending || lookKey(name) !== key) return
-      if (!compileSignal.broken) for (let w = 0; w < 60 && renderer.info.programs.some(p => p?.program && !readyPrograms.has(p) && !p.isReady()); w++) yield 'frame'
-      reflectDrain()
-      { const prevCheck = renderer.debug.checkShaderErrors; renderer.debug.checkShaderErrors = false; try { for (const p of renderer.info.programs) if (p?.program && !readyPrograms.has(p) && (compileSignal.broken || p.isReady())) { readyPrograms.add(p); p.getUniforms(); p.getAttributes() } } finally { renderer.debug.checkShaderErrors = prevCheck } }
+      if (fastBoot) {
+        yield* warmSceneSteps(name, startupWarmRoots())
+        if (lookPending !== pending || lookKey(name) !== key) return
+        for (let w = 0; w < 180 && (simBusy || startingGame || simWorker && phase !== 'playing'); w++) yield 'frame'
+        if (lookPending !== pending || lookKey(name) !== key) return
+        yield* warmSceneSteps(name, startupWarmRoots())
+        if (lookPending !== pending || lookKey(name) !== key) return
+        yield* waitAndReflectPrograms(60)
+        yield* lookFirstDrawSteps(name)
+      } else {
+        yield* warmSceneSteps(name, lookVisibleRoots())
+        if (lookPending !== pending || lookKey(name) !== key) return
+        yield* lookFirstDrawSteps(name)
+        if (lookPending !== pending || lookKey(name) !== key) return
+        yield* warmSceneSteps(name, lookVisibleRoots())
+        if (lookPending !== pending || lookKey(name) !== key) return
+        yield* lookFirstDrawSteps(name)
+        if (lookPending !== pending || lookKey(name) !== key) return
+        yield* waitAndReflectPrograms(60)
+      }
       const previous = activeLook
       activeLook = name; inkUniforms.inkEnabled.value = name === 'ink'
       lookPreparedKey = key; lookPending = null; success = true; lookBooted = true
-      if (previous !== name) { if (previous === 'realistic') realTeardown(true); else LOOKS[previous]?.teardown?.(renderer, scene) }
+      if (previous && previous !== name) { if (previous === 'realistic') realTeardown(true); else LOOKS[previous]?.teardown?.(renderer, scene) }
       if (pending.told && phase === 'playing') sysMsg('§7The ' + LOOKS[name].label + ' look is ready.', 'b')
       applySettings()
-      if (!boot) lookRestStart(name)
+      lookRestStart(name)
     } finally {
       if (!success && activeLook !== name) {
         if (name === 'realistic') realTeardown()
@@ -36957,7 +37178,7 @@ function requestLook(name) {
       }
       if (lookPending === pending) lookPending = null
     }
-  }, { priority: () => startingGame ? 2 : 0.5, gpu: true, valid: () => lookPending === pending && settings.look === name && lookKey(name) === key })
+  }, { priority: () => loadRush() ? 2.9 : startingGame ? 2 : 0.6, gpu: true, valid: () => lookPending === pending && settings.look === name && lookKey(name) === key })
   return pending.promise
 }
 
@@ -36969,7 +37190,8 @@ function applyLook() {
   const name = Object.hasOwn(LOOKS, settings.look) ? settings.look : LOOK_DEFAULT
   settings.look = name
   if (!renderer || !scene || !worldGroup) return
-  if (activeLook === null) activeLook = 'plain'
+  const holdBootLook = activeLook === null && name !== 'plain' && document.body?.classList?.contains('starting') && (!loadUI.t0 || realNow() - loadUI.t0 <= LOAD_WAIT_MS)
+  if (activeLook === null && !holdBootLook) activeLook = 'plain'
   if (!lookWatching && phase === 'playing' && !serving && !renderHeadless) {
     lookWatching = true
     background.run('look-watch', lookWatchSteps, { priority: -1, gpu: true, valid: () => phase === 'playing' })
@@ -36980,7 +37202,13 @@ function applyLook() {
 }
 function lookRender(render, s, cam) {
   if (s !== scene || renderHeadless) return faustRender(render, s, cam)
+  if (loadUI.timer) loadTick()
   applyLook()
+  if (!activeLook || document.body.classList.contains('starting') && activeLook !== settings.look && (!loadUI.t0 || realNow() - loadUI.t0 <= LOAD_WAIT_MS)) {
+    loadingScene ||= new THREE.Scene()
+    render(loadingScene, cam)
+    return
+  }
   inkUniforms.inkEnabled.value = activeLook === 'ink'
   const draw = LOOKS[activeLook]?.render || faustRender
   draw(render, s, cam)
@@ -37043,7 +37271,7 @@ function inkPrepare(root, inSky = root === faustState?.skyScene) {
       const signal = (typeof trafficLights !== 'undefined' && o === trafficLights?.lamps) || m.name === 'faust_eye_mix'
       const farSky = m === faustState?.materials?.far, facade = m === faustState?.materials?.facade || farSky
       const inkWallMask = m === faustState?.materials?.stone
-      const paper = Object.values(faustState?.materials || {}).includes(m), sky = inSky || !!m.userData.inkSky, cloud = !!m.isSpriteMaterial && sky, globe = !!m.userData.inkGlobe, water = !!m.userData.inkWater, groundLight = !!m.userData.inkGroundLight, vehicleLamp = m.name === 'vehicle-headlamp' || m.name === 'vehicle-taillamp' || !!m.userData.vehicleLamps, vehicleLamps = !!m.userData.vehicleLamps, surface = !!m.userData.faustSurface
+      const paper = Object.values(faustState?.materials || {}).includes(m), sky = inSky || !!m.userData.inkSky, cloud = !!m.isSpriteMaterial && !!m.map && sky, globe = !!m.userData.inkGlobe, water = !!m.userData.inkWater, groundLight = !!m.userData.inkGroundLight, vehicleLamp = m.name === 'vehicle-headlamp' || m.name === 'vehicle-taillamp' || !!m.userData.vehicleLamps, vehicleLamps = !!m.userData.vehicleLamps, surface = !!m.userData.faustSurface
       m.onBeforeCompile = function(shader, r) {
         before.call(this, shader, r)
         if (shader.fragmentShader.includes('inkNormalOutput')) return
@@ -39610,7 +39838,7 @@ function* realExtraWarm(R, hdrTarget) {
   yield* realOriginalsWarm(R)
 }
 function* realOriginalsWarm(R) {
-  if (activeLook === 'realistic') return
+  if (activeLook === 'realistic' || !activeLook && settings.look === 'realistic') return
   const grp = new THREE.Group(), saved = []
   grp.name = 'real originals'
   const keep = src => {
@@ -39707,12 +39935,24 @@ function realLayerPixels(blob, size) {
     try { W.w.postMessage({ id, blob, size }) } catch (e) { W.wait.delete(id); clearTimeout(timer); resolve(null) }
   })
 }
+let realTexPrefetch = null
+function realFetchDecoded(size) {
+  if (realTexPrefetch?.size === size) return realTexPrefetch.promise
+  const promise = Promise.all(REAL_LAYERS.map(k => Promise.all(REAL_FILES[k].map(f =>
+    realFetch(f).then(r => r.blob()).then(b => {
+      const off = realLayerPixels(b, size)
+      return off ? off.then(px => [b, px]) : [b, null]
+    })
+  )))).catch(e => { if (realTexPrefetch?.promise === promise) realTexPrefetch = null; throw e })
+  realTexPrefetch = { size, promise }
+  return promise
+}
 function realLoadTextures(size, valid = null) {
-  return Promise.all(REAL_LAYERS.map(k => Promise.all(REAL_FILES[k].map(f => realFetch(f).then(r => r.blob()))))).then(pairs => new Promise((resolve, reject) => {
+  return realFetchDecoded(size).then(pairs => new Promise((resolve, reject) => {
     if (valid && !valid()) return reject(new Error('Look preparation cancelled'))
     background.run('real-textures', function* () {
-      const cv = document.createElement('canvas'); cv.width = cv.height = size
-      const g = cv.getContext('2d', { willReadFrequently: true }), arrays = []
+      let cv = null, g = null
+      const arrays = []
       let done = false
       try {
         for (let channel = 0; channel < 2; channel++) {
@@ -39723,20 +39963,21 @@ function realLoadTextures(size, valid = null) {
             anisotropy: Math.min(8, renderer.capabilities.getMaxAnisotropy()) })
           arrays.push(texture)
           for (let layer = 0; layer < pairs.length; layer++) {
-            const src = pairs[layer][channel], off = realLayerPixels(src, size), px = off ? yield off : null
+            const [src, px] = pairs[layer][channel]
             if (px) data.set(new Uint8Array(px), layer * size * size * 4)
             else {
+              if (!g) { cv = document.createElement('canvas'); cv.width = cv.height = size; g = cv.getContext('2d', { willReadFrequently: true }) }
               const bm = yield createImageBitmap(src, { premultiplyAlpha: 'none', colorSpaceConversion: 'none' })
               try { g.clearRect(0, 0, size, size); g.drawImage(bm, 0, 0, size, size); data.set(g.getImageData(0, 0, size, size).data, layer * size * size * 4) } finally { bm.close() }
             }
-            yield 'frame'
-
+            if (background.over(4)) yield
           }
         }
+        if (realTexPrefetch?.size === size) realTexPrefetch = null
         for (const texture of arrays) yield* uploadArray(texture)
         done = true; resolve(arrays)
       } catch (e) { done = true; arrays.forEach(t => t.dispose()); reject(e) } finally { if (!done) arrays.forEach(t => t.dispose()) }
-    }, { gpu: true, priority: () => startingGame ? 2 : 0.5, valid }).then(v => { if (v === false) reject(new Error('Look preparation cancelled')) }, reject)
+    }, { gpu: true, priority: () => loadRush() ? 3.1 : startingGame ? 2 : 0.6, valid }).then(v => { if (v === false) reject(new Error('Look preparation cancelled')) }, reject)
   }))
 }
 let realTextureSource = realLoadTextures
@@ -40573,14 +40814,15 @@ function* quietFrames() {
 let readyPrograms = new WeakSet(), reflectTimer = 0
 const reflectQueue = []
 function reflectDrain() {
+  const budgetMs = arguments.length ? arguments[0] : phase === 'playing' && !loadRush() ? 1.5 : Infinity
   if (reflectTimer) { clearTimeout(reflectTimer); reflectTimer = 0 }
   if (!reflectQueue.length || !renderer) return
-  const gl = renderer.getContext(), lost = gl.isContextLost(), prevCheck = renderer.debug.checkShaderErrors
+  const gl = renderer.getContext(), lost = gl.isContextLost(), prevCheck = renderer.debug.checkShaderErrors, t0 = realNow()
   renderer.debug.checkShaderErrors = false
-  const batch = reflectQueue.splice(0)
   try {
-    for (const [list, done, fail, ep] of batch) {
-      if (lost || ep !== graphics.lost) { list.length = 0; done(); continue }
+    while (reflectQueue.length) {
+      const [list, done, fail, ep] = reflectQueue[0]
+      if (lost || ep !== graphics.lost) { list.length = 0; reflectQueue.shift(); done(); continue }
       try {
         while (list.length) {
           const prog = list.shift()
@@ -40590,11 +40832,34 @@ function reflectDrain() {
             const ms = realNow() - r0
             if (ms >= 50) background.noteProgram('reflect ' + (prog.name || String(prog.cacheKey).split(',')[0] || '?') + ' ' + Math.round(ms) + ' ms')
           }
+          if (list.length && realNow() - t0 >= budgetMs) return
         }
-        done()
-      } catch (e) { if (gl.isContextLost()) done(); else fail(e) }
+        reflectQueue.shift(); done()
+      } catch (e) { reflectQueue.shift(); if (gl.isContextLost()) done(); else fail(e) }
+      if (reflectQueue.length && realNow() - t0 >= budgetMs) break
     }
-  } finally { renderer.debug.checkShaderErrors = prevCheck }
+  } finally {
+    renderer.debug.checkShaderErrors = prevCheck
+    if (reflectQueue.length && !reflectTimer) reflectTimer = setTimeout(reflectDrain, 16)
+  }
+}
+function* waitAndReflectPrograms(maxFrames = 60) {
+  if (!renderer) return
+  const rush = loadRush(), lim = maxFrames
+  if (!compileSignal.broken) {
+    for (let w = 0; w < lim && renderer.info.programs.some(p => p?.program && !readyPrograms.has(p) && !p.isReady()); w++) yield 'frame'
+  }
+  const pace = !rush || background.yielding, cap = pace ? 1.5 : 10
+  while (reflectQueue.length) { reflectDrain(cap); if (reflectQueue.length) { if (pace) yield 'frame'; else yield } }
+  const gl = renderer.getContext()
+  if (gl.isContextLost()) return
+  let t0 = realNow()
+  for (const p of [...renderer.info.programs]) {
+    if (!p?.program || readyPrograms.has(p) || !(compileSignal.broken || p.isReady())) continue
+    const prevCheck = renderer.debug.checkShaderErrors; renderer.debug.checkShaderErrors = false
+    try { readyPrograms.add(p); p.getUniforms(); p.getAttributes() } finally { renderer.debug.checkShaderErrors = prevCheck }
+    if (realNow() - t0 >= cap) { if (pace) yield 'frame'; else yield; if (gl.isContextLost()) return; t0 = realNow() }
+  }
 }
 function compileForContext(root, cam, target) {
   const epoch = graphics.lost, gl = renderer.getContext()
@@ -40611,7 +40876,7 @@ function compileForContext(root, cam, target) {
     const t0 = realNow(), count = pending.length, toReflect = []
     const queueInPlay = () => {
       reflectQueue.push([toReflect, () => resolve(root), reject, epoch])
-      if (!reflectTimer) reflectTimer = setTimeout(reflectDrain, 120)
+      if (!reflectTimer) reflectTimer = setTimeout(reflectDrain, typeof lookPending !== 'undefined' && lookPending ? 16 : 60)
     }
     const nextReflect = () => {
       if (typeof document !== 'undefined' && !document.hidden && phase === 'playing' && !startingGame && !renderHeadless) queueInPlay()
@@ -41546,6 +41811,7 @@ function* avatarSteps(id, cid, cap, body) {
   }
   if (a) { if (a.raging === false && (cap | 0) & RAGE.bit) rageKick(a, id); dropAvatar(id) }
   const C = GAME.participant(id, cid)
+  if (!offPlay() && M?.kind === 'rig' && !M.proto && !modelDiag.rigs.has(C.model || 'man')) rigEnsure(C.model || 'man')
   const tint = GAME.looks.color(id, cid)
   let mesh, mixer = null, actions = null, drop = 0, walkDrop = 0, sprintDrop = 0, ankle = 0, turned = new Map(), rig = null
 
@@ -41692,6 +41958,7 @@ const floors = { boxes: null, n: 0, lo: Infinity, stamp: 0, cells: new Map(), bi
 const floorsAdd = b => { const F = floors; b.fo = F.n; if (b.ex > 64 || b.ez > 64) F.big.push(b); else padsAdd([b], F.cells); F.lo = Math.min(F.lo, b.cy + b.ey); F.n++ }
 const floorsAt = k => { const F = floors, at = F.cells.get(k); return F.big.length ? (at ? at.concat(F.big) : F.big) : at || [] }
 function* floorsSteps() {
+  if (renderHeadless) return
   const F = floors
   if (F.boxes !== BOXES) Object.assign(F, { boxes: BOXES, n: 0, lo: Infinity, big: [] }).cells.clear()
   if (BOXES.length <= 128) return
@@ -44957,6 +45224,11 @@ function capeShade(root, M) {
 }
 function rigShown(id, dead) {
   const a = avatars.get(id)
+  if (a && !a.model && a.src?.kind === 'rig') {
+    const rName = a.spec?.model || 'man'
+    if (!modelDiag.rigs.has(rName)) rigEnsure(rName)
+    if (modelDiag.rigs.get(rName) !== 'failed') return false
+  }
   if (a?.rig) a.dying = dead > 0 ? RESPAWN_S - dead : -1
   if (dead > 0 && ((a?.goreMask | 0) & 12) === 12) return false
   return !(dead > 0) || !!a?.rig && a.dying < (a.rig.M.deathShow ?? RESPAWN_S)
@@ -45696,7 +45968,7 @@ function periodSetup(gltf) {
     const standMesh = new THREE.Mesh(standGeo, standMat); standMesh.castShadow = false; standMesh.receiveShadow = true; standMesh.name = 'parked stand-ins'
     const instProbe = F.inst ? [...F.inst.meshes.values()].slice(0, 1) : []
     F.warmRoots = [probe, standMesh, ...instProbe, ...Object.values(F.wheels), carWarmProbe()]
-    background.run('period warm', function* () { yield* warmSceneSteps(activeLook || 'plain', F.warmRoots) }, { gpu: true, priority: 2 })
+    background.run('period warm', function* () { yield* warmSceneSteps(activeLook || 'plain', F.warmRoots) }, { gpu: true, priority: () => loadRush() ? -0.2 : 0.45 })
       .catch(e => frameFailed('vehicle preparation', e))
   }
 }
@@ -49303,7 +49575,7 @@ function chainAssets() {
       previous.dispose()
     }
     const w = chainArt.warm; w.children[0].geometry = chainArt.block; w.children[0].material = chainArt.concrete; w.children[1].geometry = chainArt.near
-    if (!renderHeadless && !serving) background.run('chain warm', function* () { yield* warmSceneSteps(activeLook || 'plain', [w]); if (lookPending?.name && lookPending.name !== (activeLook || 'plain')) yield* warmSceneSteps(lookPending.name, [w]) }, { gpu: true, priority: 2 })
+    if (!renderHeadless && !serving) background.run('chain warm', function* () { yield* warmSceneSteps(activeLook || 'plain', [w]); if (lookPending?.name && lookPending.name !== (activeLook || 'plain')) yield* warmSceneSteps(lookPending.name, [w]) }, { gpu: true, priority: () => loadRush() ? -0.2 : 0.45 })
   }).catch(e => console.warn('Chain props unavailable; using simple links:', e.message))
   return chainArt
 }
@@ -54760,11 +55032,13 @@ function startHost() {
     for (const [id, c] of [...players]) if (c.bot && !c.bot.squad && c.owner === undefined) { dropBot(c); yield }
     { const sb = el('#set-bots'); if (sb && sb.value !== '') BOT_COUNT = clamp(+sb.value | 0, 0, regulars()) }
     background.mark('bots'); for (const i of foesWanted()) { addBot(i); yield }
+    if (LV.faust && SPAWNS[0]) faustEnsure([[SPAWNS[0][0], SPAWNS[0][2]]])
+    if (!serving) for (const c of players.values()) if (c.id !== 0) rigEnsureNear(c.x, c.z, GAME.participantOf(c)?.model || 'man')
     markStart('bots')
-    if (!serving) { background.mark('hostIn'); hostIn(); yield; background.mark('avatar'); { const c = players.get(0); if (c) yield* avatarSteps(0, looksCid(c), c.cap | 0) } yield; for (const [id, c] of [...players]) if (id !== 0 && players.get(id) === c) { yield* avatarSteps(id, looksCid(c), c.cap | 0); yield; const a = avatars.get(id); if (a?.animate) { background.mark('pose'); a.animate(a, 0, 0, now()); yield } background.mark('avatar') } background.mark('props'); for (const k of new Set(objs.map(o => o.k))) if (PROP_MODELS[OBJECTS[k]?.model || OBJECTS[k]?.name] && (!OBJECTS[k]?.drive || !periodFleet?.ready)) yield* propSteps('object', k, false); background.mark('draw0'); background.sec(null); draw(0, now()); yield }
+    if (!serving) { background.mark('hostIn'); hostIn(); yield; background.mark('avatar'); { const c = players.get(0); if (c) { if (LV.faust && faustState) { const sc = faustGet(clamp(Math.floor((c.x + ARENA) / 96), 0, LV.grow.S - 1), clamp(Math.floor((c.z + ARENA) / 96), 0, LV.grow.S - 1)); if (!sc.visual) yield* faustVisualSteps(sc) } yield* avatarSteps(0, looksCid(c), c.cap | 0) } } yield; background.mark('draw0'); background.sec(null); draw(0, now()); yield }
     loadingText(TEXT.loading.view)
     background.mark('effects'); warmEffects()
-    yield* compileStep()
+    if (ready) { const m0 = avatars.get(0)?.mesh; if (m0) yield* warmSceneSteps(activeLook || 'plain', [m0]) } else yield* compileStep()
     worldPreparing = false
     if (!serving) {
       background.mark('look')
@@ -54819,7 +55093,7 @@ function openHostPeer(attempt) {
       if (el('#codeqr')?.textContent === OPENING) drawCodeQR() }
     if (phase === 'playing') return
     connected = true
-    if (serving) beginServing(); else beginPlay()
+    if (serving) { beginServing(); simPushState?.() } else beginPlay()
   })
   peer.on('disconnected', () => { if (phase !== 'menu') relinkLater() })
   peer.on('connection', c => {
@@ -54904,7 +55178,7 @@ let serving = false, servedAt = 0, stopping = false, stopTimer = 0
 const SIM_ON = !SIM_WORKER && typeof Worker === 'function' && new URLSearchParams(location.search).get('wk') !== '0'
 const SIM_BOOT_MS = 20000, SIM_DEAD_MS = 6000
 const SIM_PRELUDE = (urls, base) => `self.simBase = ${JSON.stringify(base)}
-const FIX = { 'renderer.getContext().isContextLost()': false, 'renderer.info.programs.length': 0, 'renderer.capabilities': undefined }
+const FIX = { 'renderer.getContext().isContextLost()': false, 'renderer.info.programs.length': 0, 'renderer.capabilities': undefined, 'document.hidden': false, 'document.hasFocus()': true }
 self.simInert = p => new Proxy(function () {}, {
   get(_, k) { if (k === Symbol.toPrimitive) return () => 0; if (k === Symbol.iterator) return function* () {}; if (k === 'then' || typeof k === 'symbol') return undefined
     if (k === 'value') return ''
@@ -54919,7 +55193,7 @@ self.matchMedia = (m => q => ({ matches: !!m[q] }))(${JSON.stringify({ '(pointer
 self.requestIdleCallback = self.cancelIdleCallback = undefined
 { const f = self.fetch; self.fetch = (u, o) => f(typeof u === 'string' ? new URL(u, self.simBase).href : u, o) };
 `
-let simWorker = null, simBusy = false, simLinkN = 0, simRoom = null, simInfo = null, simKeep = null, simLocal = 0, simActor = 0, simTo = 0, simAskN = 0, simSeen = 0, simWatch = 0, simRestore = null
+let simWorker = null, simLinkN = 0, simRoom = null, simInfo = null, simKeep = null, simLocal = 0, simActor = 0, simTo = 0, simAskN = 0, simSeen = 0, simWatch = 0, simRestore = null, simPushState = null
 const simLinks = new Map(), simRemote = new Map(), simAsks = new Map()
 const simView = () => !!simWorker && !isHost
 const VIEW_GAIN = 0.25, VIEW_GAIN_MS = 6, VIEW_SNAP_MS = 250, VIEW_PAD_MS = 2, VIEW_KEEP = 24, VIEW_AHEAD_MS = 40
@@ -54986,11 +55260,12 @@ function simServe() {
       }, 0))
     }
   }
-  setInterval(() => {
+  simPushState = () => {
     let list = []
     try { if (phase === 'playing') list = gameHooks.players() } catch (e) { failCount('simInfo:swallow1') }
     postMessage(['st', phase === 'playing' && roomOpen, roomCodeStr, list, hookMeta('room').match])
-  }, 250)
+  }
+  setInterval(simPushState, 250)
   postMessage(['ready'])
 }
 function simRelay(code) {
@@ -55057,7 +55332,7 @@ async function startSimHost() {
     startHost()
   }
   try {
-    const libs = await Promise.all([AMMO_JS, ...[...document.scripts].filter(q => q.src && q.src !== AMMO_JS.url).map(q => ({ url: q.src, sri: q.integrity }))].map(L => pinnedUrl(L)))
+    const libs = await simPinnedLibs()
     const url = URL.createObjectURL(new Blob([SIM_PRELUDE(libs, new URL('.', location.href).href), SIM_TEXT], { type: 'text/javascript' }))
     w = simWorker = new Worker(url)
     w.addEventListener('message', function booted(e) { if (e.data?.[0] !== 'ready') return; w.removeEventListener('message', booted); for (const u of [url, ...libs]) URL.revokeObjectURL(u) })
@@ -55075,7 +55350,10 @@ async function startSimHost() {
     }
     else if (m[0] === 'st') {
       simSeen = now()
-      if (simWorker === w) simInfo = { open: !!m[1], code: m[2] || '', players: m[3] || [], match: m[4] || null }
+      if (simWorker === w) {
+        simInfo = { open: !!m[1], code: m[2] || '', players: m[3] || [], match: m[4] || null }
+        if (loadRush() && Array.isArray(m[3])) for (const p of m[3]) if (p && p.kind !== 'player') rigEnsureByCharacter(p.character, p.x, p.z)
+      }
       if (m[1] && t) {
         clearTimeout(t); t = 0; w.onerror = null; tick = simSeen
         simWatch = setInterval(() => {
@@ -55448,7 +55726,13 @@ const GUEST_MSGS = {
     d.fx = clean
   }
   GAME.lifecycle.takeItems(d)
-  if (Number.isFinite(d.t) && Array.isArray(d.P)) for (const p of d.P) trackRow(p, d.t)
+  if (Number.isFinite(d.t) && Array.isArray(d.P)) {
+    const F = GAME.schema.col
+    for (const p of d.P) {
+      trackRow(p, d.t)
+      if (loadRush() && Array.isArray(p) && p[F.id] !== myId) rigEnsureNear(p[F.x], p[F.z], GAME.participant(p[F.id], looksCidOf(p[F.cid], p[F.disg]))?.model || 'man')
+    }
+  }
   if (Number.isFinite(d.t) && !(simView() && d.t - viewLast < 100)) noteSnap(d.t)
   if (buf.length && d.t <= buf[buf.length - 1].t) { if (Array.isArray(d.fx) && d.fx.length) { viewFx(d); fxWait.sort((a, b) => a.t - b.t) } return }
   buf.push(d)
@@ -66274,7 +66558,7 @@ function slLoadKit() {
   const files = [RIG_FILES.anims, STREET_FILES.anims, ...STREET.bodies.map(b => RIG_FILES[b]), ...STREET.extra.map(b => RIG_FILES[b]), STREET_FILES.bike, STREET_FILES.pram, STREET_FILES.dog, STREET_FILES.pigeon, STREET_FILES.stagger, RIG_FILES.performer_anims, RIG_FILES.dancer, RIG_FILES.strip_anims, RIG_FILES.enforcer, RIG_FILES.enforcer_heavy]
   Promise.all([...files.map(f => rigFetch(f).catch(e => { if (f === STREET_FILES.stagger || f === RIG_FILES.dancer || f === RIG_FILES.strip_anims || f === RIG_FILES.enforcer || f === RIG_FILES.enforcer_heavy) return null; throw e })), slDancerMap(), vendFetch(), vendAnimFetch()]).then(gs => {
     slKitJob.steps = slKitSteps(gs)
-    return background.run('street-kit', slKitJob.steps, { gpu: true, priority: 2 }).then(() => { slKitJob.steps = null; slKitJob.done = true })
+    return background.run('street-kit', slKitJob.steps, { gpu: true, priority: () => loadRush() ? -0.2 : 0.45 }).then(() => { slKitJob.steps = null; slKitJob.done = true })
   })
     .catch(e => { slKitJob.failed = true; modelFail('street life', e) })
 }
@@ -73640,7 +73924,7 @@ function festKitLoad(kit) {
       if (lk === (activeLook || 'plain')) FB.warm = lk
       if (lookPending?.name && lookPending.name !== lk) yield* warmSceneSteps(lookPending.name, [root])
     }
-  })(), { gpu: true, priority: 2 })).catch(e => modelFail('festival crowd', e))
+  })(), { gpu: true, priority: () => loadRush() ? -0.2 : 0.4 })).catch(e => modelFail('festival crowd', e))
 }
 let festAcc = null
 function festAccMeshes(kit) {
@@ -81036,7 +81320,7 @@ function boatSetup(gltf) {
   hull.traverse(c => { if (c.isMesh) { c.material = mat; c.castShadow = c.receiveShadow = true } }); probe.add(hull)
   for (const name of Object.keys(BOAT_LIDS)) { const lid = boatLid(name); if (lid) probe.add(lid) }
   F.warmRoots = [probe]
-  if (!renderHeadless && !serving) background.run('boat warm', function* () { yield* warmSceneSteps(activeLook || 'plain', F.warmRoots); if (lookPending?.name && lookPending.name !== (activeLook || 'plain')) yield* warmSceneSteps(lookPending.name, F.warmRoots) }, { gpu: true, priority: 2 })
+  if (!renderHeadless && !serving) background.run('boat warm', function* () { yield* warmSceneSteps(activeLook || 'plain', F.warmRoots); if (lookPending?.name && lookPending.name !== (activeLook || 'plain')) yield* warmSceneSteps(lookPending.name, F.warmRoots) }, { gpu: true, priority: () => loadRush() ? -0.2 : 0.45 })
 }
 function boatPaint(paint) {
   const F = boatFleet, key = paint.join(',')
@@ -82242,7 +82526,7 @@ function railBuild() {
   if (S.view) railDispose(S)
   const group = new THREE.Group(); group.name = 'monorail'; group.matrixAutoUpdate = false; skipStill(group); worldGroup.add(group)
   const mat = railMaterial(), glass = railGlassMaterial(), hallGlass = railGlassMaterial(); hallGlass.color.set(0x8aa2b2); hallGlass.opacity = 0.5
-  S.view = { group, mat, glass, hallGlass, parts: {}, sets: [], trains: {}, regions: [], flick: [], fallback: { track: [] }, at: null, ready: { track: false, cars: false, station: false }, owned: [mat, glass, hallGlass], builtStations: new Set(), urgent: () => true }
+  S.view = { group, mat, glass, hallGlass, parts: {}, sets: [], trains: {}, regions: [], flick: [], fallback: { track: [] }, at: null, ready: { track: false, cars: false, station: false }, owned: [mat, glass, hallGlass], builtStations: new Set(), urgent: () => !loadRush() && !landingBusy() }
   background.run('monorail', function* () {
     { const probe = new THREE.Group(), pg = railGeo(); pg.set(0x808080, 0, 0.8); pg.box(0, 0, 0, 0.5, 0.5, 0.5); const box = pg.geometry()
       for (const m of [mat, glass, hallGlass]) { const o = new THREE.Mesh(box, m), im = new THREE.InstancedMesh(box, m, 1); o.castShadow = o.receiveShadow = im.castShadow = im.receiveShadow = true; probe.add(o, im) }
@@ -85560,7 +85844,7 @@ function mcLoad() {
       const a = va.root, b = vb.root
       for (const r of [a, b]) { r.name = 'maniak-car-probe'; r.traverse(n => { if (n.isMesh) n.visible = true }) }
       mcWarmProbes = [a, b]
-      background.run('maniak-car warm', function* () { yield* warmSceneSteps(activeLook || 'plain', mcWarmProbes) }, { gpu: true, priority: 2 }).catch(() => {})
+      background.run('maniak-car warm', function* () { yield* warmSceneSteps(activeLook || 'plain', mcWarmProbes) }, { gpu: true, priority: () => loadRush() ? -0.2 : 0.45 }).catch(() => {})
     }
   }).catch(e => console.warn('his car failed, keeping its plain look:', e && e.message))
 }
@@ -88780,10 +89064,16 @@ function physicsThen(fn, ...args) {
 }
 
 loadSettings()
+let simLibBufs = null
+function simPinnedBytes() {
+  return simLibBufs ||= Promise.all([AMMO_JS, ...[...document.scripts].filter(q => q.src && q.src !== AMMO_JS.url).map(q => ({ url: q.src, sri: q.integrity }))].map(L => fetch(L.url, { integrity: L.sri }).then(r => r.arrayBuffer()))).catch(e => { simLibBufs = null; throw e })
+}
+async function simPinnedLibs() {
+  return (await simPinnedBytes()).map(b => URL.createObjectURL(new Blob([b], { type: 'text/javascript' })))
+}
 if (SIM_WORKER) Promise.all([ammoLoad(), hullReady]).then(([Lib]) => {
   if (!Lib || !Lib.btVector3) throw new Error('Ammo loaded but has no bindings')
   initPhysics(Lib)
-  loadStatics()
   return simServe()
 }).catch(e => setStatus('Physics failed to load: ' + e, 'err'))
 else Promise.resolve(hullReady).then(() => {
@@ -88834,6 +89124,7 @@ function wireMenu() {
   el('#join-btn').disabled = false
   el('#host-seed').addEventListener('input', landingSeedChanged)
   el('#host-btn').onclick = go(SIM_ON ? startSimHost : startHost)
+  if (SIM_ON) setTimeout(() => { simPinnedBytes().catch(() => { failCount('simBoot:swallow1') }) }, 60)
   const evRow = el('#events'), evs = () => [...evRow.children].forEach(b => b.classList.toggle('on', b.ev === (settings.event || 'auto')))
   for (const k of eventPicks()) {
     const b = evRow.appendChild(document.createElement('button'))
