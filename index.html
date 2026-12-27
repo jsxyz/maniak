@@ -23032,16 +23032,23 @@ function subwayFrame(cam) {
   const K = FAUST_SUBWAY, plan = Z.plan, p = cam.position, now_ = performance.now(), root = faustIn?.root
   if (!root) return
   if (!Z.mapped) { Z.mapped = true; subwayMapLayer() }
-  const M = subMats()
-  if (Z.warm !== activeLook && renderer.compileAsync) {
-    Z.warm = activeLook
-    const g = new THREE.BufferGeometry(), group = new THREE.Group()
-    for (const [k, n] of [['position', 3], ['normal', 3], ['color', 3], ['inLight', 3], ['uv', 2]]) g.setAttribute(k, new THREE.Float32BufferAttribute(new Float32Array(3 * n), n))
-    for (const m of [M.matte, M.shiny, M.posters, M.tile, M.atlas, M.glass, M.brick, M.concrete]) group.add(new THREE.Mesh(g, m))
-    group.position.copy(p); group.updateMatrixWorld(true)
-    if (activeLook === 'ink') inkPrepare(group)
-    scene.add(group)
-    renderer.compileAsync(group, cam, scene).catch(() => { failN[7]++ }).finally(() => { scene.remove(group); g.dispose() })
+  const M = subMats(), look = activeLook || 'plain', warmKey = look + ':' + (look === 'realistic' ? !!realState?.ready : 1) + ':' + graphics.lost
+  if (Z.warm !== warmKey && renderer.compileAsync) {
+    Z.warm = warmKey
+    let probe = Z.warmProbe
+    if (!probe) {
+      const g = new THREE.BufferGeometry()
+      g.setAttribute('position', new THREE.Float32BufferAttribute(new Float32Array([0, 0, 0, 0.01, 0, 0, 0, 0, 0.01]), 3))
+      g.setAttribute('normal', new THREE.Float32BufferAttribute(new Float32Array([0, 1, 0, 0, 1, 0, 0, 1, 0]), 3))
+      g.setAttribute('color', new THREE.Float32BufferAttribute(new Float32Array(9).fill(1), 3))
+      g.setAttribute('inLight', new THREE.Float32BufferAttribute(new Float32Array(9).fill(0.5), 3))
+      g.setAttribute('uv', new THREE.Float32BufferAttribute(new Float32Array([0, 0, 1, 0, 0, 1]), 2))
+      probe = new THREE.Group(); probe.name = 'subway'; probe.userData.geo = g
+      for (const m of [M.matte, M.shiny, M.posters, M.tile, M.atlas, M.glass, M.brick, M.concrete]) { const ms = new THREE.Mesh(g, m); ms.frustumCulled = false; probe.add(ms) }
+      Z.warmProbe = probe
+    }
+    background.cancel('subway-warm')
+    background.run('subway-warm', function* () { yield* warmSceneSteps(look, [probe]) }, { gpu: true, priority: 2, valid: () => subState === Z && Z.warm === warmKey }).catch(() => { failN[7]++ })
   }
   if (!Z.stand) Z.stand = subStandIns(plan, root)
   for (const S of Z.stand) S.mesh.visible = !Z.drawn.has(S.key)
@@ -23077,6 +23084,8 @@ function subwayReset() {
   subTerrainCut.clear()
   if (!Z) return
   for (const R of Z.units.values()) try { dropChunk(R.chunk) } catch (e) { failN[6]++ }
+  background.cancel('subway-warm')
+  if (Z.warmProbe) { Z.warmProbe.userData.geo.dispose(); Z.warmProbe = null }
   for (const k of [...Z.pending]) background.cancel('subway:' + k)
   for (const k of [...Z.drawn.keys()]) subUndraw(Z, k)
   Z.units.clear()
@@ -29087,7 +29096,7 @@ let rayCb = null
 function castRay(ox, oy, oz, dx, dy, dz, range, mask = RAY_GROUP) {
   if (!rayCb) { rayCb = new A.ClosestRayResultCallback(rayFrom, rayTo); rayCb.set_m_flags(1); rayCb.set_m_collisionFilterGroup(RAY_CAST) }
   rayFrom.setValue(ox, oy, oz); rayTo.setValue(ox + dx * range, oy + dy * range, oz + dz * range)
-  rayCb.set_m_rayFromWorld(rayFrom); rayCb.set_m_rayToWorld(rayTo); rayCb.set_m_closestHitFraction(1); rayCb.set_m_collisionFilterMask(mask)
+  rayCb.set_m_rayFromWorld(rayFrom); rayCb.set_m_rayToWorld(rayTo); rayCb.set_m_closestHitFraction(1); rayCb.set_m_collisionFilterMask(mask); rayCb.set_m_collisionObject(null)
   world.rayTest(rayFrom, rayTo, rayCb)
   return rayCb.get_m_closestHitFraction()
 }
@@ -77178,18 +77187,30 @@ function carrierRelV(s) {
   const cv = !carriers.size ? null : s.cv !== undefined ? s.cv : s.carryOn !== undefined ? (s.carryOn ? s.carryV : null) : carrierVelAt(s.x, s.y, s.z)
   return cv ? [(s.vx || 0) - cv[0], (s.vz || 0) - cv[2]] : [s.vx || 0, s.vz || 0]
 }
+function carrierPartOn(k, on, p) {
+  const b = !k.dropped && k.ray?.body, bh = b && b.getBroadphaseHandle()
+  k.on = on; if (k.ray) k.ray.out = false
+  if (!bh || !A.getPointer(bh)) return
+  b.setCollisionFlags(on ? b.getCollisionFlags() & ~4 : b.getCollisionFlags() | 4)
+  bh.set_m_collisionFilterGroup(on ? COLLIDE.solid[0] : 0)
+  bh.set_m_collisionFilterMask(on ? COLLIDE.solid[1] : 0)
+  if (!on) { teleportBody(b, p ? p.x : 0, (p ? p.y : 0) - 1000, p ? p.z : 0, [0, 0, 0, 1]); world.updateSingleAabb(b) }
+}
 function carrierLoad(c) {
   if (!world || c.chunks) return
   c.chunks = c.parts.map((part, i) => {
-    const k = addChunk([], 'carrier ' + c.id + ' ' + i, part.tris, null, true), b = k.ray.body
+    const k = addChunk([], 'carrier ' + c.id + ' ' + i, part.tris, null, true), b = k.ray.body, ptr = A.getPointer(b)
     b.setActivationState(CF_NEVER_SLEEP)
-    k.on = true; carrierBodies.set(A.getPointer(b), { c, i }); return k
+    k.on = true; k.ptr = ptr; carrierBodies.set(ptr, { c, i }); return k
   })
-  c.placed = NaN
+  c.placed = NaN; c.placedSim = false; c.placedAtSim = false
 }
 function carrierUnload(c) {
-  for (const k of c.chunks || []) { carrierBodies.delete(A.getPointer(k.ray.body)); if (statics.includes(k)) { k.ray.out = !k.on; dropChunk(k) } }
-  c.chunks = null
+  for (const k of c.chunks || []) {
+    carrierBodies.delete(k.ptr)
+    if (!k.dropped && statics.includes(k)) { k.ray.out = !A.getPointer(k.ray.body.getBroadphaseHandle()); dropChunk(k) }
+  }
+  c.chunks = null; c.placed = NaN; c.placedSim = false; c.placedAtSim = false
 }
 const carrierWho = () => isHost ? [...players.values()].filter(p => p.body) : predicted ? [predicted] : []
 function carrierNear() {
@@ -77205,14 +77226,18 @@ function carrierPlace(t = carrierT, quiet = false) {
   if (!quiet && ++carrierTick % CARRIER.every === 1) { carrierNear(); if (isHost) railGlassHeal() }
   for (const c of carriers.values()) {
     if (!c.chunks) continue
-    if (!c.chunks.every(k => statics.includes(k))) { for (const k of c.chunks) carrierBodies.delete(A.getPointer(k.ray.body)); c.chunks = null; continue }
-    if (c.placed === t) continue
-    c.placed = t
-    const p = carrierPose(c, t), h = p.yaw / 2
+    if (!c.chunks.every(k => !k.dropped && statics.includes(k))) { carrierUnload(c); continue }
+    if (c.placed === t && (quiet || c.placedAtSim)) continue
+    const syncOn = !quiet || !c.placedSim
+    c.placed = t; c.placedAtSim = !quiet; if (!quiet) c.placedSim = true
+    const p = carrierPose(c, t), h = p.yaw / 2, q = p.q || [0, Math.sin(h), 0, Math.cos(h)]
     c.chunks.forEach((k, i) => {
-      const on = c.parts[i].enabled ? !!c.parts[i].enabled(t) : true, b = k.ray.body
-      if (on !== k.on) { k.on = on; k.ray.out = !on; if (on) world.addRigidBody(b, ...COLLIDE.solid); else world.removeRigidBody(b) }
-      if (on) { teleportBody(b, p.x, p.y, p.z, p.q || [0, Math.sin(h), 0, Math.cos(h)]); world.updateSingleAabb(b) }
+      const b = k.ray.body
+      if (syncOn) {
+        const on = c.parts[i].enabled ? !!c.parts[i].enabled(t) : true
+        if (on !== k.on) carrierPartOn(k, on, p)
+      }
+      if (k.on && A.getPointer(b.getBroadphaseHandle())) { teleportBody(b, p.x, p.y, p.z, q); world.updateSingleAabb(b) }
     })
   }
 }
@@ -81078,7 +81103,7 @@ function railPaneHit(hit, v) {
   if (!isHost || !car || i === undefined) return false
   railGlassBreak(car, i, v)
   const k = B.c.chunks?.[B.i]
-  if (k?.on) { k.on = false; k.ray.out = true; world.removeRigidBody(k.ray.body) }
+  if (k?.on) carrierPartOn(k, false, carrierPose(B.c))
   return i + 1
 }
 function railPaneNear(hit, v) {
@@ -81090,7 +81115,7 @@ function railPaneNear(hit, v) {
   if (i === undefined) return 0
   railGlassBreak(car, i, v)
   const j = B.c.parts.findIndex(p => p.pane === i), k = B.c.chunks?.[j]
-  if (k?.on) { k.on = false; k.ray.out = true; world.removeRigidBody(k.ray.body) }
+  if (k?.on) carrierPartOn(k, false, P)
   return i + 1
 }
 function railGlassBreak(car, i, v) {
