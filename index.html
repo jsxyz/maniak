@@ -46969,7 +46969,7 @@ function goreFrame(t) {
   }
   st.casts = casts
   const vq = st.vehQ[0]
-  if (vq) { let w; try { w = goreVehStamp(vq, t) } catch (e) { goreFaults++ } if (w !== -1 && ++vq.n >= 5) st.vehQ.shift() }
+  if (vq) { let w; try { w = goreVehStamp(vq, t) } catch (e) { goreFaults++ } if (w !== -1 && ++vq.n >= (vq.max || (st.vehQ.length > 1 ? 2 : 5))) st.vehQ.shift() }
   else if ((st.topScan = (st.topScan | 0) + 1) % 60 === 0) { try { goreTopScan(); goreVehRecheck() } catch (e) { goreFaults++ } }
   for (let i = st.bleeders.length - 1; i >= 0; i--) {
     const b = st.bleeders[i]
@@ -47098,10 +47098,18 @@ function goreStreetFly(t) {
   }
   if (seen.size > 64) for (const [k, at] of seen) if (t - at > 10000) seen.delete(k)
 }
+function goreRamBit(id, t, L) {
+  const O = GORE_CFG.over.ram
+  if (!O || L < 3.5 || !Number.isFinite(t) || !Number.isInteger(id)) return 0
+  const h = goreRng(id * 7919 + (t | 0))()
+  return h < O[0] ? 16 : h < O[0] + O[1] ? [1, 4, 2, 8][Math.floor(h * 977) & 3] : 0
+}
 function goreStreetDeath(r, ag) {
   const a = Array.isArray(r) ? r : r?.a
   if (!a || ![3, 4, 5, 6].every(i => Number.isFinite(a[i]))) return
-  let x0 = a[3], z0 = a[4], x1 = a[5], z1 = a[6], y = (ag?.y || 0) + 2
+  const ram = ((r?.cause ?? a[7]) & 31) === 2, headless = renderHeadless || serving
+  if (ram && headless) return
+  let x0 = a[3], z0 = a[4], x1 = a[5], z1 = a[6], y = (ag ? ag.y || 0 : ram ? faustStreetY(x0, z0) + faustGroundAt(x0, z0) : 0) + 2
   if (ag?.carrier) {
     const k = carriers.get(ag.carrier), P0 = k?.pose(r?.t ?? drawNow()), P = k?.pose(drawNow())
     if (P0 && P) {
@@ -47111,30 +47119,60 @@ function goreStreetDeath(r, ag) {
     }
   }
   const L = Math.hypot(x1 - x0, z1 - z0)
-  GORE.pool(x1, y, z1, 0.8, 1.3)
-  if (L > 0.6) GORE.smear(x0, y, z0, x1 - x0, z1 - z0, Math.min(L, 4), 0.45)
-  goreStreetOver(r, ag, x0, z0, x1, z1, y, L)
+  if (headless) return goreStreetOver(r, ag, x0, z0, x1, z1, y, L, 0)
+  let rn = 1
+  if (ram) {
+    const st = goreSt || (goreInit() && goreSt), tn = performance.now()
+    if (st) { if (tn - (st.ramAt || 0) > 180) { st.ramAt = tn; st.ramN = 0 } rn = ++st.ramN }
+  }
+  const qLen = goreSt?.queue.length || 0
+  if (!ram || rn <= 6 || (rn & 1) === 0 && qLen < 64) GORE.pool(x1, y, z1, 0.8, 1.3)
+  if (L > 0.6 && (!ram || rn <= 2 && qLen < 48)) GORE.smear(x0, y, z0, x1 - x0, z1 - z0, Math.min(L, 4), 0.45)
+  goreStreetOver(r, ag, x0, z0, x1, z1, y, L, ram ? rn : 0)
 }
-function goreStreetOver(r, ag, x0, z0, x1, z1, y, L) {
-  const ram = r?.cause === 2, O = GORE_CFG.over[ram ? 'ram' : GUNS[r?.gun]?.name], ux = L > 0.01 ? (x1 - x0) / L : 1, uz = L > 0.01 ? (z1 - z0) / L : 0, b = y - 2
-  const rc = ram && r.a?.length === 12 ? drawOblById.get(r.a[9]) : null
-  if (rc?.q) {
-    const f = rotq(rc.q, [0, 0, -1]), n = Math.hypot(f[0], f[2]) || 1, fx = f[0] / n, fz = f[2] / n, al = r.a[10], ac = r.a[11]
-    goreVehQueue(rc.id, rc.x + fx * al - fz * ac, b + 1, rc.z + fz * al + fx * ac, ux, uz, Math.min(3, L / 2))
-    const v = goreSt?.vehQ.at(-1)
-    if (v?.id === rc.id && !v.loc) {
-      const q = goreQ3.set(rc.q[0], rc.q[1], rc.q[2], rc.q[3]).invert(), l = goreV3.set(fx * al - fz * ac, b + 1 - rc.y, fz * al + fx * ac).applyQuaternion(q), d = goreV2.set(ux, 0, uz).applyQuaternion(q)
-      v.loc = [l.x, l.y, l.z, d.x, d.y, d.z]; v.seed = (al * 13 + ac * 7) * 101
-    }
-  } else if (ram) goreVehQueue(undefined, x0, b + 1, z0, ux, uz, Math.min(3, L / 2))
+function goreStreetOver(r, ag, x0, z0, x1, z1, y, L, rn = 0) {
+  const ram = ((r?.cause ?? r?.a?.[7]) & 31) === 2, O = GORE_CFG.over[ram ? 'ram' : GUNS[r?.gun]?.name], ux = L > 0.01 ? (x1 - x0) / L : 1, uz = L > 0.01 ? (z1 - z0) / L : 0, b = y - 2
+  const headless = renderHeadless || serving
+  if (!headless && ram && rn <= 2) {
+    const rc = r.a?.length === 12 ? drawOblById.get(r.a[9]) : null
+    if (rc?.q) {
+      const f = rotq(rc.q, [0, 0, -1]), n = Math.hypot(f[0], f[2]) || 1, fx = f[0] / n, fz = f[2] / n, al = r.a[10], ac = r.a[11]
+      if (goreVehQueue(rc.id, rc.x + fx * al - fz * ac, b + 1, rc.z + fz * al + fx * ac, ux, uz, Math.min(3, L / 2), 2)) {
+        const v = goreSt?.vehQ.at(-1)
+        if (v?.id === rc.id && !v.loc) {
+          const q = goreQ3.set(rc.q[0], rc.q[1], rc.q[2], rc.q[3]).invert(), l = goreV3.set(fx * al - fz * ac, b + 1 - rc.y, fz * al + fx * ac).applyQuaternion(q), d = goreV2.set(ux, 0, uz).applyQuaternion(q)
+          v.loc = [l.x, l.y, l.z, d.x, d.y, d.z]; v.seed = (al * 13 + ac * 7) * 101
+        }
+      }
+    } else goreVehQueue(r.a?.[9], x0, b + 1, z0, ux, uz, Math.min(3, L / 2), 2)
+  }
   if (!O || ram && L < 3.5 || !Number.isFinite(r?.t) || !Number.isInteger(r?.id)) return
   const h = goreRng(r.id * 7919 + (r.t | 0))(), head = h < O[0]
   if (!head && h >= O[0] + O[1]) return
   const bit = head ? 16 : [1, 4, 2, 8][Math.floor(h * 977) & 3], side = bit & 5 ? -1 : 1, off = head ? 0 : bit & 3 ? 0.22 : 0.11
   const sx = x0 - uz * side * off, sz = z0 + ux * side * off, sy = b + (head ? 1.6 : bit & 3 ? 1.35 : 0.85), seed = r.id * 31 + (r.t | 0)
-  if (isHost && typeof partsGoreOf === 'function') {
+  if (ram) {
+    if (typeof partsGoreSet === 'function') partsGoreSet(r.id, partsGoreOf(r.id) | bit, Math.round(r.t) + 1)
+  } else if (isHost && typeof partsGoreOf === 'function') {
     slAddRec([12, r.id, Math.round(r.t) + 1, partsGoreOf(r.id) | bit, 0])
     if (!head && ag) try { goreLimbFly(bit, -1 - (ag.body | 0), [sx - uz * side * 0.25, sy, sz + ux * side * 0.25], [ux * 5 - uz * side * 2.5, 3.5, uz * 5 + ux * side * 2.5]) } catch (e) { goreFaults++ }
+  }
+  if (headless) return
+  if (ram) {
+    const floor = ag?.carrier ? undefined : faustStreetY(x0, z0) + faustGroundAt(x0, z0)
+    if (rn <= 2) {
+      GORE.blood(sx, sy, sz, ux, 0.4, uz, 2.6, 2, seed)
+      GORE.gibs(sx, sy, sz, ux, 0.5, uz, head ? 16 : 8, head ? 1 : 0, seed, floor)
+      burst('bloodfine', sx, sy, sz, ux, 0.6, uz, goreHex(), 2.2)
+      if (rn === 1) {
+        const k = head ? 0.75 : 0.35
+        GORE.bleed(P => { P.x = x1 + ux * k; P.y = b + 0.25; P.z = z1 + uz * k; P.ax = ux; P.ay = 0.3; P.az = uz; return P }, bit, 8, true)
+      }
+    } else if (rn <= 8) {
+      burst('blood', sx, sy, sz, ux, 0.45, uz, goreHex(), 1.5)
+      GORE.gibs(sx, sy, sz, ux, 0.5, uz, 4, head ? 1 : 0, seed, floor)
+    }
+    return
   }
   GORE.blood(sx, sy, sz, ux, 0.4, uz, 2.6, 2, seed)
   GORE.gibs(sx, sy, sz, ux, 0.5, uz, head ? 20 : 8, head ? 1 : 0, seed)
@@ -47143,7 +47181,21 @@ function goreStreetOver(r, ag, x0, z0, x1, z1, y, L) {
   GORE.bleed(P => { P.x = x1 + ux * k; P.y = b + 0.25; P.z = z1 + uz * k; P.ax = ux; P.ay = 0.3; P.az = uz; return P }, bit, 8, true)
 }
 function goreQueue(q) { if (goreSt && goreSt.queue.length < GORE_CFG.queue) goreSt.queue.push(q) }
-function goreVehQueue(id, x, y, z, dx, dz, a) { const q = goreSt?.vehQ; if (q && q.length < GORE_CFG.veh && [x, y, z].every(Number.isFinite)) q.push({ id, x, y, z, dx, dz, a: a || 1, n: 0 }) }
+function goreVehQueue(id, x, y, z, dx, dz, a, max) {
+  const q = goreSt?.vehQ
+  if (!q || q.length >= GORE_CFG.veh || ![x, y, z].every(Number.isFinite)) return false
+  if (Number.isInteger(id)) {
+    for (let i = 0; i < q.length; i++) if (q[i].id === id) return false
+    if (max) {
+      const m = goreSt.vehAt ||= new Map(), tn = performance.now()
+      if (tn - (m.get(id) || 0) < 320) return false
+      m.set(id, tn)
+      if (m.size > 64) m.delete(m.keys().next().value)
+    }
+  }
+  q.push({ id, x, y, z, dx, dz, a: a || 1, n: 0, max })
+  return true
+}
 function goreVehStamp(v, t) {
   let o = Number.isInteger(v.id) ? drawOblById.get(v.id) : null
   if (!o) { let best = 79; for (const q of drawOblById.values()) { if (!OBJECTS[q.k]?.drive) continue; const f = q.q && rotq(q.q, [0, 0, -1]), d = (q.x - v.x) ** 2 + (q.z - v.z) ** 2 + (f && f[0] * v.dx + f[2] * v.dz > 0.5 ? 0 : 30); if (d < best) { best = d; o = q } } }
@@ -47558,16 +47610,16 @@ const GORE = {
     if (!goreSt && !goreInit()) return
     goreQueue({ g: 'crack', x: x + nx * 0.5, y: y + ny * 0.5, z: z + nz * 0.5, dx: -nx, dy: -ny, dz: -nz, range: 1.2, r, o: { rot: (x * 5 + z * 11) % 6.283, grow: GORE_CFG.crack.grow } })
   },
-  gibs(x, y, z, nx, ny, nz, n = 8, mode = 0, seed) {
+  gibs(x, y, z, nx, ny, nz, n = 8, mode = 0, seed, floorY) {
     if (!goreSt && !goreInit()) return
-    const G = goreSt.gib, R = goreRng(seed ?? (x * 53 + z * 97) | 0), bone = GORE_CFG.bone[activeLook] ?? GORE_CFG.bone.plain, M = GORE_CFG.meat
-    staticRay(x, y + 0.3, z, 0, -1, 0, 40, goreRay2)
-    const floor = goreRay2.length >= 6 ? goreRay2[1] : y - 1.6
+    const G = goreSt.gib, R = goreRng(seed ?? (x * 53 + z * 97) | 0), bone = GORE_CFG.bone[activeLook] ?? GORE_CFG.bone.plain, M = GORE_CFG.meat, fast = Number.isFinite(floorY)
+    let floor = floorY
+    if (!fast) { staticRay(x, y + 0.3, z, 0, -1, 0, 40, goreRay2); floor = goreRay2.length >= 6 ? goreRay2[1] : y - 1.6 }
     for (let k = 0; k < n; k++) {
       const i = G.head; G.head = (i + 1) % GORE_CFG.gib
       const kind = mode === 1 ? k % 3 : mode === 0 && k === 0 ? 0 : 2, s = (kind === 0 ? 0.03 : kind === 1 ? 0.04 : 0.035) + R() * (kind === 0 ? 0.035 : 0.045), sp = 2.5 + R() * 5
       const v = [(nx + (R() - 0.5) * 1.3) * sp, (ny * 0.6 + 0.5 + R() * 0.8) * sp * 0.7, (nz + (R() - 0.5) * 1.3) * sp], vh = Math.hypot(v[0], v[2]) || 1
-      const wall = staticRay(x, y, z, v[0] / vh, 0, v[2] / vh, 6, null)
+      const wall = fast ? 6 : staticRay(x, y, z, v[0] / vh, 0, v[2] / vh, 6, null)
       G.ent[i] = { p: [x, y, z], v, ax: goreV1.set(R() - 0.5, R() - 0.5, R() - 0.5).normalize().toArray(), ang: R() * 6.283, w: 6 + R() * 14, s: kind === 0 ? [s * 1.6, s * 0.5, s] : [s, s * 0.8, s], floor, wall: wall - 0.05 - s, run: 0, hit: false, meat: kind === 2 }
       G.mesh.setColorAt(i, goreC.setHex(kind === 0 ? bone : kind === 1 ? GORE_CFG.brain : M[Math.floor(R() * M.length)]))
       G.act.add(i)
@@ -63782,12 +63834,111 @@ function slRetire(st, T) {
   }
 }
 
-const SL_REC = { knock: 1, panic: 2, scatter: 3, exit: 4, dodge: 5, stagger: 10, death: 11, bird: 13, hide: 14, call: 15, hurt: 16 }
+const SL_REC = { knock: 1, panic: 2, scatter: 3, exit: 4, dodge: 5, stagger: 10, death: 11, bird: 13, hide: 14, call: 15, hurt: 16, ram: 17 }
+let slFromRam = false, slRamHuman = false
+function slRamInBld(px, pz) {
+  const st = slState, S = st.S, A = S * 48, out = Math.abs(px) > A - 2 || Math.abs(pz) > A - 2
+  if (out) {
+    const q = faustUnwarp(st.seed, px, pz), cell = slSubCell(Math.floor(q[0] / FAUST_RINGS.sub.pitch), Math.floor(q[1] / FAUST_RINGS.sub.pitch), true)
+    return !!(cell && (cell.lots || cell.rings?.length) && slInBody(cell, px, pz))
+  }
+  const ci = Math.floor((px + A) / 96), cj = Math.floor((pz + A) / 96)
+  if (ci < 0 || cj < 0 || ci >= S || cj >= S) return false
+  for (const b of slLotBodies(slPlan(ci, cj))) if (slInside(b, px, pz, SL_CLEAR.r)) return true
+  return false
+}
+function slRamClamp(x, z, dx, dz, d) {
+  if (!(d > 0)) return [x, z]
+  const A = slState.S * 48
+  let prev = 0
+  for (let k = 0.4; ; k += 0.4) {
+    const s = k < d ? k : d, px = x + dx * s, pz = z + dz * s, out = Math.abs(px) > A - 2 || Math.abs(pz) > A - 2
+    if (out && Math.abs(x) <= A - 2 && Math.abs(z) <= A - 2 || slRamInBld(px, pz)) return [x + dx * prev, z + dz * prev]
+    if (s >= d) return [px, pz]
+    prev = s
+  }
+}
+function slRamBoxPush(px, pz, bx, bz, ux, uz, hl, hw, boxes) {
+  const dx = px - bx, dz = pz - bz, al = dx * ux + dz * uz, ac = dx * -uz + dz * ux
+  if (Math.abs(al) >= hl || Math.abs(ac) >= hw) return null
+  const pf = hl - Math.abs(al), ps = hw - Math.abs(ac), ss = ac >= 0 ? 1 : -1, sf = al >= 0 ? 1 : -1
+  const cands = ps <= pf
+    ? [[-uz * ss * (ps + 0.15), ux * ss * (ps + 0.15)], [uz * ss * (hw + Math.abs(ac) + 0.15), -ux * ss * (hw + Math.abs(ac) + 0.15)], [ux * sf * (pf + 0.15), uz * sf * (pf + 0.15)], [-ux * sf * (hl + Math.abs(al) + 0.15), -uz * sf * (hl + Math.abs(al) + 0.15)]]
+    : [[ux * sf * (pf + 0.15), uz * sf * (pf + 0.15)], [-uz * ss * (ps + 0.15), ux * ss * (ps + 0.15)], [uz * ss * (hw + Math.abs(ac) + 0.15), -ux * ss * (hw + Math.abs(ac) + 0.15)], [-ux * sf * (hl + Math.abs(al) + 0.15), -uz * sf * (hl + Math.abs(al) + 0.15)]]
+  for (const [ox, oz] of cands) {
+    const nx = px + ox, nz = pz + oz
+    if (slRamInBld(nx, nz)) continue
+    if (boxes?.some(c => Math.abs((nx - c[0]) * c[2] + (nz - c[1]) * c[3]) < c[4] && Math.abs((nx - c[0]) * -c[3] + (nz - c[1]) * c[2]) < c[5])) continue
+    return [nx, nz]
+  }
+  return null
+}
+function slRamParkedOut(x, z, boxes) {
+  if (typeof faustParked !== 'function') return [x, z]
+  let px = x, pz = z
+  for (const r of faustParked(x - 4, z - 4, x + 4, z + 4)) {
+    const p = slRamBoxPush(px, pz, r.x, r.z, -Math.sin(r.yaw || 0), -Math.cos(r.yaw || 0), (r.hl || 2.4) + 0.35, (r.hw || 0.95) + 0.35, boxes)
+    if (p) { px = p[0]; pz = p[1] }
+  }
+  return [px, pz]
+}
+function slRamSolve(x0, z0, cyc, id, t, cx, cz, vx, vz, carId, lethal) {
+  const sp = Math.max(1.5, Math.hypot(vx, vz)), fx = vx / sp, fz = vz / sp
+  const dx = x0 - cx, dz = z0 - cz, al = dx * fx + dz * fz, ac = dx * -fz + dz * fx
+  let side = Math.abs(ac) < 0.15 ? ((id & 1) ? 1 : -1) : (ac >= 0 ? 1 : -1)
+  const hs = clamp((sp - 14) / 20, 0, 1), fl = slFling(sp) + hs * 6 + (slRnd(id, t) - 0.5) * 0.9
+  const wA = 1 - 0.65 * hs, wL = 0.6 + 0.4 * hs, k = 1 / Math.hypot(wA, wL)
+  const A = fl * wA * k, Ls = Math.max(fl * wL * k, 1.25 - Math.abs(ac)) + slRnd(t, id) * 0.35, d = Math.hypot(A, Ls) || 1
+  const latOf = (px, pz) => Math.abs((px - cx) * -fz + (pz - cz) * fx)
+  let ux = (fx * A - fz * side * Ls) / d, uz = (fz * A + fx * side * Ls) / d, [x1, z1] = slRamClamp(x0, z0, ux, uz, d)
+  if (Math.hypot(x1 - x0, z1 - z0) < Math.min(1.4, d * 0.35) || latOf(x1, z1) < 1.1) {
+    const ux2 = (fx * A + fz * side * Ls) / d, uz2 = (fz * A - fx * side * Ls) / d, alt = slRamClamp(x0, z0, ux2, uz2, d)
+    if (latOf(alt[0], alt[1]) > latOf(x1, z1) + 0.15) { side = -side; ux = ux2; uz = uz2; x1 = alt[0]; z1 = alt[1] }
+  }
+  if (Math.hypot(x1 - x0, z1 - z0) < d * 0.75) {
+    const rem = Math.max(0, A - ((x1 - x0) * fx + (z1 - z0) * fz), 5.2 - ((x1 - cx) * fx + (z1 - cz) * fz))
+    if (rem > 0.25) [x1, z1] = slRamClamp(x1, z1, fx, fz, rem)
+  }
+  ;[x1, z1] = slRamParkedOut(x1, z1)
+  if (lethal) return [SL_REC.death, id, t, slR2(x0), slR2(z0), slR2(x1), slR2(z1), 2, -1, carId, slR2(al), slR2(ac)]
+  const fx2 = ux + (slRnd(id, t) - 0.5) * 0.8, fz2 = uz + (slRnd(t, id) - 0.5) * 0.8, fn = Math.hypot(fx2, fz2) || 1
+  const [x2, z2] = slRamClamp(x1, z1, fx2 / fn, fz2 / fn, 20)
+  const out = [SL_REC.knock, id, t, slR2(x0), slR2(z0), slR2(x1), slR2(z1), slR2(x2), slR2(z2)]
+  if (cyc) { const [bx, bz] = slRamClamp(x0, z0, ux, uz, d * 0.6); out.push(slR2(bx), slR2(bz), slR2(Math.atan2(ux, uz) + (slRnd(id) - 0.5))) }
+  return out
+}
+function slRamUnpack(a, local) {
+  const carId = a[1], t = Math.round(a[2]), cx = a[3], cz = a[4], vx = a[5], vz = a[6]
+  let lastDead = null
+  slFromRam = true
+  try {
+    for (let i = 7; i + 1 < a.length; i += 2) {
+      const code = a[i], off = a[i + 1] | 0, lethal = code > 0, id = Math.abs(code) - 1
+      if (!Number.isInteger(id) || id < 0) continue
+      const x0 = cx + (((off >> 12) & 2047) - 1024) / 40, z0 = cz + (((off >> 1) & 2047) - 1024) / 40, cyc = (off & 1) === 1
+      const ca = slRamSolve(x0, z0, cyc, id, t, cx, cz, vx, vz, carId, lethal)
+      const rc = slAddRec(ca, true)
+      if (!rc) continue
+      if (lethal && slRamHuman) rc.human = true
+      if (lethal) {
+        const bit = goreRamBit(id, t, Math.hypot(rc.x1 - rc.x, rc.z1 - rc.z))
+        if (bit && typeof partsGoreSet === 'function') partsGoreSet(id, partsGoreOf(id) | bit, t + 1)
+        if (!local && isHost && !slMemLoading && typeof dsPersist !== 'undefined' && dsPersist.key && faustState && dsTilesOn()) {
+          const [tx, tz] = dsTileOfPoint(rc.x1 ?? rc.x, rc.z1 ?? rc.z); dsTileAt(tx, tz).gen++
+        }
+        lastDead = rc
+      }
+    }
+  } finally { slFromRam = false }
+  if (!local && lastDead) slMemDirty(lastDead)
+}
 function slAddRec(a, local) {
   const st = slState; if (!st) return null
-  const key = a[0] + ':' + a[1] + ':' + Math.round(a[2])
+  const key = a[0] === 17 ? '17:' + a[1] + ':' + Math.round(a[2]) + ':' + a[7] : a[0] + ':' + a[1] + ':' + Math.round(a[2])
   if (st.rec.has(key)) return null
   const r = { key, kind: a[0], id: a[1], t: a[2], x: a[3], z: a[4], a, seq: ++st.recSeq }
+  if (slFromRam) r.fromRam = true
+  if (r.kind === 17) { if (slRamHuman) r.human = true; st.rec.set(key, r); if (!local) st.out.push({ r, n: 0 }); st.stats.records = st.rec.size; slRamUnpack(a, local); return r }
   if (r.kind === 6 || r.kind === 7) return slBabyRec(r, a, local)
   if (r.kind === 1) { r.x1 = a[5]; r.z1 = a[6]; r.x2 = a[7]; r.z2 = a[8]; if (a.length > 9) r.bike = [a[9], a[10], a[11]] }
   if (r.kind === 2) { r.r = a[5]; r.y = a[6] || 0 }
@@ -63817,7 +63968,7 @@ function slPrune(t) {
     const exOld = st.exits.get(k); if (exOld && st.agentById.get(exOld.ag.id) === exOld.ag) st.agentById.delete(exOld.ag.id)
     st.rec.delete(k); st.exits.delete(k); slFrozen.delete(r.id)
     if (r.kind === 8 && partsGrabbed.get(r.id) === r) partsGrabbed.delete(r.id)
-    if (r.kind === 12) continue
+    if (r.kind === 12 || r.kind === 17) continue
     if (r.kind === 2) st.panics.splice(st.panics.indexOf(r), 1)
     else if (r.kind === 6 || r.kind === 7) slBabyForget(r)
     else { const L = st.byId.get(r.id); if (L) { L.splice(L.indexOf(r), 1); if (!L.length) st.byId.delete(r.id) } }
@@ -64303,9 +64454,9 @@ function slLinesNear(x, z, R) {
 function slCarBoxes(x, z, d) {
   const out = []
   for (const o of objs) {
-    if (!o.V || Math.abs(o.x - x) > d + 6 || Math.abs(o.z - z) > d + 6) continue
-    const f = rotq(o.q, [0, 0, -1]), n = Math.hypot(f[0], f[2]) || 1
-    out.push([o.x, o.z, f[0] / n, f[2] / n, (o.V.l || 4.8) / 2 + 0.4, (o.V.w || 1.9) / 2 + 0.4])
+    if (!vehicleBody(o.K) || Math.abs(o.x - x) > d + 6 || Math.abs(o.z - z) > d + 6) continue
+    const f = rotq(o.q, [0, 0, -1]), n = Math.hypot(f[0], f[2]) || 1, V = o.V || VEHICLES.find(w => w.name === o.K.drive || w.wreck === o.K.name)
+    out.push([o.x, o.z, f[0] / n, f[2] / n, (V?.l || 4.8) / 2 + 0.4, (V?.w || 1.9) / 2 + 0.4])
   }
   if (typeof faustParked === 'function') {
     const vac = typeof parkedState === 'object' && parkedState ? parkedState.vacated : null
@@ -64381,11 +64532,15 @@ function slDeadHeld(ag, r, t, o) {
   if (partsHolder(r.by, partsHolderTmp)) { if (dog) o.ct = 0.25; else { o.clip = 'death'; o.ct = 0.5; o.y = Math.max(0, o.y - 0.57) } return }
   o.y = 0; o.pitch = 0; o.clip = dog ? 'down' : 'death'; o.ct = 2.39; if (dog) { o.roll = Math.PI / 2; o.y = 0.12 }
 }
-function slHurt(ag, p, ux, uz, power, by, T, fling, dmg, gun, cause, bump, car) {
+function slHurtDmg(ag, T, dmg) {
   const st = slState, H = st.hp || (st.hp = new Map()), h = H.get(ag.id)
   const mem = slMemOf(ag, T), left = (h && T - h.t < SL_HP.heal * 1000 ? h.hp : mem ? Math.min(mem.hp, slHpOf(ag)) : slHpOf(ag)) - dmg
   if (left > 0) { H.set(ag.id, { hp: left, t: T }); return false }
   H.delete(ag.id)
+  return true
+}
+function slHurt(ag, p, ux, uz, power, by, T, fling, dmg, gun, cause, bump, car) {
+  if (!slHurtDmg(ag, T, dmg)) return false
   const sw = slSwimAt(ag, T)
   let x = p.x, z = p.z, x1, z1
   if (sw) { x = x1 = sw.x; z = z1 = sw.z }
@@ -64478,14 +64633,14 @@ function slDodge(ag, p, ux, uz, T) {
   const q = slAlong(fs[0], fs[1] + 2, { x: 0, z: 0, yaw: 0 }), dir = (q.x - p.x) * ux + (q.z - p.z) * uz >= 0 ? 1 : -1
   slAddRec([SL_REC.dodge, ag.id, Math.round(T), slR2(p.x), slR2(p.z), dir])
 }
-function slPanic(x, z, T, r = STREET.scareR, y = 0, by = null) {
+function slPanic(x, z, T, r = STREET.scareR, y = 0, by = null, dedup = 8) {
   if (y > 24) {
     let nearCarrier = false
     for (const ck of carriers.values()) { const P = ck.pose(T); if (P && Math.abs((P.y || 0) - y) < 12 && Math.hypot(P.x - x, P.z - z) < r + 96) { nearCarrier = true; break } }
     if (!nearCarrier) return
   }
   const who = typeof by === 'number' ? players.get(by) : by, human = !!(who && !who.bot && who.id >= 0 && who.id < BOT_ID0)
-  for (const p of slState.panics) if (Math.abs(p.t - T) < 3000 && Math.hypot(p.x - x, (p.y || 0) - y, p.z - z) < 8) { if (human) p.human = true; return }
+  for (const p of slState.panics) if (Math.abs(p.t - T) < 3000 && Math.hypot(p.x - x, (p.y || 0) - y, p.z - z) < dedup) { if (human) p.human = true; return }
   const rec = slAddRec([SL_REC.panic, 0, Math.round(T), slR2(x), slR2(z), r, slR2(y)])
   if (rec && human) rec.human = true
   if (y < 4) slFlocksNear(x, z, r + 6, f => slScatter(f, x, z, T))
@@ -64604,6 +64759,7 @@ function slHostGridBuild(st, T, nowMs, uMinX, uMinZ, uMaxX, uMaxZ, warmKeys, ful
     if (cell.fest && festHostCell(cell, G, st, T, warmOk, isSub, uMinX, uMinZ, uMaxX, uMaxZ)) continue
     for (let ai = 0; ai < ags.length; ai++) {
       const ag = ags[ai], b = ag.box, hasRec = st.byId.has(ag.id)
+      if (hasRec && slHostRecSkip(st, ag, T, uMinX, uMinZ, uMaxX, uMaxZ)) continue
       if (profOn && (!b || hasRec)) background.simAdd('#sl unboxed', 1)
       if (b && !hasRec) {
         if (b[0] > uMaxX || b[2] < uMinX || b[1] > uMaxZ || b[3] < uMinZ) continue
@@ -64660,6 +64816,13 @@ function slHostGridBuild(st, T, nowMs, uMinX, uMinZ, uMaxX, uMaxZ, warmKeys, ful
   }
   for (const r of st.exits.values()) slHostGridAdd(G, st, r.ag, T, true, false)
   return G
+}
+function slHostRecSkip(st, ag, T, x0, z0, x1, z1) {
+  const L = st.byId.get(ag.id)
+  if (!L?.length) return false
+  if (ag.kind !== SL_K.pram && slDeathOf(ag.id, Math.round(T))) return true
+  const r = L[L.length - 1], rx = r.x1 ?? r.x, rz = r.z1 ?? r.z
+  return Number.isFinite(rx) && Number.isFinite(rz) && (rx < x0 - 32 || rx > x1 + 32 || rz < z0 - 32 || rz > z1 + 32)
 }
 function slHostGridQuery(G, st, x, z, R, T, mode, fn) {
   const bx0 = Math.floor((x - R) / 8), bx1 = Math.floor((x + R) / 8), bz0 = Math.floor((z - R) / 8), bz1 = Math.floor((z + R) / 8)
@@ -64782,10 +64945,12 @@ function slHostTick() {
     if (sp >= 1.5) slFlocksNear(o.x, o.z, STREET.carR, f => slScatter(f, o.x, o.z, T))
     let fx = vx / sp, fz = vz / sp
     if (still) { const f = rotq(o.q, trafficFwd), n = Math.hypot(f[0], f[2]) || 1; fx = f[0] / n; fz = f[2] / n }
-    const hw = (o.V.w || 1.9) / 2 + 0.3
+    const hw = (o.V.w || 1.9) / 2 + 0.3, by = players.get(o.riders?.[0] ?? o.by), ox = slR2(o.x), oz = slR2(o.z), rvx = slR2(vx), rvz = slR2(vz), tRound = Math.round(T)
+    const ramIds = [], ramExtra = []
+    let nearVeh = null, cashSum = 0, killN = 0, dealerN = 0, ramN = 0, killWho = null, dealerWho = null, ramWho = null, ramY = 0
     slHostGridQuery(grid, st, qx, qz, R, T, 1, (ag, p) => {
       const pq = slPramOnly(ag, p, T)
-      if (pq) { const px = pq.x - o.x, pz = pq.z - o.z, pal = px * fx + pz * fz; if (sp >= 1.5 && pal >= -hl - step - 0.45 && pal <= hl + lead + 0.45 && Math.abs(px * -fz + pz * fx) <= hw + 0.35) slPramStrike(ag, p, players.get(o.riders?.[0]), T); return }
+      if (pq) { const px = pq.x - o.x, pz = pq.z - o.z, pal = px * fx + pz * fz; if (sp >= 1.5 && pal >= -hl - step - 0.45 && pal <= hl + lead + 0.45 && Math.abs(px * -fz + pz * fx) <= hw + 0.35) slPramStrike(ag, p, by, T); return }
       if (p.down || ag.kind === SL_K.exit && p.rec?.t > T - 500 || Math.abs((p.y || 0) + 0.9 - o.y) > (o.V.h || 1.6) / 2 + 1.4) return
       let px = p.x, pz = p.z
       const nn = still && ag.kind === SL_K.cyclist ? slState.nudge?.get(ag.id) : null
@@ -64808,25 +64973,76 @@ function slHostTick() {
       }
       if (sp < 1.5) return slDodge(ag, p, fx + -fz * side * 0.6, fz + fx * side * 0.6, T)
       const hs = clamp((sp - 14) / 20, 0, 1), fl = slFling(sp) + hs * 6
-      const wA = 1 - 0.65 * hs, wL = 0.6 + 0.4 * hs, k = 1 / Math.hypot(wA, wL)
-      let A = fl * wA * k, Ls = Math.max(fl * wL * k, hw + 0.15 - Math.abs(ac))
-      const clear = (s, a, l) => { const h = Math.hypot(a, l), [ex, ez] = slRunTo(p.x, p.z, (fx * a - fz * s * l) / h, (fz * a + fx * s * l) / h, h)
-        return Math.abs((ex - o.x) * -fz + (ez - o.z) * fx) >= hw - 0.05 || (ex - o.x) * fx + (ez - o.z) * fz >= hl + sp + 0.5 }
-      if (!clear(side, A, Ls)) {
-        if (clear(-side, A, Ls)) side = -side
-        else {
-          if (!o.V.fly) { const v = o.body.getLinearVelocity(); velVec.setValue(0, v.y(), 0); o.body.setLinearVelocity(velVec); o.body.activate() }
-          A = Math.max(A, hl - al + 1); Ls = 0
-        }
-      }
-      const d = Math.hypot(A, Ls)
       if (fl < 0.5 && ag.kind !== SL_K.cyclist && !p.rec && !o.riders.some(r => r !== undefined)) {
         const v = o.body.getLinearVelocity(); velVec.setValue(0, v.y(), 0); o.body.setLinearVelocity(velVec); o.body.activate()
-        return slKnock(ag, p, Ls > 0 ? -fz * side : fx, Ls > 0 ? fx * side : fz, sp * 0.45, null, T, fl)
+        return slKnock(ag, p, -fz * side, fx * side, sp * 0.45, null, T, fl)
       }
-      const cf = rotq(o.q, [0, 0, -1]), cn = Math.hypot(cf[0], cf[2]) || 1, cx = cf[0] / cn, cz = cf[2] / cn
-      slKnock(ag, p, fx * A + -fz * side * Ls, fz * A + fx * side * Ls, sp * 0.45, players.get(o.riders?.[0] ?? o.by), T, d, undefined, undefined, 12 * (sp - 2), -1, 2, undefined, [o.id, dx * cx + dz * cz, dx * -cz + dz * cx])
+      const dmg = 12 * (sp - 2)
+      if (ag.carrier || vendInTruck(ag) || ag.venue === 'prison' && (p.y || 0) >= 2.0 || slSwimAt(ag, T) || by && !by.bot && ag.undercover && !p.dead && !(dmg >= slHpOf(ag) * 1.45)) {
+        const cf = rotq(o.q, [0, 0, -1]), cn = Math.hypot(cf[0], cf[2]) || 1, cx0 = cf[0] / cn, cz0 = cf[2] / cn
+        const wA = 1 - 0.65 * hs, wL = 0.6 + 0.4 * hs, k = 1 / Math.hypot(wA, wL), A = fl * wA * k, Ls = Math.max(fl * wL * k, hw + 0.15 - Math.abs(ac))
+        return slKnock(ag, p, fx * A + -fz * side * Ls, fz * A + fx * side * Ls, sp * 0.45, by, T, Math.hypot(A, Ls), undefined, undefined, dmg, -1, 2, undefined, [o.id, dx * cx0 + dz * cz0, dx * -cz0 + dz * cx0])
+      }
+      if (ag.kind === SL_K.pram) slPramHit(ag, p, by, T)
+      if (slDeathOf(ag.id, tRound)) return
+      const lethal = dmg > 0 && slHurtDmg(ag, T, dmg)
+      if (!lethal) {
+        if (p.rec?.kind === 10) return
+        if (!slKnockable(ag, p)) return slDodge(ag, p, fx + -fz * side * 0.6, fz + fx * side * 0.6, T)
+      }
+      const qx0 = clamp(Math.round((px - ox) * 40), -1023, 1023) + 1024, qz0 = clamp(Math.round((pz - oz) * 40), -1023, 1023) + 1024, cyc = ag.kind === SL_K.cyclist
+      let custom = false
+      if (!nearVeh) {
+        nearVeh = []
+        for (const q of objs) {
+          if (q === o || !vehicleBody(q.K) || Math.abs(q.x - qx) > R + 18 || Math.abs(q.z - qz) > R + 18) continue
+          const f = rotq(q.q, [0, 0, -1]), n = Math.hypot(f[0], f[2]) || 1, Vq = q.V || VEHICLES.find(w => w.name === q.K.drive || w.wreck === q.K.name)
+          nearVeh.push([q.x, q.z, f[0] / n, f[2] / n, (Vq?.l || 4.8) / 2 + 0.35, (Vq?.w || 1.9) / 2 + 0.35])
+        }
+      }
+      if (nearVeh.length) {
+        const x0 = ox + (qx0 - 1024) / 40, z0 = oz + (qz0 - 1024) / 40
+        if (nearVeh.some(b => Math.abs(b[0] - x0) < fl + 8 && Math.abs(b[1] - z0) < fl + 8)) {
+          const ca = slRamSolve(x0, z0, cyc, ag.id, tRound, ox, oz, rvx, rvz, o.id, lethal)
+          let px1 = ca[5], pz1 = ca[6], moved = false
+          const allB = [...nearVeh, [ox, oz, fx, fz, hl + 0.35, hw + 0.05]]
+          for (const b of nearVeh) { const p2 = slRamBoxPush(px1, pz1, b[0], b[1], b[2], b[3], b[4], b[5], allB); if (p2) { px1 = p2[0]; pz1 = p2[1]; moved = true } }
+          if (moved) { ;[px1, pz1] = slRamParkedOut(px1, pz1, allB); ca[5] = slR2(px1); ca[6] = slR2(pz1); ramExtra.push(ca); custom = true }
+        }
+      }
+      if (!custom) ramIds.push(lethal ? ag.id + 1 : -(ag.id + 1), (qx0 << 12) | (qz0 << 1) | (cyc ? 1 : 0))
+      ramY = p.y || 0
+      if (lethal) {
+        cashSum += econStreetAmt(ag)
+        if (by && typeof by === 'object') achEvent(by.id, 'kill', achStreet(ag))
+        if (by && !by.bot && ag.kind !== SL_K.stray) {
+          if (ag.client && HEAT.crime.dealerKill !== undefined) { dealerN++; dealerWho ||= ag } else { killN++; killWho ||= ag }
+        }
+      } else {
+        if (by && !by.bot && ag.kind !== SL_K.stray) { ramN++; ramWho ||= ag }
+        if (by && hooked['street.knock']) hookEmit('street.knock', { by: hookWho(by), kind: Object.keys(SL_K).find(k => SL_K[k] === ag.kind), x: slR2(p.x), z: slR2(p.z) })
+      }
     })
+    if (ramIds.length || ramExtra.length) {
+      slRamHuman = !!(by && !by.bot && by.id >= 0 && by.id < BOT_ID0)
+      try {
+        for (let i = 0; i < ramIds.length; i += 64)
+          slAddRec([SL_REC.ram, o.id, tRound, ox, oz, rvx, rvz, ...ramIds.slice(i, i + 64)])
+        for (const ca of ramExtra) {
+          const rc = slAddRec(ca)
+          if (rc && ca[0] === SL_REC.death) {
+            if (slRamHuman) rc.human = true
+            const bit = goreRamBit(rc.id, tRound, Math.hypot(rc.x1 - rc.x, rc.z1 - rc.z))
+            if (bit && typeof partsGoreSet === 'function') partsGoreSet(rc.id, partsGoreOf(rc.id) | bit, tRound + 1)
+          }
+        }
+      } finally { slRamHuman = false }
+      slPanic(o.x, o.z, T, STREET.scareR * 2, ramY, by, 14)
+      if (cashSum > 0) econDrop(o.x, ramY, o.z, cashSum)
+      if (dealerN) heatCrime(by, 'dealerKill', o.x, o.z, dealerN, false, dealerWho)
+      if (killN) heatCrime(by, 'kill', o.x, o.z, killN, false, killWho)
+      if (ramN) heatCrime(by, seatOf(by) ? 'ram' : 'civilian', o.x, o.z, ramN, false, ramWho)
+    }
   }
   profLap('sl c query', profS)
   lap('sl cars')
@@ -65115,7 +65331,7 @@ function slOldBodies(st, T, out, room) {
 }
 function slRefresh(st, T, out, room) {
   const back = STREET.backS * 1000 + 2000, sent = new Set(out), list = []
-  for (const r of st.rec.values()) if (!sent.has(r.a) && (T - r.t < back || r.kind === 16 && T - r.t < (r.end ?? STREET.deadS * 1000) + 2000)) list.push(r)
+  for (const r of st.rec.values()) if (!r.fromRam && !sent.has(r.a) && (T - r.t < back || r.kind === 16 && T - r.t < (r.end ?? STREET.deadS * 1000) + 2000)) list.push(r)
   let i0 = list.findIndex(r => r.seq > (st.refSeq || 0)), k = 0, lim = room - Math.min(SL_WIRE.old, room / 2)
   if (i0 < 0) i0 = 0
   for (; k < list.length; k++) {
@@ -65139,7 +65355,7 @@ function slWireOut() {
 }
 function slWireIn(d) {
   if (isHost || !slState || !Array.isArray(d.sl) || d.sl.length > 400) return
-  for (const a of d.sl) if (Array.isArray(a) && a.length >= 5 && a.every(Number.isFinite) && (a.length <= 12 && (a[0] >= 1 && a[0] <= 5 || a[0] === 10 && (a.length === 7 || a.length === 8 || a.length === 11) || a[0] === 11 && (a.length === 9 || a.length === 12) || a[0] === 13 && a.length === 8 || a[0] === 14 && a.length === 5 || a[0] === 15 && a.length === 9 || a[0] === 16 && a.length === 10) || partsRecOk(a))) slAddRec(a, true)
+  for (const a of d.sl) if (Array.isArray(a) && a.length >= 5 && a.every(Number.isFinite) && (a.length <= 12 && (a[0] >= 1 && a[0] <= 5 || a[0] === 10 && (a.length === 7 || a.length === 8 || a.length === 11) || a[0] === 11 && (a.length === 9 || a.length === 12) || a[0] === 13 && a.length === 8 || a[0] === 14 && a.length === 5 || a[0] === 15 && a.length === 9 || a[0] === 16 && a.length === 10) || a[0] === 17 && a.length >= 9 && a.length <= 71 && (a.length & 1) === 1 || partsRecOk(a))) slAddRec(a, true)
 }
 
 const SL_CLIPS = {
@@ -65943,12 +66159,17 @@ function slAvoidAdd(pt, x, y, z, vx, vz, grp, idle) {
 const slAvOff = p => p.down || p.dead || !!(p.rec && (p.rec.kind === 8 || p.rec.kind === 9 || (p.rec.kind === 10 && (p.clip === 'stagger' || p.clip === 'hit_chest'))))
 function slAvoidIndex(frame) {
   const a = slAv
+  let bodyLoose = 0
   for (const arr of a.hash.values()) arr.length = 0
   for (let i = 0; i < a.n; i++) {
     const e = a.pool[i], ag = e.ag, p = e.p
     if ((p.dead || p.down) && !e.far && !p.hidden && p.scale > 0.01 && !ag.carrier && ag.kind !== SL_K.stray) {
-      const ux = Math.sin(p.yaw || 0) * SL_AVOID.body, uz = Math.cos(p.yaw || 0) * SL_AVOID.body, py = p.y || 0
-      slLooseStory(ag.id, p.x + ux, py, p.z + uz, true); slLooseStory(ag.id, p.x - ux, py, p.z - uz, true); continue
+      if (bodyLoose < 12 && (p.x - a.cx) ** 2 + (p.z - a.cz) ** 2 < 484) {
+        bodyLoose++
+        const ux = Math.sin(p.yaw || 0) * SL_AVOID.body, uz = Math.cos(p.yaw || 0) * SL_AVOID.body, py = p.y || 0
+        slLooseStory(ag.id, p.x + ux, py, p.z + uz, true); slLooseStory(ag.id, p.x - ux, py, p.z - uz, true)
+      }
+      continue
     }
     if (ag.kind === SL_K.exit || ag.carrier || (ag.venue === 'prison' && !p.rec) || e.far || p.hidden || p.scale <= 0.01 || slAvOff(p) || (ag.kind === SL_K.cyclist && p.bikeDown)) continue
     const leashed = !!(ag.companion && !p.rec && !ag.companion._av?.p.rec)
@@ -73962,9 +74183,13 @@ function festHostCell(c, G, st, T, warmOk, isSub, x0, z0, x1, z1) {
   const grs = festHostGroups(c), rec = festHostHasRec(c, st, T), pan = st.panics.length > 0
   for (const g of grs) {
     const B = g.box
-    if (B && !rec && (B[0] > x1 || B[2] < x0 || B[1] > z1 || B[3] < z0 || !slHostBoxWanted(G, B, false) && (!(g.cyc || pan) || !slHostBoxWanted(G, B, true)))) continue
+    if (B && (B[0] > x1 || B[2] < x0 || B[1] > z1 || B[3] < z0 || !slHostBoxWanted(G, B, false) && (!(g.cyc || pan) || !slHostBoxWanted(G, B, true)))) {
+      if (rec) for (const ag of g.ags) if (st.byId.has(ag.id) && !slHostRecSkip(st, ag, T, x0, z0, x1, z1)) slHostGridAdd(G, st, ag, T, warmOk, isSub && ag.kind === SL_K.cyclist)
+      continue
+    }
     for (const ag of g.ags) {
       const b = ag.box, hasRec = rec && st.byId.has(ag.id)
+      if (hasRec && slHostRecSkip(st, ag, T, x0, z0, x1, z1)) continue
       if (profOn && (!b || hasRec)) background.simAdd('#sl unboxed', 1)
       if (b && !hasRec) {
         if (b[0] > x1 || b[2] < x0 || b[1] > z1 || b[3] < z0) continue
@@ -75509,6 +75734,13 @@ function econGround(x, feet, z) {
   return hit.length && hit[4] > 0.5 ? hit[1] + 0.005 : Math.max(feet, faustGroundY(x, z)) + 0.005
 }
 function econDrop(x, feet, z, n) {
+  if (!(n > 0)) return
+  for (let i = pickups.length - 1; i >= 0; i--) {
+    const p = pickups[i]
+    if (p.dropped && p.cash > 0 && !p.price && !p.shop && p.respawn <= 0 && Math.abs(p.x - x) < 6 && Math.abs(p.z - z) < 6 && Math.abs(p.y - feet) < 2.2) {
+      p.cash += n; p.t = tickAt || now(); return
+    }
+  }
   const a = Math.random() * 6.283, r = 0.45 + Math.random() * 0.4, px = x + Math.cos(a) * r, pz = z + Math.sin(a) * r
   econPk(px, econGround(px, feet, pz), pz, null, { cash: n })
 }
@@ -75540,10 +75772,14 @@ function econDeath(c) {
   econDrop(c.x, feet, c.z, econRand(ECON.drop[R]))
   if (B.deal) for (let i = econRand(ECON.deal.stash); i > 0; i--) econDropItem(c.x, feet, c.z, ECON.deal.menu[Math.random() * ECON.deal.menu.length | 0])
 }
-function econStreet(ag, x, y, z) {
-  if (!LV.faust || ag.kind === SL_K.stray) return
+function econStreetAmt(ag) {
+  if (!LV.faust || ag.kind === SL_K.stray) return 0
   const R = ag.client ? 'client' : ag.role === 'clerk' ? 'clerk' : ag.kind === SL_K.cyclist ? 'cyclist' : 'civilian'
-  econDrop(x, y, z, econRand(ECON.drop[R]))
+  return econRand(ECON.drop[R])
+}
+function econStreet(ag, x, y, z) {
+  const n = econStreetAmt(ag)
+  if (n > 0) econDrop(x, y, z, n)
 }
 function econTaken(pk) {
   const S = pk.slot >= 0 && econState.shops.get(pk.shop)
