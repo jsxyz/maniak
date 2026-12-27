@@ -15803,10 +15803,15 @@ function faustChunkNear(F, ci, cj) {
 const FAUST_SPARE = 96
 let faustSeenN = 0
 const faustPlanOnly = (F, c) => !c.touched && !c.physics && !c.visual && !c.groundFirst && !F.cityJobs?.has(c.key) && F.visualJob?.chunk !== c && ![...faustIn.open.values()].some(O => O.c === c)
+const faustLivePlay = () => typeof phase !== 'undefined' && phase === 'playing' && !(typeof startingGame !== 'undefined' && startingGame) && !(typeof landingBusy === 'function' && landingBusy())
 function faustGet(ci, cj) {
   const F = faustState, key = faustKey(ci, cj)
   { const c = F.chunks.get(key); if (c) { c.seen = ++faustSeenN; return c } }
-  const t = performance.now(), plan = faustPlan(F.seed, ci, cj, F.S), c = { key, plan, ci, cj, physics: null, visual: null }
+  const t = performance.now()
+  let plan = typeof slState === 'object' && slState?.seed === F.seed && slState?.S === F.S ? slState.plans?.get(key) : null
+  if (plan) slState.plans.delete(key)
+  else plan = faustPlan(F.seed, ci, cj, F.S)
+  const c = { key, plan, ci, cj, physics: null, visual: null }
   F.chunks.set(key, c); F.stats.plans++; F.stats.maxPlanMs = Math.max(F.stats.maxPlanMs, performance.now() - t)
   return c
 }
@@ -16079,33 +16084,94 @@ function faustPumpVisuals(F) {
     background.run('city:' + c.key, function* () {
       yield* faustVisualSteps(c)
       yield* faustCamProxySteps(c)
-    }, { priority: () => faustNearPriority(c, F.viewPoint, F.spawnPoint), cap: () => faustNearPriority(c, F.viewPoint, F.spawnPoint) >= 1.15 ? 24 : 12, near: () => faustChunkNear(F, c.ci, c.cj), cell: 96, stream: true, valid: () => faustState === F && F.chunks.get(c.key) === c && !!F.selection?.drawn.has(c.key) })
+    }, { priority: () => faustNearPriority(c, F.viewPoint, F.spawnPoint), cap: () => { const p = faustNearPriority(c, F.viewPoint, F.spawnPoint); return faustLivePlay() ? (p >= 1.15 ? 4 : 2.5) : (p >= 1.15 ? 24 : 12) }, near: () => faustChunkNear(F, c.ci, c.cj), cell: 96, stream: true, valid: () => faustState === F && F.chunks.get(c.key) === c && !!F.selection?.drawn.has(c.key) })
       .catch(e => frameFailed('city preparation', e))
       .finally(() => { if (background.phase('city:' + c.key) === null) jobs.delete(c.key); if (faustState === F) faustPumpVisuals(F) })
   }
 }
-function faustStream(points, viewPoint) {
+const faustAnchorsTmp = [], faustWarmTmp = []
+function faustHostMe() {
+  const p0 = players.get(0); if (p0) return p0
+  for (const c of players.values()) if (!c.bot && c.id < BOT_ID0) return c
+  return null
+}
+function faustVelXZ(c) {
+  const sb = c.seat?.[0]?.body
+  if (sb) { const v = sb.getLinearVelocity(); return [v.x(), v.z()] }
+  return [c.vx || 0, c.vz || 0]
+}
+function faustReleasePhys(c) {
+  if (!c.physics) return
+  for (const O of [...faustIn.open.values()]) if (O.c === c) inClose(O, true)
+  const all = c.physics.boxList || c.plan.boxes
+  try { dropChunk(c.physics) } catch (e) { frameFailed('city', e) }
+  c.physics = null
+  try { craterDropSources(all) } catch (e) { frameFailed('city', e) }
+  const gone = new Set(all)
+  { let w = 0; for (let r = 0; r < BOXES.length; r++) if (!gone.has(BOXES[r])) BOXES[w++] = BOXES[r]; BOXES.length = w }
+  grown.delete(c.key)
+  if (!c.visual && !c.groundFirst && !faustState?.cityJobs?.has(c.key) && faustState?.visualJob?.chunk !== c) c.touched = false
+}
+function faustStream(points, viewPoint, warmPts = points) {
   const F = faustState, t = realNow(), cell = v => Math.floor((v + ARENA) / 96)
+  const paced = typeof phase !== 'undefined' && phase === 'playing' && !(typeof startingGame !== 'undefined' && startingGame) && !(typeof landingBusy === 'function' && landingBusy())
   if (F.frameStamp !== last) { F.frameStamp = last; F.frameWork = 0 }
-  const budget = () => F.frameWork + realNow() - t < 3
-  const me = isHost ? players.get(0) : predicted, mySpawn = me?.dead > 0 && me.spawnPick ? [me.spawnPick[0], me.spawnPick[2]] : null
+  const budget = () => F.frameWork + realNow() - t < (paced ? 2.2 : 3)
+  const me = isHost ? faustHostMe() : predicted, mySpawn = me?.dead > 0 && me.spawnPick ? [me.spawnPick[0], me.spawnPick[2]] : null
   F.viewPoint = viewPoint; F.spawnPoint = mySpawn
+  const anchors = faustAnchorsTmp; anchors.length = 0
+  let bubbles = 0
+  if (isHost) {
+    for (const c of players.values()) {
+      if (c.bot || c.id >= BOT_ID0) continue
+      if (c.dead > 0) { if (c.spawnPick) anchors.push([c.spawnPick[0], c.spawnPick[2]]) }
+      else {
+        if (!anchors.some(a => Math.hypot(a[0] - c.x, a[1] - c.z) < 384)) bubbles++
+        anchors.push([c.x, c.z])
+        const [vx, vz] = faustVelXZ(c)
+        if (Math.hypot(vx, vz) > 4) anchors.push([c.x + vx * 1.1, c.z + vz * 1.1])
+      }
+    }
+  } else if (me && !(me.dead > 0)) {
+    const [vx, vz] = faustVelXZ(me)
+    if (Math.hypot(vx, vz) > 4) anchors.push([me.x + vx * 1.1, me.z + vz * 1.1])
+  }
+  if (mySpawn) anchors.push(mySpawn)
+  anchors.push([viewPoint[0], viewPoint[1]])
+  const distPair = q => {
+    const cx = q[0] * 96 - ARENA + 48, cz = q[1] * 96 - ARENA + 48
+    let best = Infinity
+    for (let i = 0; i < anchors.length; i++) {
+      const p = anchors[i], d = (cx - p[0]) ** 2 + (cz - p[1]) ** 2
+      if (d < best) best = d
+    }
+    return best
+  }
   const altitude = viewPoint[2] ?? camera?.position.y ?? 0, detail = altitude > 420 ? 0 : altitude > 120 ? 1 : FAUST.detail
-  const signature = points.map(p => cell(p[0]) + ':' + cell(p[1])).join('|') + '/' + cell(viewPoint[0]) + ':' + cell(viewPoint[1]) + '/' + renderHeadless + '/' + detail + (mySpawn ? '/' + cell(mySpawn[0]) + ':' + cell(mySpawn[1]) : '')
+  const trimPhys = isHost && renderHeadless && bubbles > 1
+  const signature = points.map(p => cell(p[0]) + ':' + cell(p[1])).join('|') + '/' + warmPts.map(p => cell(p[0]) + ':' + cell(p[1])).join('|') + '/' + cell(viewPoint[0]) + ':' + cell(viewPoint[1]) + '/' + renderHeadless + '/' + detail + '/' + (trimPhys ? 1 : 0) + (mySpawn ? '/' + cell(mySpawn[0]) + ':' + cell(mySpawn[1]) : '')
   if (F.selection?.signature !== signature) {
     const spawnPts = isHost ? [...players.values()].flatMap(c => c.dead > 0 && c.spawnPick ? [[c.spawnPick[0], c.spawnPick[2]]] : []) : mySpawn ? [mySpawn] : []
     if (isHost) spawnPts.push(...airKeepPts())
-    const core = faustRange(points, FAUST.physics), nearby = faustRange(mySpawn ? [...points, mySpawn] : points, 2), keep = faustRange(spawnPts.length ? [...points, ...spawnPts] : points, FAUST.retain)
+    const wPts = mySpawn ? [...warmPts, mySpawn] : warmPts
+    const core = faustRange(points, FAUST.physics), nearby = new Set([...core, ...faustRange(wPts, 2)])
+    const keep = new Set([...core, ...faustRange(spawnPts.length ? [...wPts, ...spawnPts] : wPts, FAUST.retain)])
     const drawn = renderHeadless || !worldGroup ? new Set() : new Set([...faustRange([viewPoint], detail), ...(mySpawn ? faustRange([mySpawn], FAUST.detail) : [])])
-    const wanted = [...new Set([...nearby, ...drawn])].map(key => faustGet(...key.split(' ').map(Number)))
-    wanted.sort((a, b) => {
-      const sq = (q, p) => (q.ci * 96 - ARENA + 48 - p[0]) ** 2 + (q.cj * 96 - ARENA + 48 - p[1]) ** 2
-      const distance = q => mySpawn ? Math.min(sq(q, viewPoint), sq(q, mySpawn)) : sq(q, viewPoint)
-      return distance(a) - distance(b)
-    })
-    for (const c of wanted) if (core.has(c.key)) faustPhysics(c)
-    const spare = []
+    const near24 = new Set(), S0 = LV.grow.S
+    for (const [x, z] of points) {
+      for (let i = Math.max(0, Math.floor((x - 28 + ARENA) / 96)); i <= Math.min(S0 - 1, Math.floor((x + 28 + ARENA) / 96)); i++)
+        for (let j = Math.max(0, Math.floor((z - 28 + ARENA) / 96)); j <= Math.min(S0 - 1, Math.floor((z + 28 + ARENA) / 96)); j++) near24.add(faustKey(i, j))
+    }
+    const allPairs = [...new Set([...nearby, ...drawn])].map(k => { const [ci, cj] = k.split(' ').map(Number); return [ci, cj, k] }).sort((a, b) => (core.has(b[2]) - core.has(a[2])) || distPair(a) - distPair(b))
+    const wanted = [], planQ = []
+    for (const [ci, cj, k] of allPairs) {
+      if (!paced || F.chunks.has(k) || near24.has(k) || budget()) wanted.push(faustGet(ci, cj))
+      else planQ.push([ci, cj, k, nearby.has(k), core.has(k)])
+    }
+    for (const c of wanted) if (core.has(c.key) && (!paced || near24.has(c.key) || budget())) faustPhysics(c)
+    const spare = [], spareCap = Math.max(FAUST_SPARE, bubbles * 96)
     for (const c of [...F.chunks.values()]) {
+      if (trimPhys && c.physics && !nearby.has(c.key) && !drawn.has(c.key)) faustReleasePhys(c)
       if (!keep.has(c.key) && !drawn.has(c.key)) { if (faustPlanOnly(F, c)) { c.dropQueued = false; spare.push(c) } else if (!c.dropQueued) { c.dropQueued = true; (F.dropQueue ||= []).push(c) } }
       else {
         c.dropQueued = false
@@ -16113,15 +16179,25 @@ function faustStream(points, viewPoint) {
         if (!drawn.has(c.key)) faustGroundFirstOff(c)
       }
     }
-    if (spare.length > FAUST_SPARE) { spare.sort((a, b) => (b.seen || 0) - (a.seen || 0)); for (const c of spare.slice(FAUST_SPARE)) { c.dropQueued = true; (F.dropQueue ||= []).push(c) } }
+    if (spare.length > spareCap) { spare.sort((a, b) => (b.seen || 0) - (a.seen || 0)); for (const c of spare.slice(spareCap)) { c.dropQueued = true; (F.dropQueue ||= []).push(c) } }
     faustDropQueue(F)
-    F.selection = { signature, drawn, physics: wanted.filter(c => nearby.has(c.key) && !c.physics),
+    F.selection = { signature, drawn, core, nearby, planQ,
+      physics: wanted.filter(c => nearby.has(c.key) && !c.physics).sort((a, b) => (core.has(b.key) - core.has(a.key)) || distPair([a.ci, a.cj]) - distPair([b.ci, b.cj])),
       visuals: wanted.filter(c => drawn.has(c.key) && !c.visual && !F.cityJobs?.has(c.key) && F.visualJob?.chunk !== c),
-      ahead: [...new Set([...faustRange([viewPoint], detail + 1), ...faustRange(points, 3)])].filter(k => !F.chunks.has(k)).map(k => k.split(' ').map(Number))
-        .sort((a, b) => ((a[0] * 96 - ARENA + 48 - viewPoint[0]) ** 2 + (a[1] * 96 - ARENA + 48 - viewPoint[1]) ** 2) - ((b[0] * 96 - ARENA + 48 - viewPoint[0]) ** 2 + (b[1] * 96 - ARENA + 48 - viewPoint[1]) ** 2)) }
+      ahead: [...new Set([...(renderHeadless ? [] : faustRange([viewPoint], detail + 1)), ...faustRange(wPts, 3)])].filter(k => !F.chunks.has(k) && !nearby.has(k) && !drawn.has(k)).map(k => k.split(' ').map(Number))
+        .sort((a, b) => distPair(a) - distPair(b)) }
   }
-  const next = budget() && F.selection.physics.shift(); if (next) faustPhysics(next)
-  else if (F.selection.ahead.length && budget()) { const k = F.selection.ahead.shift(); faustGet(k[0], k[1]) }
+  while (budget()) {
+    if (F.selection.physics.length && F.selection.core?.has(F.selection.physics[0].key)) { faustPhysics(F.selection.physics.shift()); continue }
+    if (F.selection.planQ?.length) {
+      const [ci, cj, , isNear, isCore] = F.selection.planQ.shift(), c = faustGet(ci, cj)
+      if (isNear && !c.physics) { if (isCore) F.selection.physics.unshift(c); else F.selection.physics.push(c) }
+      continue
+    }
+    if (F.selection.physics.length) { faustPhysics(F.selection.physics.shift()); continue }
+    if (F.selection.ahead.length) { const k = F.selection.ahead.shift(); faustGet(k[0], k[1]); continue }
+    break
+  }
   if (F.materials) faustPumpVisuals(F)
   const work = realNow() - t
   F.frameWork += work; F.stats.maxFrameMs = Math.max(F.stats.maxFrameMs, F.frameWork)
@@ -16131,23 +16207,39 @@ const faustPartsTmp = [], faustMoversTmp = [], faustPtsTmp = [], faustSolidTmp =
 function faustPairAt(idx, x, z) { const p = faustPairPool[idx] || (faustPairPool[idx] = [0, 0]); p[0] = x; p[1] = z; return p }
 function faustTick() {
   if (!faustState) faustReset()
-  const t = performance.now(), me = isHost ? players.get(0) : predicted
+  const t = performance.now(), me = isHost ? faustHostMe() : predicted, viewOnly = !isHost && !!simWorker
   const participants = faustPartsTmp; participants.length = 0
   if (isHost) { for (const c of players.values()) if (!c.bot || !c.deadSettled) participants.push(c) }
   else if (predicted) participants.push(predicted)
   const movers = faustMoversTmp; movers.length = 0
   for (let i = 0; i < objs.length; i++) {
     const o = objs[i]
-    if (o.body && (o.body.isActive() || o.riders?.some(id => id !== undefined))) movers.push(o)
+    if (!o.body || o.kin) continue
+    const ridden = o.riders?.some(id => id !== undefined)
+    if (!ridden && (viewOnly || !o.body.isActive())) continue
+    if (!ridden && o.trafficAmbient) {
+      let covered = false
+      for (let j = 0; j < participants.length; j++) {
+        const c = participants[j]
+        if (Math.abs(c.x - o.x) <= 84 && Math.abs(c.z - o.z) <= 84) { covered = true; break }
+      }
+      if (covered) continue
+    }
+    movers.push(o)
   }
-  const points = faustPtsTmp, solid = faustSolidTmp; points.length = 0; solid.length = 0
+  const points = faustPtsTmp, solid = faustSolidTmp, warmPts = faustWarmTmp; points.length = 0; solid.length = 0; warmPts.length = 0
   let pi = 0
-  for (let i = 0; i < participants.length; i++) { const p = faustPairAt(pi++, participants[i].x, participants[i].z); points.push(p); solid.push(p) }
+  for (let i = 0; i < participants.length; i++) {
+    const c = participants[i], p = faustPairAt(pi++, c.x, c.z)
+    points.push(p); solid.push(p)
+    if (!c.bot || !isHost) warmPts.push(p)
+  }
   for (let i = 0; i < movers.length; i++) { const o = movers[i], p = faustPairAt(pi++, o.x, o.z); points.push(p); if (!o.kin) solid.push(p) }
-  if (!points.length) points.push(faustPairAt(pi++, 0, 144))
+  if (!points.length) { const p = faustPairAt(pi++, 0, 144); points.push(p); warmPts.push(p) }
+  if (!warmPts.length) warmPts.push(points[0])
   let vp
-  if (me) { faustVpTmp[0] = me.x; faustVpTmp[1] = me.z; faustVpTmp[2] = me.y; vp = faustVpTmp } else vp = points[0]
-  try { faustStream(solid.length ? solid : points, vp) } catch (e) { frameFailed('city', e) }
+  if (me) { faustVpTmp[0] = me.x; faustVpTmp[1] = me.z; faustVpTmp[2] = me.y; vp = faustVpTmp } else vp = warmPts[0]
+  try { faustStream(solid.length ? solid : points, vp, warmPts) } catch (e) { frameFailed('city', e) }
   try { faustRoadsTick(points) } catch (e) { frameFailed('roads', e) }; try { faustChanTick(points) } catch (e) { frameFailed('channels', e) }; try { faustWaterTick(points) } catch (e) { frameFailed('water', e) }; try { faustIsleSolidTick(points) } catch (e) { frameFailed('island', e) }
   try { faustRingsTick(points) } catch (e) { frameFailed('rings', e) }
   try { faustRingInTick(participants) } catch (e) { frameFailed('ring interiors', e) }
@@ -16510,8 +16602,9 @@ function dsGlassOut(rec) {
   for (let k = v[0]; k < v[1]; k++) A[k * 3 + 1] = -50
   for (let k = v[1]; k < (v[2] ?? v[1]); k++) { A[k * 3] += rec.p.n[0] * 0.322; A[k * 3 + 2] += rec.p.n[2] * 0.322 }
   pos.addUpdateRange(v[0] * 3, ((v[2] ?? v[1]) - v[0]) * 3)
-  for (const [a, e] of c.plan.shopV?.get(rec.key) || []) { for (let k = a; k < e; k++) A[k * 3 + 1] = -50; pos.addUpdateRange(a * 3, (e - a) * 3) }
-  pos.needsUpdate = true
+  let lo = v[0], hi = (v[2] ?? v[1]) - 1
+  for (const [a, e] of c.plan.shopV?.get(rec.key) || []) { for (let k = a; k < e; k++) A[k * 3 + 1] = -50; pos.addUpdateRange(a * 3, (e - a) * 3); lo = Math.min(lo, a); hi = Math.max(hi, e - 1) }
+  pos.needsUpdate = true; realBoxesKeep(mesh.geometry, lo, hi)
 }
 const FAUST_VAR = {
   awnings: [[0x7a2f2a, 0xd8cfb8], [0x24402f, 0xd8cfb8], [0x2c3a52, 0xc9a85a], [0x6b4a2a, 0xe8dcc0], [0x5a2a4a, 0xd8cfb8]],
@@ -18406,7 +18499,7 @@ function* geometryWarm(root, only = null, byteHint = 0, rush = false, partFast =
     if (!byteHint && geoWarmDone(o.geometry)) continue
     const g = o.geometry, mat = geoWarmMatFor(g)
     let bytes = byteHint || geometryBytes({ traverse: fn => fn(o) })
-    if (phase === 'playing' && !startingGame && !landingBusy() && !rush && !byteHint && (bytes > GEO_PART_BYTES || partFast && bytes >= 262144) && geoWarmPartMatGet()) {
+    if (phase === 'playing' && !startingGame && !landingBusy() && !rush && !byteHint && bytes >= (partFast ? 262144 : 524288) && geoWarmPartMatGet()) {
       if (yield* geometryWarmParts(g, partFast)) { const reg = new THREE.Mesh(g, geoWarmHide ||= new THREE.MeshBasicMaterial({ visible: false })); reg.frustumCulled = false; geoWarmDraw(reg); if (typeof geoWarmMark === 'function' && graphics.state !== 'lost') geoWarmMark(g); GEO_WARM.meshes++; continue }
       bytes = 0
     }
@@ -19100,7 +19193,9 @@ function faustGroundFirst(F) {
         if (best.visual || best.groundFirst || !F.selection?.drawn.has(best.key) || !hot && faustGroundHot(F)) { cut = true; break }
       }
       if (cut) continue
-      const m = new THREE.Mesh(g.geometry(), F.materials.stone); m.receiveShadow = true; m.name = 'city ground first'; if (activeLook === 'realistic' || lookPending?.name === 'realistic') realBoxes(m.geometry)
+      const m = new THREE.Mesh(g.geometry(), F.materials.stone); m.receiveShadow = true; m.name = 'city ground first'
+      if (activeLook === 'realistic' || lookPending?.name === 'realistic') yield* realBoxesSteps(m.geometry)
+      if (best.visual || best.groundFirst || !F.selection?.drawn.has(best.key)) { m.geometry.dispose(); continue }
       best.touched = true; best.groundFirst = m; worldGroup.add(m); still(m)
       yield
     }
@@ -19349,35 +19444,62 @@ function* faustVisualSteps(c) {
   const teles = []
   for (const s of faustTelescreens(P)) { faustTeleFrame(ornament, s); teles.push(s) }
   yield
+  let vt0 = realNow()
   { const skipped = [], before = Math.round(ornament.count * 3), V = P.glassV = new Map()
-    for (let i = 0; i < glassLots.length; i += 2) { const lot = glassLots[i]; ornament.setY(lot.baseY || 0); faustShopGlass(ornament, glassLots[i + 1], V, dsSlot(lot, c.ci, c.cj)) }
+    for (let i = 0; i < glassLots.length; i += 2) {
+      const lot = glassLots[i]; ornament.setY(lot.baseY || 0); faustShopGlass(ornament, glassLots[i + 1], V, dsSlot(lot, c.ci, c.cj))
+      if (realNow() - vt0 > 1.5) { ornament.setY(0); yield; vt0 = realNow() }
+    }
     ornament.setY(0)
     if (FAUST_GLASS_STATS.length < 400) FAUST_GLASS_STATS.push({ ci: c.ci, cj: c.cj, lots: glassLots.length / 2, vertsBefore: before, vertsAfter: Math.round(ornament.count * 3), skipped }) }
+  if (realNow() - vt0 > 1.5) { yield; vt0 = realNow() }
   if (gothicLots.length) {
     const tier = 2, budget = Math.floor(FAUST_GOTHIC.budget[tier] / gothicLots.length)
-    for (const [lot, B] of gothicLots) { ornament.setY(lot.baseY || 0); faustGothicDraw(ornament, lot, B, tier, lot.stop ? budget >> 1 : budget) }
-    ornament.setY(0); yield
+    for (const [lot, B] of gothicLots) {
+      ornament.setY(lot.baseY || 0); faustGothicDraw(ornament, lot, B, tier, lot.stop ? budget >> 1 : budget)
+      if (realNow() - vt0 > 1.5) { ornament.setY(0); yield; vt0 = realNow() }
+    }
+    ornament.setY(0); yield; vt0 = realNow()
   }
   if (decoLots.length) {
     const tier = 2, budget = Math.floor(FAUST_FACADES.budget[tier] / decoLots.length)
-    for (const [lot, B] of decoLots) { ornament.setY(lot.baseY || 0); faustDecoFacades(ornament, lot, B, tier, lot.stop ? budget >> 1 : budget) }
-    ornament.setY(0); yield
+    for (const [lot, B] of decoLots) {
+      ornament.setY(lot.baseY || 0); faustDecoFacades(ornament, lot, B, tier, lot.stop ? budget >> 1 : budget)
+      if (realNow() - vt0 > 1.5) { ornament.setY(0); yield; vt0 = realNow() }
+    }
+    ornament.setY(0); yield; vt0 = realNow()
   }
   c.street = faustStreetDraw(ornament, P)
+  if (realNow() - vt0 > 1.5) { yield; vt0 = realNow() }
   const doors = faustBatchY(faustBatch(4096))
-  for (let i = 0; i < glassLots.length; i += 2) { doors.setY(glassLots[i].baseY || 0); faustDoorDress(doors, glassLots[i], glassLots[i + 1]) }
+  for (let i = 0; i < glassLots.length; i += 2) {
+    doors.setY(glassLots[i].baseY || 0); faustDoorDress(doors, glassLots[i], glassLots[i + 1])
+    if (realNow() - vt0 > 1.5) { doors.setY(0); yield; vt0 = realNow() }
+  }
   doors.setY(0)
   yield
   const root = new THREE.Group()
   let placed = false
   try {
-  const lookV = dsLookV(c)
+  const lookV = dsLookV(c), wantReal = activeLook === 'realistic' || lookPending?.name === 'realistic'
   for (const [data, mat] of [[facade, faustState.materials.facade], [ornament, faustState.materials.stone], ...prisonB ? [[prisonB, faustState.materials.stone]] : [], [doors, faustState.materials.stone]]) if (data.count) {
     const mesh = new THREE.Mesh(data.geometry(), mat); mesh.castShadow = data === facade; mesh.receiveShadow = true; root.add(mesh)
-    if (data === facade) { realBoxes(mesh.geometry); mesh.onBeforeRender = dsFacadeBoxes }
-    else { if (data !== prisonB) { dsLampLook(c, mesh.geometry); dsPropsLook(c, mesh.geometry) } if (activeLook === 'realistic' || lookPending?.name === 'realistic') realBoxes(mesh.geometry) }
+    if (data === facade) { yield* realBoxesSteps(mesh.geometry); mesh.onBeforeRender = dsFacadeBoxes }
+    else { if (data !== prisonB) { dsLampLook(c, mesh.geometry); dsPropsLook(c, mesh.geometry) } if (wantReal) yield* realBoxesSteps(mesh.geometry) }
   }
-  for (const feat of faustFeatMesh(P)) { if (feat.userData.feat) dsFeatsLook(c, feat.geometry); else if (feat.userData.site !== undefined) dsFencesLook(c, feat); root.add(feat) }
+  for (const feat of faustFeatMesh(P)) {
+    if (feat.userData.feat) {
+      dsFeatsLook(c, feat.geometry)
+      if (wantReal && feat.geometry?.attributes.position) {
+        if (!feat.geometry.attributes.faustLayer) feat.geometry.setAttribute('faustLayer', new THREE.BufferAttribute(new Float32Array(feat.geometry.attributes.position.count).fill(-2), 1))
+        yield* realFeatTreesSteps(feat.geometry); yield* realBoxesSteps(feat.geometry)
+      }
+    } else if (feat.userData.site !== undefined) {
+      dsFencesLook(c, feat)
+      if (wantReal) yield* realBoxesSteps(feat.geometry)
+    }
+    root.add(feat)
+  }
   for (const l of P.lots) if (l.prison) faustPrisonFacesAdd(root, l)
   if (cones.p.length) root.add(faustCivicGlowMesh(cones))
   if (faustState.poolMaterial) for (const q of c.plan.ownLamps ?? faustLampOffsets(c.plan.diagonal)) {
@@ -20723,7 +20845,7 @@ function faustTerrainTick(points) {
     const near = (i, j, r) => at.some(([x, z]) => Math.abs(x - i) <= r && Math.abs(z - j) <= r)
     for (const [k, c] of [...Z.chunks]) { const [i, j] = k.split(' ').map(Number); if (!near(i, j, R + 1)) { if (c) faustDropLater([c], 'terrain', w); Z.chunks.delete(k) } }
     const want = []
-    for (const [x, z] of at) for (let i = x - R; i <= x + R; i++) for (let j = z - R; j <= z + R; j++) { const k = i + ' ' + j; if (!Z.chunks.has(k) && !want.some(q => q[0] === k)) want.push([k, i, j, Math.max(Math.abs(i - at[0][0]), Math.abs(j - at[0][1]))]) }
+    for (const [x, z] of at) for (let i = x - R; i <= x + R; i++) for (let j = z - R; j <= z + R; j++) { const k = i + ' ' + j; if (!Z.chunks.has(k) && !want.some(q => q[0] === k)) { let d = Infinity; for (let a = 0; a < at.length; a++) d = Math.min(d, Math.max(Math.abs(i - at[a][0]), Math.abs(j - at[a][1]))); want.push([k, i, j, d]) } }
     Z.queue = want.sort((a, b) => a[3] - b[3])
   }
   for (const [x, z] of at) { const k = x + ' ' + z; if (!Z.chunks.has(k)) faustTerrainBuild(F, Z, k, x, z) }
@@ -20756,6 +20878,7 @@ function faustFieldsFrame() {
   if (f.job) { if (Math.max(Math.abs(f.jobAt[0] - cx), Math.abs(f.jobAt[1] - cz)) <= 2 * S) return; background.cancel('faust fields'); f.job = null }
   if (f.at === cx + ' ' + cz + ready) return
   const [ax, az] = String(f.at).split(' ').map(parseFloat), far = !(Math.max(Math.abs(ax - p.x), Math.abs(az - p.z)) < FAUST_TERRAIN.reachView - 900)
+  if (!ready && !String(f.at).endsWith('?') && Math.max(Math.abs(p.x), Math.abs(p.z)) < ARENA - 192 && Math.max(Math.abs(ax - p.x), Math.abs(az - p.z)) < 2 * S) return
   f.jobAt = [cx, cz]
   const job = f.job = background.run('faust fields', function* () {
     const g = yield* faustFieldsSteps(cx, cz, F.seed)
@@ -22675,18 +22798,21 @@ function subwayRideGroups(st, groups) {
   Z.ridesAdded = true
   const C = FAUST_SUBWAY.car, ly = C.floor, lbox = [-(C.w - 0.25), -(C.half - 0.6), C.w - 0.25, C.half - 0.6]
   for (const car of Z.cars) {
-    const rng = genRng(slHash(st.seed, car.n, 2741)), base = SL_RIDE_ID + 0x40000 + car.n * 32, agents = []
-    const body = () => rng() * 5 | 0, tint = () => [0.78 + rng() * 0.3, 0.78 + rng() * 0.28, 0.78 + rng() * 0.26]
-    let n = 0
-    const seats = []
-    for (const s of [-1, 1]) for (const z of [-6.6, -5.9, -2.9, -2.2, -1.5, 1.5, 2.2, 2.9, 5.9, 6.6]) seats.push([s * (C.w - 0.38), z, s > 0 ? -Math.PI / 2 : Math.PI / 2])
-    for (let i = seats.length - 1; i > 0; i--) { const j = rng() * (i + 1) | 0; [seats[i], seats[j]] = [seats[j], seats[i]] }
-    if (car.end) agents.push({ id: base + n++, kind: SL_K.idle, body: 1, tint: [0.42, 0.46, 0.4], x: 0, z: car.end > 0 ? -(C.half - 0.7) : C.half - 0.7, yaw: car.end > 0 ? 0 : Math.PI, clip: 'sit', ph: rng(), rank: 0, venue: 'transit', role: 'motorman', carrier: car.key, ly, lbox })
-    const ns = 3 + (rng() * 5 | 0)
-    for (let i = 0; i < ns; i++) { const [x, z, yaw] = seats[i]; agents.push({ id: base + n++, kind: SL_K.idle, body: body(), tint: tint(), x, z, yaw, clip: 'sit', ph: rng(), rank: 0, venue: 'transit', carrier: car.key, ly, lbox }) }
-    const nst = rng() * 3 | 0
-    for (let i = 0; i < nst; i++) agents.push({ id: base + n++, kind: SL_K.idle, body: body(), tint: tint(), x: (rng() - 0.5) * 0.6, z: C.doors[i % 3] + (rng() - 0.5) * 1.2, yaw: rng() < 0.5 ? Math.PI / 2 : -Math.PI / 2, clip: ['idle', 'phone', 'arms_folded'][rng() * 3 | 0], ph: rng(), rank: 0, venue: 'transit', carrier: car.key, ly, lbox })
-    groups.push({ carrier: car.carrier, ly, span: 10, agents })
+    const base = SL_RIDE_ID + 0x40000 + car.n * 32
+    groups.push(slRideLazy(st, car.carrier, ly, 10, base, base + 32, () => {
+      const rng = genRng(slHash(st.seed, car.n, 2741)), agents = []
+      const body = () => rng() * 5 | 0, tint = () => [0.78 + rng() * 0.3, 0.78 + rng() * 0.28, 0.78 + rng() * 0.26]
+      let n = 0
+      const seats = []
+      for (const s of [-1, 1]) for (const z of [-6.6, -5.9, -2.9, -2.2, -1.5, 1.5, 2.2, 2.9, 5.9, 6.6]) seats.push([s * (C.w - 0.38), z, s > 0 ? -Math.PI / 2 : Math.PI / 2])
+      for (let i = seats.length - 1; i > 0; i--) { const j = rng() * (i + 1) | 0; [seats[i], seats[j]] = [seats[j], seats[i]] }
+      if (car.end) agents.push({ id: base + n++, kind: SL_K.idle, body: 1, tint: [0.42, 0.46, 0.4], x: 0, z: car.end > 0 ? -(C.half - 0.7) : C.half - 0.7, yaw: car.end > 0 ? 0 : Math.PI, clip: 'sit', ph: rng(), rank: 0, venue: 'transit', role: 'motorman', carrier: car.key, ly, lbox })
+      const ns = 3 + (rng() * 5 | 0)
+      for (let i = 0; i < ns; i++) { const [x, z, yaw] = seats[i]; agents.push({ id: base + n++, kind: SL_K.idle, body: body(), tint: tint(), x, z, yaw, clip: 'sit', ph: rng(), rank: 0, venue: 'transit', carrier: car.key, ly, lbox }) }
+      const nst = rng() * 3 | 0
+      for (let i = 0; i < nst; i++) agents.push({ id: base + n++, kind: SL_K.idle, body: body(), tint: tint(), x: (rng() - 0.5) * 0.6, z: C.doors[i % 3] + (rng() - 0.5) * 1.2, yaw: rng() < 0.5 ? Math.PI / 2 : -Math.PI / 2, clip: ['idle', 'phone', 'arms_folded'][rng() * 3 | 0], ph: rng(), rank: 0, venue: 'transit', carrier: car.key, ly, lbox })
+      return agents
+    }))
   }
 }
 function subwayCrowd(cell) {
@@ -23487,7 +23613,8 @@ function* inDrawSteps(D, k) {
     }
     return n
   }
-  let relief = inStoreRelief(S)
+  let inT0 = performance.now(), relief = inStoreRelief(S)
+  if (performance.now() - inT0 > 1.5) { yield; inT0 = performance.now() }
   for (let detail = 1; relief.size; detail--) {
     const used = [0, 0, 0], extra = [0, 0, 0]
     for (const b of S.boxes) if (visible(b)) {
@@ -23496,8 +23623,10 @@ function* inDrawSteps(D, k) {
       if (parts) extra[k] += parts.reduce((sum, q) => sum + size(q), 0) - n
     }
     if (extra.reduce((sum, n) => sum + Math.max(0, n), 0) <= 12288 && used.every((n, i) => n + extra[i] <= 65536)) break
+    if (performance.now() - inT0 > 1.5) { yield; inT0 = performance.now() }
     if (detail > 0) relief = inStoreRelief(S, false); else if (detail === 0) relief = inStoreRelief(S, -1); else relief.clear()
   }
+  if (performance.now() - inT0 > 1.5) { yield; inT0 = performance.now() }
   let work = 0
   for (const b of S.boxes) {
     if (!visible(b)) continue
@@ -23506,21 +23635,26 @@ function* inDrawSteps(D, k) {
       col.setHex(q.t)
       for (const F of IN_FACE) if (q.f === undefined || q.f & F.bit) emit(kit, q, F)
     }
-    if ((work += kit.n - n0) > 1200) { work = 0; yield }
+    if ((work += kit.n - n0) > 650 || performance.now() - inT0 > 1.5) { work = 0; yield; inT0 = performance.now() }
   }
-  yield
+  yield; inT0 = performance.now()
   const group = new THREE.Group(), mats = inMaterials()
-  kits.forEach((kit, i) => {
-    if (!kit.n) return
+  for (let i = 0; i < kits.length; i++) {
+    const kit = kits[i]
+    if (!kit.n) continue
     const g = new THREE.BufferGeometry()
     g.setAttribute('position', new THREE.Float32BufferAttribute(kit.pos, 3)); g.setAttribute('normal', new THREE.Float32BufferAttribute(kit.nor, 3))
+    if (performance.now() - inT0 > 1.2) { yield; inT0 = performance.now() }
     g.setAttribute('color', new THREE.Float32BufferAttribute(kit.col, 3)); g.setAttribute('inLight', new THREE.Float32BufferAttribute(kit.light, 3))
+    if (performance.now() - inT0 > 1.2) { yield; inT0 = performance.now() }
     if (i === 2) g.setAttribute('uv', new THREE.Float32BufferAttribute(kit.uv, 2))
     else g.setAttribute('uv', new THREE.Float32BufferAttribute(new Float32Array(kit.n * 2), 2))
     g.setIndex(kit.n > 65535 ? new THREE.Uint32BufferAttribute(kit.idx, 1) : new THREE.Uint16BufferAttribute(kit.idx, 1))
+    if (performance.now() - inT0 > 1.2) { yield; inT0 = performance.now() }
     g.computeBoundingSphere()
     const mesh = new THREE.Mesh(g, mats[i]); mesh.castShadow = false; mesh.receiveShadow = false; group.add(mesh)
-  })
+    yield; inT0 = performance.now()
+  }
   if (!door && S.privates) for (const q of S.privates) {
     if (D.curtains?.has(q.id)) continue
     const m = q.mesh, kit = inKit()
@@ -23537,7 +23671,7 @@ function* inDrawSteps(D, k) {
     ;(D.curtains ||= new Map()).set(q.id, c); faustIn.root.add(mesh); inCurtainApply(c)
   }
   group.position.y = B.baseY || 0
-  if (GEO_WARM.on && !renderHeadless && rawRender) yield* geometryWarm(group)
+  if (GEO_WARM.on && !renderHeadless && rawRender) yield* geometryWarm(group, null, 0, false, true)
   group.userData.interior = [B.id, k]
   { const old = D.storeys.get(k); if (old) { faustIn.root.remove(old); old.traverse(n => n.geometry?.dispose()) } }
   D.storeys.set(k, group); faustIn.root.add(group); still(group); faustIn.doorsDirty = true
@@ -23657,8 +23791,8 @@ function faustInteriorFrame(cam) {
       if (!D) faustIn.drawn.set(id, D = { B: inBuilding(id), storeys: new Map(), keep: last })
       D.want = ks
     }
-    const t = performance.now()
-    while (performance.now() - t < 3) {
+    const t = performance.now(), inCap = faustLivePlay() ? 1.5 : 3
+    while (performance.now() - t < inCap) {
       if (!faustIn.job) {
         let best = null, bd = Infinity
         for (const D of faustIn.drawn.values()) for (const q of D.want || []) if (!D.storeys.has(q) || D.stale?.has(q)) {
@@ -23669,9 +23803,10 @@ function faustInteriorFrame(cam) {
         best[0].stale?.delete(best[1])
         faustIn.job = { D: best[0], k: best[1], steps: inDrawSteps(best[0], best[1]) }
       }
-      const s = performance.now(), job = faustIn.job
-      if (job.steps.next().done || !faustIn.drawn.has(job.D.B.id)) faustIn.job = null
+      const s = performance.now(), job = faustIn.job, step = job.steps.next()
       faustIn.stats.maxDrawStepMs = Math.max(faustIn.stats.maxDrawStepMs, performance.now() - s)
+      if (step.done || !faustIn.drawn.has(job.D.B.id)) faustIn.job = null
+      else if (step.value === 'frame') break
     }
     inDoorsFrame(); inCurtainsFrame(); if (faustIn.broken.size || faustIn.plugs?.count || FAUST_OPEN.n) inPlugsFrame()
     const wet = cam.position.y < -1.2 && GAME.faustland.water?.at?.(cam.position.x, cam.position.z, faustCamWater), open = wet && cam.position.y > faustCamWater.floor
@@ -30236,13 +30371,14 @@ function dropObject(o) {
   if (isHost) for (const sent of objSent.values()) sent.delete(o.id)
 }
 const objLiveBits = new Uint8Array(OBJ_MAX >> 3)
-function objLiveRow() {
+function objLiveFor(keep) {
   objLiveBits.fill(0)
-  for (const o of objs) if (o.id >= 0 && o.id < OBJ_MAX) objLiveBits[o.id >> 3] |= 1 << (o.id & 7)
+  for (const o of objs) if (o.id >= 0 && o.id < OBJ_MAX && (!keep || keep.has(o.id))) objLiveBits[o.id >> 3] |= 1 << (o.id & 7)
   let s = ''
   for (const b of objLiveBits) s += (b < 16 ? '0' : '') + b.toString(16)
   return '"' + s + '"'
 }
+function objLiveRow() { return objLiveFor(null) }
 function takeLive(v) {
   if (typeof v !== 'string' || v.length !== OBJ_MAX >> 2 || /[^0-9a-f]/.test(v)) return
   for (const id of [...objTracks.keys()]) {
@@ -31046,13 +31182,13 @@ function capSpeeds() {
     }
     speedSeen.set(c.id, [c.x, c.z, c.y])
   }
-  for (const o of objs) if (o.body) { const m = capBody(o.body, o.V?.fly ? SPEED_CAP.fly : SPEED_CAP.obj); if (m) speedTrip({ id: o.id, x: o.x, y: o.y, z: o.z }, 'object', o.body.getLinearVelocity(), T) }
+  for (const o of objs) if (o.body && !o.kin && o.body.isActive()) { const m = capBody(o.body, o.V?.fly ? SPEED_CAP.fly : SPEED_CAP.obj); if (m) speedTrip({ id: o.id, x: o.x, y: o.y, z: o.z }, 'object', o.body.getLinearVelocity(), T) }
 }
 function stepPhysics(dt) {
   let s = realNow()
   padLaunch()
   s = simLap('pp pad', s)
-  for (const o of objs) if (o.V && o.body.isActive()) { const v = o.body.getLinearVelocity(); o.v0 = [v.x(), v.y(), v.z()] }
+  for (const o of objs) if (o.V && !o.kin && o.body.isActive()) { const v = o.body.getLinearVelocity(); o.v0 = [v.x(), v.y(), v.z()] }
   s = simLap('pp v0', s)
   const swept = carsAtSpeed()
   s = simLap('physics pre', s)
@@ -31217,8 +31353,8 @@ function parkedTick(dt, people, all = people) {
   const Pk = parkedFor(F)
   if ((Pk.t -= dt) > 0 || !people.length) return
   Pk.t = K.every
-  const clock = trafficClock()
-  const q = Math.min(1, trafficK()), near = K.near, cap = Math.max(4, Math.round(K.perPlayer * q))
+  const clock = trafficClock(), nAnch = Math.max(1, trafficAnchors(people).length)
+  const q = Math.min(1, trafficK()), near = nAnch > 1 ? Math.max(38, Math.round(K.near / Math.pow(nAnch, 0.25))) : K.near, cap = Math.max(4, Math.round(K.perPlayer * q / nAnch))
   let retired = 0
   for (const [slot, o] of [...Pk.live]) {
     const r = o.parkRow
@@ -31520,6 +31656,21 @@ let trafficState = null
 TRAFFIC.far = 95; TRAFFIC.thinkFar = 0.28; TRAFFIC.thinkBudget = 20; TRAFFIC.thinkMs = 2.2; TRAFFIC.holdS = 0.25; TRAFFIC.spawnMin = 38; TRAFFIC.nearR = 145; TRAFFIC.farVis = 108
 TRAFFIC.kinOut = 80; TRAFFIC.kinIn = 62; TRAFFIC.kinMax = 6; TRAFFIC.kinCool = 6; TRAFFIC.fire = 4; TRAFFIC.firePad = 1.2
 const trafficFar = (o, a, people) => o.trafficAmbient && !a.urgent && !a.follow && people.length > 0 && people.every(p => Math.hypot(o.x - p.x, o.z - p.z) > TRAFFIC.far)
+function trafficAnchors(people) {
+  const out = []
+  for (let i = 0; i < people.length; i++) {
+    const c = people[i]
+    let near = false
+    for (let j = 0; j < out.length; j++) if (Math.hypot(out[j].x - c.x, out[j].z - c.z) <= TRAFFIC.radius * 1.35) { near = true; break }
+    if (!near) out.push(c)
+  }
+  return out
+}
+function trafficKinRadii(nAnch) {
+  if (nAnch <= 1) return [TRAFFIC.kinIn, TRAFFIC.kinOut, TRAFFIC.kinMax]
+  const s = 1 / Math.sqrt(nAnch)
+  return [Math.max(28, Math.round(TRAFFIC.kinIn * s)), Math.max(38, Math.round(TRAFFIC.kinOut * s)), TRAFFIC.kinMax * nAnch]
+}
 const trafficScale = () => Math.max(0.1, Math.min(1, GAME.perfScale?.() ?? 1, IS_TOUCH ? 0.4 : 1))
 const trafficK = () => Math.max(0, TRAFFIC.scale ?? 1)
 const trafficRemote = new Map(), trafficViews = new Map()
@@ -32136,10 +32287,21 @@ function trafficSpawn(people, all = people, seedSet = null) {
   if (K <= 0 || objs.length >= OBJ_MAX - 24 || !people.length) return false
   const amb = [...T.cars.values()].filter(o => o.trafficAmbient)
   if (amb.length >= Math.max(1, Math.round(TRAFFIC.cap * K))) return false
-  const p = people[(T.serial++) % people.length], district = trafficDistrict(p)
+  const anchors = trafficAnchors(people), [, kinOut] = trafficKinRadii(anchors.length)
+  let p = people[(T.serial++) % people.length]
+  if (anchors.length > 1 && (T.serial & 1)) {
+    let bestP = null, bestR = Infinity
+    for (const c of people) {
+      const d0 = TRAFFIC.density[trafficDistrict(c)] || 0
+      if (d0 <= 0) continue
+      const n0 = amb.filter(o => Math.hypot(o.x - c.x, o.z - c.z) < TRAFFIC.nearR).length
+      if (n0 / d0 < bestR) { bestR = n0 / d0; bestP = c }
+    }
+    if (bestP) p = bestP
+  }
+  const district = trafficDistrict(p)
   if (district === 'none') return false
-  const anchors = []; for (const c of people) if (anchors.every(a => Math.hypot(a.x - c.x, a.z - c.z) > TRAFFIC.radius * 1.5)) anchors.push(c)
-  const density = Math.max(4, Math.min(Math.round((TRAFFIC.density[district] || 8) * K), Math.max(1, Math.floor(TRAFFIC.cap * K / anchors.length))))
+  const density = Math.max(4, Math.min(Math.round((TRAFFIC.density[district] || 8) * K), Math.max(1, Math.floor(TRAFFIC.cap * K / Math.max(1, anchors.length)))))
   if (amb.filter(o => Math.hypot(o.x - p.x, o.z - p.z) < TRAFFIC.radius + 35).length >= density) return false
   const nearN = amb.filter(o => Math.hypot(o.x - p.x, o.z - p.z) < TRAFFIC.nearR).length
   const seeded = !!seedSet?.has(p.id), minD = seeded ? 16 : TRAFFIC.spawnMin
@@ -32183,7 +32345,7 @@ function trafficSpawn(people, all = people, seedSet = null) {
       if (gap === false) continue
       let id = OBJ_MAX - 1; while (id >= 16 && (objs.some(o => o.id === id) || T.departures.some(v => v.id === id && v.until > trafficClock()))) id--
       if (id < 16) return false
-      const far = people.every(p => Math.hypot(p.x - q.x, p.z - q.z) > TRAFFIC.kinOut)
+      const far = people.every(p => Math.hypot(p.x - q.x, p.z - q.z) > kinOut)
       if (!far) faustEnsure([[q.x, q.z]])
       const o = addObject(k, [q.x, 1, q.z], id, Math.atan2(-e.dx, -e.dz))
       if (!o) return false
@@ -32589,9 +32751,19 @@ function trafficTick(dt, all) {
   if (jumped) T.seedLeft = 8
   for (const id of [...T.playerAt.keys()]) if (!people.some(p => p.id === id)) { T.playerAt.delete(id); T.seedWho.delete(id) }
   const retCap = jumped ? 200 : 8
-  const cars = trafficCarsList; cars.length = 0; for (const o of T.cars.values()) cars.push(o)
-  const nCars = cars.length, rr = nCars ? (T.rr || 0) % nCars : 0
-  let rrNext = -1
+  const anchors = trafficAnchors(people), nAnch = Math.max(1, anchors.length), [kinIn, kinOut, kinMax] = trafficKinRadii(nAnch)
+  const KNow = trafficK(), fairCap = Math.ceil(TRAFFIC.cap * KNow / nAnch) + 4, anchorCounts = nAnch > 1 ? new Int32Array(nAnch) : null
+  const cars = trafficCarsList; cars.length = 0
+  for (const o of T.cars.values()) {
+    cars.push(o)
+    if (anchorCounts && o.trafficAmbient) {
+      let bi = 0, bd = Infinity
+      for (let ai = 0; ai < nAnch; ai++) { const d = Math.hypot(o.x - anchors[ai].x, o.z - anchors[ai].z); if (d < bd) { bd = d; bi = ai } }
+      anchorCounts[bi]++
+    }
+  }
+  const nCars = cars.length, rr = nCars ? (T.rr || 0) % nCars : 0, trimPool = nAnch > 1 && nCars >= Math.round(TRAFFIC.cap * KNow * 0.82)
+  let rrNext = -1, trimN = 0
   const tl0 = performance.now()
   for (let ci = 0; ci < nCars; ci++) {
     const o = cars[(rr + ci) % nCars]
@@ -32607,8 +32779,8 @@ function trafficTick(dt, all) {
         if (o.jackHold && o.kin) kinOff(o)
         let dMin = Infinity; for (const p of people) dMin = Math.min(dMin, Math.hypot(o.x - p.x, o.z - p.z))
         if (!people.length) dMin = 0
-        if (o.kin) { if (dMin < TRAFFIC.kinIn || trafficKinHold(o, a) || movers.some(p => Math.hypot(p.x - o.x, p.z - o.z) < 20 + speedOf(p) * 0.6)) kinOff(o) }
-        else if (dMin > TRAFFIC.kinOut && !a.path && !trafficKinHold(o, a) && Math.abs(trafficLaneLat(a.edge, o.x, o.z)) < 2 && clock - (a.kAt ?? -1e9) > TRAFFIC.kinCool) kinNew.push([o, a, dMin])
+        if (o.kin) { if (dMin < kinIn || trafficKinHold(o, a) || movers.some(p => Math.hypot(p.x - o.x, p.z - o.z) < 20 + speedOf(p) * 0.6)) kinOff(o) }
+        else if (dMin > kinOut && !a.path && !trafficKinHold(o, a) && Math.abs(trafficLaneLat(a.edge, o.x, o.z)) < 2 && clock - (a.kAt ?? -1e9) > TRAFFIC.kinCool) kinNew.push([o, a, dMin])
         const due = (a.think -= dt) <= 0
         if (due || a.far) {
           const far = o.kin || trafficFar(o, a, people)
@@ -32630,8 +32802,15 @@ function trafficTick(dt, all) {
         }
       }
     }
-    if (retN < retCap && !o.riders?.some(v => v !== undefined) && o.heldBy === undefined && people.length && (people.every(p => Math.hypot(o.x - p.x, o.z - p.z) > TRAFFIC.retire) || (o.traffic?.stuck || 0) > ROUND.stuck) && trafficHidden(o.x, o.z, people) && o.trafficAmbient) {
-      const q0 = performance.now(); retN++; trafficDetach(o, false); dropObject(o); objs.splice(objs.indexOf(o), 1); trafficObjSet.delete(o); T.cars.delete(o.id); T.departures.push({id:o.id,until:clock+12}); T.stats.retired++
+    let overQuota = false, nearAnch = -1
+    if (trimPool && trimN < 3 && o.trafficAmbient && o.kin) {
+      let bd = Infinity
+      for (let ai = 0; ai < nAnch; ai++) { const d = Math.hypot(o.x - anchors[ai].x, o.z - anchors[ai].z); if (d < bd) { bd = d; nearAnch = ai } }
+      if (nearAnch >= 0 && anchorCounts[nearAnch] > fairCap && bd > TRAFFIC.nearR + 15) overQuota = true
+    }
+    if (retN < retCap && !o.riders?.some(v => v !== undefined) && o.heldBy === undefined && people.length && (overQuota || people.every(p => Math.hypot(o.x - p.x, o.z - p.z) > TRAFFIC.retire) || (o.traffic?.stuck || 0) > ROUND.stuck) && trafficHidden(o.x, o.z, people) && o.trafficAmbient) {
+      const q0 = performance.now(); retN++; if (overQuota) { trimN++; anchorCounts[nearAnch]-- }
+      trafficDetach(o, false); dropObject(o); objs.splice(objs.indexOf(o), 1); trafficObjSet.delete(o); T.cars.delete(o.id); T.departures.push({id:o.id,until:clock+12}); T.stats.retired++
       for (const sent of objSent.values()) sent.delete(o.id)
       retMs += performance.now() - q0
     }
@@ -32641,18 +32820,33 @@ function trafficTick(dt, all) {
   trafficGrid = null
   T.rr = rrNext >= 0 ? rrNext : rr
   kinNew.sort((p, q) => q[2] - p[2])
-  for (let ki = 0; ki < kinNew.length && ki < TRAFFIC.kinMax; ki++) { const [o, a] = kinNew[ki]; if (trafficObjSet.has(o) && o.traffic === a && !o.kin) kinOn(o, a) }
+  for (let ki = 0; ki < kinNew.length && ki < kinMax; ki++) { const [o, a] = kinNew[ki]; if (trafficObjSet.has(o) && o.traffic === a && !o.kin) kinOn(o, a) }
   { const t0 = performance.now(); trafficHwTick(T, dt, people, clock); background.simAdd('traffic highway', performance.now() - t0) }
   { let w = 0; for (let i = 0; i < T.departures.length; i++) if (T.departures[i].until > clock) T.departures[w++] = T.departures[i]; T.departures.length = w }
+  if (T.cellFrame !== last) { T.cellFrame = last; T.cellsLeft = TRAFFIC_CELLS_FRAME; T.cellMs = 0 }
   const warm = people.map(p => FAUSTLAND_API.cellAt(p.x,p.z).join(':')).join('|')
   if (warm !== T.warm) {
     const t0 = performance.now()
-    for (const p of people) if (Math.max(Math.abs(p.x), Math.abs(p.z)) <= ARENA + 96) trafficNear(p.x, p.z, 1)
-    T.warm=warm; T.queue=[...faustRange(people.map(p=>[p.x,p.z]),4)].filter(key=>!T.cells.has(key))
-    background.simAdd('traffic cells', performance.now() - t0)
+    for (const p of people) if (Math.max(Math.abs(p.x), Math.abs(p.z)) <= ARENA + 96) {
+      const [ci, cj] = FAUSTLAND_API.cellAt(p.x, p.z)
+      trafficCell(ci, cj)
+      for (let i = ci - 1; i <= ci + 1; i++) for (let j = cj - 1; j <= cj + 1; j++) if (faustState?.chunks?.has(faustKey(i, j))) trafficCell(i, j)
+    }
+    const minSq = k => {
+      const [ci, cj] = k.split(' ').map(Number), cx = ci * 96 - ARENA + 48, cz = cj * 96 - ARENA + 48
+      let d = Infinity
+      for (let i = 0; i < people.length; i++) d = Math.min(d, (cx - people[i].x) ** 2 + (cz - people[i].z) ** 2)
+      return d
+    }
+    T.warm = warm
+    T.queue = [...faustRange(people.map(p => [p.x, p.z]), nAnch > 1 ? 3 : 4)].filter(key => !T.cells.has(key)).sort((a, b) => minSq(a) - minSq(b))
+    const dt0 = performance.now() - t0; T.cellMs = (T.cellMs || 0) + dt0; background.simAdd('traffic cells', dt0)
   }
-  if (T.cellFrame !== last) { T.cellFrame = last; T.cellsLeft = TRAFFIC_CELLS_FRAME }
-  for (let q = 0; q < 4 && T.queue.length && T.cellsLeft > 0; q++) { T.cellsLeft--; const cell = T.queue.shift(); const t0 = performance.now(); trafficCell(...cell.split(' ').map(Number)); background.simAdd('traffic cells', performance.now() - t0) }
+  for (let q = 0; q < 4 && T.queue.length && T.cellsLeft > 0 && (T.cellMs || 0) < 1.6; q++) {
+    T.cellsLeft--; const cell = T.queue.shift(), t0 = performance.now()
+    trafficCell(...cell.split(' ').map(Number))
+    const dt0 = performance.now() - t0; T.cellMs = (T.cellMs || 0) + dt0; background.simAdd('traffic cells', dt0)
+  }
   trafficRingWarm(people)
   if (T.seedLeft > 0 && T.edges.length) {
     const rush = (typeof startingGame !== 'undefined' && startingGame) || landingBusy()
@@ -36359,6 +36553,7 @@ function* warmSceneSteps(name, roots = null) {
   }
   if (pend?.length) yield Promise.all(pend)
   if (!roots && smokeFx?.mesh) smokeFx.ready = true
+  if (typeof FB === 'object' && FB.kit && FB.meshes?.length && (!roots || roots.includes(scene) || roots.includes(FB.kit.root))) FB.warm = name
 }
 const FIRST_DRAW = { layer: 31, frameMs: 3 }
 const firstDrawn = Object.assign(new Set(), { tags: new Map() })
@@ -36573,7 +36768,7 @@ function lookVisibleRoots() {
   const vis = []
   scene.traverseVisible(o => { if (o !== scene && o.material) vis.push(o) })
   const pools = [pickPool, tracerPool, boxPool, orbPool, flamePool, slashPool, whipPool, ringPool, wordPool, struckPool, effectPool, glowPool].flat().filter(o => o?.isObject3D)
-  return [{ name: 'visible', userData: {}, children: vis }, { name: 'fx pools', userData: {}, children: pools }, fxWarmed, faustState?.skyScene, faustState?.skyOccluder, interiorWarmProbe(), dsWarmProbe(), ringWarmProbe(), rigWarmProbe(), ...(periodFleet?.warmRoots || []), ...(boatFleet?.warmRoots || []), ...(weaponKit?.warmRoots || []), chainAssets().warm, ...(mcWarmProbes || []), slBabyWarmProbe || slBabyKit?.pool?.[0]?.o, slKit?.root].filter(Boolean)
+  return [{ name: 'visible', userData: {}, children: vis }, { name: 'fx pools', userData: {}, children: pools }, fxWarmed, faustState?.skyScene, faustState?.skyOccluder, interiorWarmProbe(), dsWarmProbe(), ringWarmProbe(), rigWarmProbe(), ...(periodFleet?.warmRoots || []), ...(boatFleet?.warmRoots || []), ...(weaponKit?.warmRoots || []), chainAssets().warm, ...(mcWarmProbes || []), slBabyWarmProbe || slBabyKit?.pool?.[0]?.o, slKit?.root, typeof railState !== 'undefined' && railState?.view?.group, typeof faustIn !== 'undefined' && faustIn?.root].filter(Boolean)
 }
 function lookRestStart(name) {
   background.run('look-rest:' + name, function* () {
@@ -38264,6 +38459,28 @@ function realBoxes(g) {
   g.setAttribute('realBox', new THREE.BufferAttribute(box, 4)); g.setAttribute('realBoxY', new THREE.BufferAttribute(boxY, 2))
   g.userData.realBoxes = pos; g.userData.realBoxesVersion = pos.version
 }
+function realBoxesKeep(g, lo, hi) {
+  const pos = g?.attributes?.position
+  if (!pos) return
+  if (g.userData.realBoxes === pos) {
+    const by = g.attributes.realBoxY
+    if (by && hi >= lo) {
+      const P = pos.array, Y = by.array, a = Math.max(0, lo), b = Math.min(pos.count - 1, hi)
+      for (let k = a; k <= b; k++) if (P[k * 3 + 1] <= -40) Y[k * 2 + 1] = -1
+      by.addUpdateRange(a * 2, (b - a + 1) * 2); by.needsUpdate = true
+    }
+    g.userData.realBoxesVersion = pos.version
+  }
+  if (g.userData.realTrees === pos) {
+    const rt = g.attributes.realTree
+    if (rt && hi >= lo) {
+      const T = rt.array, a = Math.max(0, lo), b = Math.min(pos.count - 1, hi)
+      for (let k = a; k <= b; k++) T[k * 4 + 3] = 0
+      rt.addUpdateRange(a * 4, (b - a + 1) * 4); rt.needsUpdate = true
+    }
+    g.userData.realTreesVersion = pos.version
+  }
+}
 function* realBoxesSteps(g) {
   const pos = g.attributes.position
   if (!pos || !g.attributes.normal || g.userData.realBoxes === pos && g.userData.realBoxesVersion === pos.version) return
@@ -39187,7 +39404,9 @@ function* realExtraWarm(R, hdrTarget) {
   }
   if (faustState?.materials) {
     addMesh(tri, faustGlowMaterial(faustState), false, false)
+    addMesh(tri, faustGlowMaterial(faustState), true, true)
     addMesh(tri, faustFoliageMaterial(faustState), false, false)
+    addMesh(tri, faustFoliageMaterial(faustState), true, true)
     addMesh(tri, faustSurfaceMaterial(faustState, 'pane'), true, true)
     const pg = tri.clone()
     pg.setAttribute('faustGlow', new THREE.Float32BufferAttribute([-0.5, -0.3, 0], 1))
@@ -39245,7 +39464,7 @@ function* realExtraWarm(R, hdrTarget) {
     const zm = new THREE.Mesh(tri, zg); zm.castShadow = zm.receiveShadow = true; skyGrp.add(zm)
   }
   try {
-    yield* warmSceneSteps('realistic', faustState?.skyScene ? [grp, skyGrp] : [grp])
+    yield* warmSceneSteps('realistic', [grp, interiorWarmProbe(), ...(faustState?.skyScene ? [skyGrp] : [])].filter(Boolean))
   } finally {
     for (const c of grp.children) if (c.isInstancedMesh) c.dispose()
     for (const g of geos) g.dispose()
@@ -40510,7 +40729,7 @@ function buildWorld() {
       if (capJobs.length && s === scene) try { capAfterDraw() } catch (e) { for (const j of [...capJobs]) j.done('capture failed: ' + (e?.message || e)) }
       if (renderer.info.programs.length > programsBefore) {
         const fresh = new Map(renderer.info.programs.slice(programsBefore).map(p => [p, []]))
-        try { if (renderer.properties.has) s.traverse(o => { if (!o.material) return
+        try { if (renderer.properties.has && (!faustLivePlay() || typeof profOn !== 'undefined' && profOn)) s.traverse(o => { if (!o.material) return
           for (const m of Array.isArray(o.material) ? o.material : [o.material]) { const own = renderer.properties.has(m) && fresh.get(renderer.properties.get(m).currentProgram)
             if (own && own.length < 2) own.push((m.name || m.type) + '@' + ([o.name, o.parent?.name, o.parent?.parent?.name].filter(Boolean).join('/') || o.type) + (o.isInstancedMesh ? ' x' + o.count + (o.instanceColor ? ' ic' : '') : '') + ' {' + [m.vertexColors ? 'vc' : '', m.map ? 'map' : '', o.receiveShadow ? 'rs' : '', m.transparent ? 'tr' : '', Object.keys(o.geometry?.attributes || {}).join(',')].filter(Boolean).join(' ') + '}') } }) } catch (e) { failN[31]++ }
         for (const [p, own] of fresh) background.noteProgram((p.name || String(p.cacheKey).split(',')[0] || '?') + (own.length ? ' ' + own.join(' ') : '') + programWhy(p, fresh))
@@ -40765,13 +40984,13 @@ function govPixels(t, f) {
   const sec = fr.filter(r => t1 - r.t <= 1000), timed = sec.filter(r => r.gpuMs != null), fresh = t - P.at > 1000
   const slow = sec.length >= 5 && sec.filter(r => r.ms > 40).length >= sec.length * 0.7
   if (!P.probe && fr.some(r => r.gpuMs != null)) {
-    if (timed.length < 5) return false
+    if (timed.length < 8 || !background.gate.open) return false
     const g = govMean(timed, 'gpuMs'), js = govMean(sec, 'js'), up = k > 0 ? g * (GOV_PIX[k - 1] / govPixD) ** 2 : Infinity
     P.gpu = g >= GOV_PIX_GPU_MS
     P.cut = fresh && P.gpu && k < last ? P.cut || t : 0
-    P.up = fresh && k > 0 && up < GOV_PIX_UP_MS ? P.up || t : 0
-    if (P.cut && t - P.cut >= 3000 && t - P.at >= 3000) { govPixSet(GOV_PIX[k + 1], 'GPU ' + g.toFixed(1) + ' ms, script ' + js.toFixed(1) + ' ms: pixels cut', f.ms); return true }
-    if (P.up && t - P.up >= 3000 && t - P.at >= 3000) { govPixSet(GOV_PIX[k - 1], 'GPU ' + up.toFixed(1) + ' ms expected at x' + GOV_PIX[k - 1] + ', script ' + js.toFixed(1) + ' ms: pixels raised', f.ms); return true }
+    P.up = fresh && k > 0 && up < GOV_PIX_UP_MS * 0.78 ? P.up || t : 0
+    if (P.cut && t - P.cut >= 8000 && t - P.at >= 12000) { govPixSet(GOV_PIX[k + 1], 'GPU ' + g.toFixed(1) + ' ms, script ' + js.toFixed(1) + ' ms: pixels cut', f.ms); return true }
+    if (P.up && t - P.up >= 25000 && t - P.at >= 25000) { govPixSet(GOV_PIX[k - 1], 'GPU ' + up.toFixed(1) + ' ms expected at x' + GOV_PIX[k - 1] + ', script ' + js.toFixed(1) + ' ms: pixels raised', f.ms); return true }
     return false
   }
   const key = activeLook + '/' + settings.quality, R = P.probe
@@ -57317,7 +57536,7 @@ function partsAgent(id) {
   if (!st) return null
   const hit = st.agentById?.get(id)
   if (hit) return hit
-  for (const G of slRideGroups()) for (const ag of G.agents) if (ag.id === id) return ag
+  for (const G of slRideGroups()) if (id >= G.id0 && id < G.id1) for (const ag of G.ensure()) if (ag.id === id) return ag
   return null
 }
 const partsDrawn = new Map()
@@ -59389,8 +59608,8 @@ function hauntSpotInit(p, env) {
   return { env, px: p.x, pz: p.z, foot, inside, near, r0, r1, A0, eye, cands, k: 0, best: null, bs: -Infinity }
 }
 function hauntSpot(p, env, budget = Infinity, S = hauntSpotInit(p, env)) {
-  const { px, pz, foot, inside, near, r0, r1, A0, eye, cands } = S
-  for (let n = 0; S.k < cands.length && n < budget;) {
+  const { px, pz, foot, inside, near, r0, r1, A0, eye, cands } = S, t0 = performance.now()
+  for (let n = 0; S.k < cands.length && n < budget && (!Number.isFinite(budget) || n === 0 || performance.now() - t0 < 1.2);) {
     const q = cands[S.k++]
     const d = Math.hypot(q.x - px, q.z - pz)
     if (d < (q.dock ? 10 : r0) || d > r1 + 4 || hauntBlockedAt(q.x, q.z)) continue
@@ -59751,7 +59970,10 @@ function hauntTick(dt, all) {
   else if (humans.length && hauntWarm(faustState, humans[0])) return
   for (const id of hauntSrch.keys()) if (!humans.some(h => h.id === id)) hauntSrch.delete(id)
   let room = Math.min(HAUNT.cap, BOT_COUNT * 2) - [...hauntCrews.values()].reduce((n, K) => n + K.ids.length + (K.pend || 0), 0)
-  for (const p of humans) {
+  const ht0 = performance.now()
+  for (let hi = 0; hi < humans.length; hi++) {
+    if (hi > 0 && performance.now() - ht0 > 1.8) break
+    const p = humans[(hi + hauntSerial) % humans.length]
     if (room < 2 || [...hauntCrews.values()].some(K => K.owner === p.id)) continue
     if (!hauntNext.has(p.id)) hauntNext.set(p.id, T + HAUNT.first * 1000)
     const seat = seatOf(p)
@@ -61270,7 +61492,7 @@ function slPlan(ci, cj) {
   if (c?.plan) return c.plan
   const memo = slState?.plans, k = faustKey(ci, cj)
   let P = memo?.get(k)
-  if (!P) { P = faustPlan(F.seed, ci, cj, F.S); if (memo) { memo.set(k, P); if (memo.size > 48) memo.delete(memo.keys().next().value) } }
+  if (!P) { P = faustPlan(F.seed, ci, cj, F.S); if (memo) { memo.set(k, P); if (memo.size > 192) memo.delete(memo.keys().next().value) } }
   return P
 }
 const slCentral = (gx, gz) => gx >= -2 && gx <= 1 && gz >= -2 && gz <= 1
@@ -61321,8 +61543,12 @@ function* slCellSteps(ci, cj) {
   const key = ci + ' ' + cj, st = slState, yt = { t: performance.now() }
   let cell = st.cells.get(key)
   if (cell) { cell.used = performance.now(); return cell }
-  const P = slPlan(ci, cj), S = st.S, gx = ci - S / 2, gz = cj - S / 2, X = gx * 96, Z = gz * 96, seed = st.seed
-  const q = 1, rng = genRng(slHash(seed, gx, gz, 26)), q_ = () => q
+  const S = st.S, gx = ci - S / 2, gz = cj - S / 2, X = gx * 96, Z = gz * 96, seed = st.seed
+  for (let i = Math.max(0, ci - 1); i <= Math.min(S - 1, ci + 1); i++) for (let j = Math.max(0, cj - 1); j <= Math.min(S - 1, cj + 1); j++) {
+    slPlan(i, j)
+    if (performance.now() - yt.t > SL_STEP_MS && (yield* slCellPause(st, key, yt))) return st.cells.get(key) || null
+  }
+  const P = slPlan(ci, cj), q = 1, rng = genRng(slHash(seed, gx, gz, 26)), q_ = () => q
   cell = { key, ci, cj, X, Z, agents: [], flocks: [], used: performance.now(), rings: [], dist: P.plaza ? 'plaza' : P.diagonal ? 'diag' : P.district }
   const lots = P.lots, rings = lots.map(l => [slLotRing(l), slLotBody(l), !!l.alley]).filter(([r]) => slRingKeep(P, r))
   const near = slNear(ci, cj)
@@ -62672,7 +62898,8 @@ function slSubCellsIn(x0, z0, x1, z1, out) {
   festCellsIn(x0, z0, x1, z1, out)
   const P = FAUST_RINGS.sub.pitch
   if (Math.max(Math.abs(x0), Math.abs(x1), Math.abs(z0), Math.abs(z1)) < FAUST_RINGS.urban - FAUST_RINGS.jitter - 100) return out
-  { const a = faustUnwarp(slState.seed, x0, z0), b = faustUnwarp(slState.seed, x1, z1); x0 = a[0]; z0 = a[1]; x1 = b[0]; z1 = b[1] }
+  { const a = faustUnwarp(slState.seed, x0, z0), b = faustUnwarp(slState.seed, x1, z1), c = faustUnwarp(slState.seed, x0, z1), d = faustUnwarp(slState.seed, x1, z0)
+    x0 = Math.min(a[0], b[0], c[0], d[0]); x1 = Math.max(a[0], b[0], c[0], d[0]); z0 = Math.min(a[1], b[1], c[1], d[1]); z1 = Math.max(a[1], b[1], c[1], d[1]) }
   for (let bi = Math.floor(x0 / P); bi <= Math.floor(x1 / P); bi++) for (let bj = Math.floor(z0 / P); bj <= Math.floor(z1 / P); bj++) { const c = slSubCell(bi, bj); if (c) out.push(c) }
   return out
 }
@@ -62817,69 +63044,89 @@ function slTransit(cell, P, ci, cj) {
     }
   }
 }
+function slRideLazy(st, carrier, ly, span, id0, id1, make) {
+  let built = null
+  const G = { carrier, ly, span, id0, id1, get agents() { return G.ensure() }, ready: false,
+    ensure() {
+      if (!built) { built = make(); G.ready = true; if (slState === st) for (const ag of built) st.agentById.set(ag.id, ag) }
+      return built
+    } }
+  return G
+}
+function slRideHasMod(st, G) {
+  if (!st.byId.size) return false
+  if (G.ready) return G.ensure().some(ag => st.byId.has(ag.id))
+  for (const id of st.byId.keys()) if (id >= G.id0 && id < G.id1) return G.ensure().some(ag => st.byId.has(ag.id))
+  return false
+}
 function slRideGroups() {
   const st = slState
   if (!st || !LV.faust) return SL_EMPTY
-  const cars = railState?.cars || SL_EMPTY, ships = airFleet || SL_EMPTY, rk = cars.length + ':' + ships.length + ':' + festFloats.length
+  const cars = railState?.cars || SL_EMPTY, ships = airFleet || SL_EMPTY, rk = cars.length + ':' + ships.length + ':' + festFloats.length + ':' + (typeof subState === 'object' && subState?.cars?.length || 0)
   if (st.rides && st.ridesKey === rk) return st.rides
-  if (!cars.length && !ships.length && !festFloats.length) return SL_EMPTY
+  if (!cars.length && !ships.length && !festFloats.length && !(typeof subState === 'object' && subState?.cars?.length)) return SL_EMPTY
   const groups = []
   for (const car of cars) {
     if (!car.carrier) continue
-    const rng = genRng(slHash(st.seed, car.n, 2731)), base = SL_RIDE_ID + car.n * 32, ly = RAIL.car.floor
-    const lbox = [-0.36, -(car.end ? 4.25 : 4.95), 0.36, 4.95], aisle = slLoop([[0, -4.1], [0, 4.1]], STREET.walk[0], 0), agents = []
-    const body = () => rng() * 5 | 0, tint = () => [0.82 + rng() * 0.3, 0.82 + rng() * 0.28, 0.82 + rng() * 0.26]
-    let n = 0
-    if (car.j === 0) agents.push({ id: base + n++, kind: SL_K.idle, body: 1, tint: [0.5, 0.54, 0.64], x: 0, z: -4.9, yaw: Math.PI, clip: 'sit', ph: rng(), rank: 0, venue: 'transit', role: 'motorman', carrier: car.key, ly, lbox })
-    const gxs = car.end ? [-5.42, -4.44, -1.8, -0.9, 0, 0.9, 1.8] : [-5.42, -4.44, -1.8, -0.9, 0, 0.9, 1.8, 4.44, 5.42], seats = []
-    for (const s of [-1, 1]) for (const gx of gxs) seats.push([s * 1.02, -gx, s > 0 ? -Math.PI / 2 : Math.PI / 2])
-    for (let i = seats.length - 1; i > 0; i--) { const j = rng() * (i + 1) | 0; [seats[i], seats[j]] = [seats[j], seats[i]] }
-    const ns = 4 + (rng() * 3 | 0)
-    for (let i = 0; i < ns && i < seats.length; i++) {
-      const [lx, lz, lyw] = seats[i]
-      agents.push({ id: base + n++, kind: SL_K.idle, body: body(), tint: tint(), x: lx, z: lz, yaw: lyw, clip: 'sit', ph: rng(), rank: 0, venue: 'transit', carrier: car.key, ly, lbox })
-    }
-    const stands = [[-0.24, -1.35], [0.24, 0.2], [-0.22, 1.45], ...(car.end ? [] : [[0.22, -4.65]])]
-    const nst = 1 + (rng() * 2 | 0)
-    for (let i = 0; i < nst && i < stands.length; i++) {
-      const [lx, lz] = stands[(i + (car.n & 1)) % stands.length]
-      agents.push({ id: base + n++, kind: SL_K.idle, body: body(), tint: tint(), x: lx, z: lz, yaw: (rng() < 0.5 ? 0 : Math.PI) + (rng() - 0.5) * 0.5,
-        clip: ['idle', 'phone', 'arms_folded', 'talk'][rng() * 4 | 0], ph: rng(), rank: 0, venue: 'transit', carrier: car.key, ly, lbox, home: aisle })
-    }
-    groups.push({ carrier: car.carrier, ly, span: 9, agents })
+    const base = SL_RIDE_ID + car.n * 32, ly = RAIL.car.floor
+    groups.push(slRideLazy(st, car.carrier, ly, 9, base, base + 32, () => {
+      const rng = genRng(slHash(st.seed, car.n, 2731))
+      const lbox = [-0.36, -(car.end ? 4.25 : 4.95), 0.36, 4.95], aisle = slLoop([[0, -4.1], [0, 4.1]], STREET.walk[0], 0), agents = []
+      const body = () => rng() * 5 | 0, tint = () => [0.82 + rng() * 0.3, 0.82 + rng() * 0.28, 0.82 + rng() * 0.26]
+      let n = 0
+      if (car.j === 0) agents.push({ id: base + n++, kind: SL_K.idle, body: 1, tint: [0.5, 0.54, 0.64], x: 0, z: -4.9, yaw: Math.PI, clip: 'sit', ph: rng(), rank: 0, venue: 'transit', role: 'motorman', carrier: car.key, ly, lbox })
+      const gxs = car.end ? [-5.42, -4.44, -1.8, -0.9, 0, 0.9, 1.8] : [-5.42, -4.44, -1.8, -0.9, 0, 0.9, 1.8, 4.44, 5.42], seats = []
+      for (const s of [-1, 1]) for (const gx of gxs) seats.push([s * 1.02, -gx, s > 0 ? -Math.PI / 2 : Math.PI / 2])
+      for (let i = seats.length - 1; i > 0; i--) { const j = rng() * (i + 1) | 0; [seats[i], seats[j]] = [seats[j], seats[i]] }
+      const ns = 4 + (rng() * 3 | 0)
+      for (let i = 0; i < ns && i < seats.length; i++) {
+        const [lx, lz, lyw] = seats[i]
+        agents.push({ id: base + n++, kind: SL_K.idle, body: body(), tint: tint(), x: lx, z: lz, yaw: lyw, clip: 'sit', ph: rng(), rank: 0, venue: 'transit', carrier: car.key, ly, lbox })
+      }
+      const stands = [[-0.24, -1.35], [0.24, 0.2], [-0.22, 1.45], ...(car.end ? [] : [[0.22, -4.65]])]
+      const nst = 1 + (rng() * 2 | 0)
+      for (let i = 0; i < nst && i < stands.length; i++) {
+        const [lx, lz] = stands[(i + (car.n & 1)) % stands.length]
+        agents.push({ id: base + n++, kind: SL_K.idle, body: body(), tint: tint(), x: lx, z: lz, yaw: (rng() < 0.5 ? 0 : Math.PI) + (rng() - 0.5) * 0.5,
+          clip: ['idle', 'phone', 'arms_folded', 'talk'][rng() * 4 | 0], ph: rng(), rank: 0, venue: 'transit', carrier: car.key, ly, lbox, home: aisle })
+      }
+      return agents
+    }))
   }
   ships.forEach((c, si) => {
-    const rng = genRng(slHash(st.seed, si, 2732)), base = SL_RIDE_ID + 0x10000 + si * 64, ly = AIR.deck
-    const lbox = [-5.35, -34.8, 5.35, 18.8], aisleL = slLoop([[-3.45, -33.5], [-3.45, 17.0]], STREET.walk[0], 0), aisleR = slLoop([[3.45, 17.0], [3.45, -30.5]], STREET.walk[0], 0), agents = []
-    const body = () => rng() * 5 | 0, tint = () => [0.82 + rng() * 0.3, 0.82 + rng() * 0.28, 0.82 + rng() * 0.26]
-    let n = 0
-    for (const bay of [[-31.5, -29.1], [-20.8, -18.2, -15.6, -13.0], [-8.8, -6.0, -3.2, -0.5, 1.6], [8.6, 11.1, 13.6, 16.2]]) {
-      const seats = []
-      for (const s of [-1, 1]) for (const lz of bay) seats.push([s * 1.88, lz, s * Math.PI / 2, s < 0 ? aisleL : aisleR])
-      for (let i = seats.length - 1; i > 0; i--) { const j = rng() * (i + 1) | 0; [seats[i], seats[j]] = [seats[j], seats[i]] }
-      const nb = 3 + (rng() * 2 | 0)
-      for (let i = 0; i < nb; i++) {
-        const [lx, lz, lyw, hm] = seats[i]
-        agents.push({ id: base + n++, kind: SL_K.idle, body: body(), tint: tint(), x: lx, z: lz, yaw: lyw, clip: 'sit', ph: rng(), rank: 0, venue: 'transit', carrier: c.id, ly, lbox, home: hm })
+    const base = SL_RIDE_ID + 0x10000 + si * 64, ly = AIR.deck
+    groups.push(slRideLazy(st, c, ly, 54, base, base + 64, () => {
+      const rng = genRng(slHash(st.seed, si, 2732))
+      const lbox = [-5.35, -34.8, 5.35, 18.8], aisleL = slLoop([[-3.45, -33.5], [-3.45, 17.0]], STREET.walk[0], 0), aisleR = slLoop([[3.45, 17.0], [3.45, -30.5]], STREET.walk[0], 0), agents = []
+      const body = () => rng() * 5 | 0, tint = () => [0.82 + rng() * 0.3, 0.82 + rng() * 0.28, 0.82 + rng() * 0.26]
+      let n = 0
+      for (const bay of [[-31.5, -29.1], [-20.8, -18.2, -15.6, -13.0], [-8.8, -6.0, -3.2, -0.5, 1.6], [8.6, 11.1, 13.6, 16.2]]) {
+        const seats = []
+        for (const s of [-1, 1]) for (const lz of bay) seats.push([s * 1.88, lz, s * Math.PI / 2, s < 0 ? aisleL : aisleR])
+        for (let i = seats.length - 1; i > 0; i--) { const j = rng() * (i + 1) | 0; [seats[i], seats[j]] = [seats[j], seats[i]] }
+        const nb = 3 + (rng() * 2 | 0)
+        for (let i = 0; i < nb; i++) {
+          const [lx, lz, lyw, hm] = seats[i]
+          agents.push({ id: base + n++, kind: SL_K.idle, body: body(), tint: tint(), x: lx, z: lz, yaw: lyw, clip: 'sit', ph: rng(), rank: 0, venue: 'transit', carrier: c.id, ly, lbox, home: hm })
+        }
       }
-    }
-    agents.push({ id: base + n++, kind: SL_K.idle, body: body(), tint: tint(), x: 4.55, z: -6.4, yaw: 0, clip: 'talk', ph: rng(), rank: 0, venue: 'transit', carrier: c.id, ly, lbox, home: aisleR })
-    agents.push({ id: base + n++, kind: SL_K.idle, body: body(), tint: tint(), x: 4.55, z: -5.3, yaw: Math.PI, clip: 'talk', ph: rng(), rank: 0, venue: 'transit', carrier: c.id, ly, lbox, home: aisleR })
-    agents.push({ id: base + n++, kind: SL_K.idle, body: body(), tint: tint(), x: -4.55, z: 11.8, yaw: -Math.PI / 2, clip: ['idle', 'arms_folded', 'phone'][rng() * 3 | 0], ph: rng(), rank: 0, venue: 'transit', carrier: c.id, ly, lbox, home: aisleL })
-    agents.push({ id: base + n++, kind: SL_K.idle, body: body(), tint: tint(), x: 4.55, z: 13.8, yaw: Math.PI / 2, clip: ['idle', 'phone', 'arms_folded'][rng() * 3 | 0], ph: rng(), rank: 0, venue: 'transit', carrier: c.id, ly, lbox, home: aisleR })
-    for (const [lx, z0, z1, fy] of [[-3.45, -33.5, 17.0, -Math.PI / 2], [3.45, 17.0, -30.5, Math.PI / 2]]) {
-      const v = 1.18 + rng() * 0.25, stops = new Map([[1, [4.5 + rng() * 5, 1, fy]]])
-      agents.push({ id: base + n++, kind: SL_K.ped, body: body(), tint: tint(), rank: 0, venue: 'transit', carrier: c.id, ly, lbox, route: slLoop([[lx, z0], [lx, z1]], v, 0, stops, -rng() * 2e5) })
-    }
-    const gwBox = [-3.35, -52.8, 3.35, -40.6], gwHome = slLoop([[-3.0, -51.2], [0, -41.0], [3.0, -51.2]], STREET.walk[0], 0)
-    agents.push({ id: base + n++, kind: SL_K.idle, body: 1, tint: [0.5, 0.56, 0.68], x: -2.65, z: -46.2, yaw: -Math.PI / 2 - 0.4, clip: 'arms_folded', ph: rng(), rank: 0, venue: 'transit', role: 'lookout', carrier: c.id, ly, lbox: gwBox, home: gwHome })
-    agents.push({ id: base + n++, kind: SL_K.idle, body: body(), tint: tint(), x: -6.45, z: -25.0, yaw: -Math.PI / 2, clip: ['idle', 'arms_folded', 'phone'][rng() * 3 | 0], ph: rng(), rank: 0, venue: 'transit', carrier: c.id, ly, lbox: [-15.2, -38.8, -6.35, 18.8], home: slLoop([[-7.2, -36.0], [-7.2, 16.0]], STREET.walk[0], 0) })
-    agents.push({ id: base + n++, kind: SL_K.idle, body: body(), tint: tint(), x: 6.45, z: 5.0, yaw: Math.PI / 2, clip: ['idle', 'phone', 'arms_folded'][rng() * 3 | 0], ph: rng(), rank: 0, venue: 'transit', carrier: c.id, ly, lbox: [6.35, -38.8, 15.2, 18.8], home: slLoop([[7.2, -36.0], [7.2, 16.0]], STREET.walk[0], 0) })
-    groups.push({ carrier: c, ly, span: 54, agents })
+      agents.push({ id: base + n++, kind: SL_K.idle, body: body(), tint: tint(), x: 4.55, z: -6.4, yaw: 0, clip: 'talk', ph: rng(), rank: 0, venue: 'transit', carrier: c.id, ly, lbox, home: aisleR })
+      agents.push({ id: base + n++, kind: SL_K.idle, body: body(), tint: tint(), x: 4.55, z: -5.3, yaw: Math.PI, clip: 'talk', ph: rng(), rank: 0, venue: 'transit', carrier: c.id, ly, lbox, home: aisleR })
+      agents.push({ id: base + n++, kind: SL_K.idle, body: body(), tint: tint(), x: -4.55, z: 11.8, yaw: -Math.PI / 2, clip: ['idle', 'arms_folded', 'phone'][rng() * 3 | 0], ph: rng(), rank: 0, venue: 'transit', carrier: c.id, ly, lbox, home: aisleL })
+      agents.push({ id: base + n++, kind: SL_K.idle, body: body(), tint: tint(), x: 4.55, z: 13.8, yaw: Math.PI / 2, clip: ['idle', 'phone', 'arms_folded'][rng() * 3 | 0], ph: rng(), rank: 0, venue: 'transit', carrier: c.id, ly, lbox, home: aisleR })
+      for (const [lx, z0, z1, fy] of [[-3.45, -33.5, 17.0, -Math.PI / 2], [3.45, 17.0, -30.5, Math.PI / 2]]) {
+        const v = 1.18 + rng() * 0.25, stops = new Map([[1, [4.5 + rng() * 5, 1, fy]]])
+        agents.push({ id: base + n++, kind: SL_K.ped, body: body(), tint: tint(), rank: 0, venue: 'transit', carrier: c.id, ly, lbox, route: slLoop([[lx, z0], [lx, z1]], v, 0, stops, -rng() * 2e5) })
+      }
+      const gwBox = [-3.35, -52.8, 3.35, -40.6], gwHome = slLoop([[-3.0, -51.2], [0, -41.0], [3.0, -51.2]], STREET.walk[0], 0)
+      agents.push({ id: base + n++, kind: SL_K.idle, body: 1, tint: [0.5, 0.56, 0.68], x: -2.65, z: -46.2, yaw: -Math.PI / 2 - 0.4, clip: 'arms_folded', ph: rng(), rank: 0, venue: 'transit', role: 'lookout', carrier: c.id, ly, lbox: gwBox, home: gwHome })
+      agents.push({ id: base + n++, kind: SL_K.idle, body: body(), tint: tint(), x: -6.45, z: -25.0, yaw: -Math.PI / 2, clip: ['idle', 'arms_folded', 'phone'][rng() * 3 | 0], ph: rng(), rank: 0, venue: 'transit', carrier: c.id, ly, lbox: [-15.2, -38.8, -6.35, 18.8], home: slLoop([[-7.2, -36.0], [-7.2, 16.0]], STREET.walk[0], 0) })
+      agents.push({ id: base + n++, kind: SL_K.idle, body: body(), tint: tint(), x: 6.45, z: 5.0, yaw: Math.PI / 2, clip: ['idle', 'phone', 'arms_folded'][rng() * 3 | 0], ph: rng(), rank: 0, venue: 'transit', carrier: c.id, ly, lbox: [6.35, -38.8, 15.2, 18.8], home: slLoop([[7.2, -36.0], [7.2, 16.0]], STREET.walk[0], 0) })
+      return agents
+    }))
   })
   subwayRideGroups(st, groups)
   festRideGroups(groups)
-  for (const G of groups) for (const ag of G.agents) st.agentById.set(ag.id, ag)
   st.ridesKey = rk
   return st.rides = groups
 }
@@ -64030,9 +64277,9 @@ function slAround(x, z, R, T, fn, skip, warm = false, sink = null) {
     if (Math.abs(pose.x - x) < R && Math.abs(pose.z - z) < R) fn(ag, pose, null)
   }
   if (!sink) for (const G of slRideGroups()) {
-    const P = carrierPose(G.carrier, T)
-    if (Math.abs(P.x - x) > R + G.span && !G.agents.some(ag => st.byId.has(ag.id)) || Math.abs(P.z - z) > R + G.span && !G.agents.some(ag => st.byId.has(ag.id))) continue
-    for (const ag of G.agents) {
+    const P = carrierPose(G.carrier, T), far = Math.abs(P.x - x) > R + G.span || Math.abs(P.z - z) > R + G.span
+    if (far && !slRideHasMod(st, G)) continue
+    for (const ag of G.ensure()) {
       if (skip && skip(ag)) continue
       slPose(ag, T, pose); if (pose.hidden) continue
       if (Math.abs(pose.x - x) < R && Math.abs(pose.z - z) < R) fn(ag, pose, null)
@@ -64276,15 +64523,37 @@ function slNearPlayer(c) {
   for (const h of players.values()) if (!h.bot && Math.abs(h.x - c.x) < SL_WHO_R && Math.abs(h.z - c.z) < SL_WHO_R && Math.hypot(h.x - c.x, h.z - c.z) < SL_WHO_R) return true
   return false
 }
-const slHostGrid = { map: new Map(), want: new Set(), wantX: new Set(), wantZ: new Set(), fast: new Set(), fastX: new Set(), fastZ: new Set(), subs: [], pool: [], n: 0, buckets: [], bn: 0, cells: [], seenCell: new Set() }
+const slHostGrid = { map: new Map(), want: new Set(), wantX: new Set(), wantZ: new Set(), fast: new Set(), fastX: new Set(), fastZ: new Set(), boxes: [], seenLine: new Set(), subs: [], pool: [], n: 0, buckets: [], bn: 0, cells: [], seenCell: new Set() }
+function slHostAddBox(G, x, z, R) {
+  const x0 = x - R, z0 = z - R, x1 = x + R, z1 = z + R, B = G.boxes
+  for (let i = 0; i < B.length; i++) {
+    const b = B[i]
+    if (x0 <= b[2] + 160 && x1 >= b[0] - 160 && z0 <= b[3] + 160 && z1 >= b[1] - 160) {
+      if (x0 < b[0]) b[0] = x0; if (z0 < b[1]) b[1] = z0
+      if (x1 > b[2]) b[2] = x1; if (z1 > b[3]) b[3] = z1
+      return
+    }
+  }
+  B.push([x0, z0, x1, z1])
+}
+function slHostInBoxes(G, x0, z0, x1, z1, pad = 0) {
+  const B = G.boxes
+  if (!B.length) return true
+  for (let i = 0; i < B.length; i++) {
+    const b = B[i]
+    if (x1 >= b[0] - pad && x0 <= b[2] + pad && z1 >= b[1] - pad && z0 <= b[3] + pad) return true
+  }
+  return false
+}
 function slHostMarkTiles(G, x, z, R, fastOnly = false) {
+  slHostAddBox(G, x, z, R)
   const bx0 = Math.floor((x - R) / 8), bx1 = Math.floor((x + R) / 8), bz0 = Math.floor((z - R) / 8), bz1 = Math.floor((z + R) / 8)
   const wx = fastOnly ? G.fastX : G.wantX, wz = fastOnly ? G.fastZ : G.wantZ, w = fastOnly ? G.fast : G.want
   for (let bx = bx0; bx <= bx1; bx++) { wx.add(bx); for (let bz = bz0; bz <= bz1; bz++) { wz.add(bz); w.add((bx + 8192) * 16384 + (bz + 8192)) } }
 }
 function slHostBoxWanted(G, b, fastOnly = false) {
   const wx = fastOnly ? G.fastX : G.wantX, w = fastOnly ? G.fast : G.want
-  if (!w.size) return false
+  if (!w.size || !slHostInBoxes(G, b[0], b[1], b[2], b[3], 1)) return false
   const bx0 = Math.floor((b[0] - 0.5) / 8), bx1 = Math.floor((b[2] + 0.5) / 8), bz0 = Math.floor((b[1] - 0.5) / 8), bz1 = Math.floor((b[3] + 0.5) / 8)
   let anyX = false
   for (let bx = bx0; bx <= bx1; bx++) if (wx.has(bx)) { anyX = true; break }
@@ -64326,8 +64595,10 @@ function slHostGridBuild(st, T, nowMs, uMinX, uMinZ, uMaxX, uMaxZ, warmKeys, ful
     const c = slCell(i, j)
     if (!G.seenCell.has(c)) { G.seenCell.add(c); G.cells.push(c, wasWarm) }
   }
-  G.subs.length = 0; const subs = slSubCellsIn(uMinX - 25, uMinZ - 25, uMaxX + 25, uMaxZ + 25, G.subs)
-  for (let si = 0; si < subs.length; si++) { const c = subs[si]; if (!G.seenCell.has(c)) { G.seenCell.add(c); G.cells.push(c, true) } }
+  G.subs.length = 0
+  if (G.boxes.length) for (let bi = 0; bi < G.boxes.length; bi++) { const B = G.boxes[bi]; slSubCellsIn(B[0] - 25, B[1] - 25, B[2] + 25, B[3] + 25, G.subs) }
+  else slSubCellsIn(uMinX - 25, uMinZ - 25, uMaxX + 25, uMaxZ + 25, G.subs)
+  for (let si = 0; si < G.subs.length; si++) { const c = G.subs[si]; if (!G.seenCell.has(c)) { G.seenCell.add(c); G.cells.push(c, true) } }
   for (let ci = 0; ci < G.cells.length; ci += 2) {
     const cell = G.cells[ci], warmOk = G.cells[ci + 1], isSub = !!cell.sub, ags = cell.agents
     if (cell.fest && festHostCell(cell, G, st, T, warmOk, isSub, uMinX, uMinZ, uMaxX, uMaxZ)) continue
@@ -64343,12 +64614,27 @@ function slHostGridBuild(st, T, nowMs, uMinX, uMinZ, uMaxX, uMaxZ, warmKeys, ful
       slHostGridAdd(G, st, ag, T, warmOk, isSub && ag.kind === SL_K.cyclist)
     }
   }
-  const cx = (uMinX + uMaxX) / 2, cz = (uMinZ + uMaxZ) / 2, cr = Math.max(uMaxX - cx, uMaxZ - cz)
-  const lines = slLinesNear(cx, cz, cr)
+  const lines = []; G.seenLine.clear()
+  if (G.boxes.length) {
+    for (let bi = 0; bi < G.boxes.length; bi++) {
+      const B = G.boxes[bi], bx = (B[0] + B[2]) * 0.5, bz = (B[1] + B[3]) * 0.5, br = Math.max(B[2] - bx, B[3] - bz)
+      const sub = slLinesNear(bx, bz, br)
+      for (let si = 0; si < sub.length; si++) { const L = sub[si]; if (!G.seenLine.has(L)) { G.seenLine.add(L); lines.push(L) } }
+    }
+  } else {
+    const cx = (uMinX + uMaxX) / 2, cz = (uMinZ + uMaxZ) / 2, cr = Math.max(uMaxX - cx, uMaxZ - cz)
+    for (const L of slLinesNear(cx, cz, cr)) lines.push(L)
+  }
   for (let li = 0; li < lines.length; li++) {
-    const L = lines[li], riders = L.riders, laneCoord = L.axis === 'x' ? L.c + L.laneOff * L.dir : L.c - L.laneOff * L.dir, wX = L.axis === 'x' ? G.wantZ : G.wantX, fX = L.axis === 'x' ? G.fastZ : G.fastX
+    const L = lines[li], riders = L.riders, xAxis = L.axis === 'x', laneCoord = xAxis ? L.c + L.laneOff * L.dir : L.c - L.laneOff * L.dir, wX = xAxis ? G.wantZ : G.wantX, fX = xAxis ? G.fastZ : G.fastX
+    const lLo = Math.min(L.from, L.to), lHi = Math.max(L.from, L.to)
+    let boxHit = !G.boxes.length
+    for (let bi = 0; !boxHit && bi < G.boxes.length; bi++) {
+      const B = G.boxes[bi], p0 = xAxis ? B[1] : B[0], p1 = xAxis ? B[3] : B[2], a0 = xAxis ? B[0] : B[1], a1 = xAxis ? B[2] : B[3]
+      if (laneCoord >= p0 - 23 && laneCoord <= p1 + 23 && lHi >= a0 - 25 && lLo <= a1 + 25) boxHit = true
+    }
     let laneWanted = false
-    for (let tile = Math.floor((laneCoord - 23) / 8); tile <= Math.floor((laneCoord + 23) / 8) && !laneWanted; tile++) laneWanted = wX.has(tile) || fX.has(tile)
+    if (boxHit) for (let tile = Math.floor((laneCoord - 23) / 8); tile <= Math.floor((laneCoord + 23) / 8) && !laneWanted; tile++) laneWanted = wX.has(tile) || fX.has(tile)
     for (let ri = 0; ri < riders.length; ri++) {
       const ag = riders[ri]
       if (!laneWanted && !st.byId.has(ag.id)) continue
@@ -64367,10 +64653,10 @@ function slHostGridBuild(st, T, nowMs, uMinX, uMinZ, uMaxX, uMaxZ, warmKeys, ful
   }
   const rgs = slRideGroups()
   for (let gi = 0; gi < rgs.length; gi++) {
-    const Rg = rgs[gi], P = carrierPose(Rg.carrier, T)
-    const mod = Rg.agents.some(ag => st.byId.has(ag.id))
-    if (!mod && (P.x < uMinX - Rg.span || P.x > uMaxX + Rg.span || P.z < uMinZ - Rg.span || P.z > uMaxZ + Rg.span)) continue
-    for (let ai = 0; ai < Rg.agents.length; ai++) slHostGridAdd(G, st, Rg.agents[ai], T, true, false)
+    const Rg = rgs[gi], P = carrierPose(Rg.carrier, T), out = P.x < uMinX - Rg.span || P.x > uMaxX + Rg.span || P.z < uMinZ - Rg.span || P.z > uMaxZ + Rg.span
+    if (out && !slRideHasMod(st, Rg)) continue
+    const ags = Rg.ensure()
+    for (let ai = 0; ai < ags.length; ai++) slHostGridAdd(G, st, ags[ai], T, true, false)
   }
   for (const r of st.exits.values()) slHostGridAdd(G, st, r.ag, T, true, false)
   return G
@@ -64446,12 +64732,13 @@ function slHostTick() {
   const S = st.S, A0 = S * 48, pad = 25, nowMs = performance.now()
   const warmKeys = slHostWarmKeys, fullKeys = slHostFullKeys; warmKeys.clear(); fullKeys.clear()
   slHostGrid.want.clear(); slHostGrid.wantX.clear(); slHostGrid.wantZ.clear()
-  slHostGrid.fast.clear(); slHostGrid.fastX.clear(); slHostGrid.fastZ.clear()
+  slHostGrid.fast.clear(); slHostGrid.fastX.clear(); slHostGrid.fastZ.clear(); slHostGrid.boxes.length = 0
   for (let oi = 0; oi < objs.length; oi++) {
     const o = objs[oi]
     if (!o.V || !o.body) continue
+    const manned = o.riders?.some(r => r !== undefined)
     let nearWho = false
-    for (let wi = 0; wi < near.length; wi++) if (Math.abs(near[wi].x - o.x) < 120 && Math.abs(near[wi].z - o.z) < 120) { nearWho = true; break }
+    for (let wi = 0; wi < near.length; wi++) if ((!near[wi].bot || manned) && Math.abs(near[wi].x - o.x) < 120 && Math.abs(near[wi].z - o.z) < 120) { nearWho = true; break }
     if (!nearWho) continue
     const prevC = o._slAt, dtC = prevC && T > prevC[2] && T - prevC[2] < 350 ? (T - prevC[2]) / 1000 : 0
     o._slAt = [o.x, o.z, T]
@@ -64694,25 +64981,41 @@ function slRoadList(warm = false) {
   st.roadJob = null; st[key] = { T, list: job.list }
   return job.list
 }
+function slWarmNear(X, Z, R = 420) {
+  if (slVw.ok && Math.hypot(slVw.x - X, slVw.z - Z) < R) return true
+  if (typeof predicted === 'object' && predicted && Math.hypot(predicted.x - X, predicted.z - Z) < R) return true
+  if (camera && Math.hypot(camera.position.x - X, camera.position.z - Z) < R) return true
+  for (const c of players.values()) if ((!c.bot || !(c.dead > 0)) && Math.hypot(c.x - X, c.z - Z) < R) return true
+  return false
+}
 function slWarmStep() {
-  const st = slState, q = st?.warmQ
-  if (!q?.size || st.warmJob) return
+  const st = slState
+  if (!st || (!st.warmQ?.size && !st.fbWarmQ?.size) || st.warmJob) return
   st.warmJob = true
   background.run('sl-warm', function* () {
-    while (slState === st && st.warmQ?.size) {
-      if (performance.now() - (st.warmAt || 0) < 4) { yield 'frame'; continue }
+    while (slState === st && (st.warmQ?.size || st.fbWarmQ?.size)) {
+      if (st.fbWarmQ?.size && typeof slKit === 'object' && slKit && FB.kit === slKit) {
+        const fc = st.fbWarmQ.values().next().value
+        st.fbWarmQ.delete(fc)
+        if (fc.unit) festFbUnit(fc, slKit)
+        else if (typeof fc.key === 'string' && fc.key.startsWith('fest s ')) festFbStatic(fc, slKit)
+        yield
+      }
+      if (!st.warmQ?.size) { st.warmUrgent = false; break }
       let k, i, j, best = Infinity
       for (const [kq, v] of st.warmQ) { const d = slVw.ok ? slCellGap((v[0] - st.S / 2) * 96 + 48, (v[1] - st.S / 2) * 96 + 48, slVw.x, slVw.z) : 0; if (k === undefined || d < best) { k = kq; i = v[0]; j = v[1]; best = d } }
       if (k === undefined) break
+      st.warmUrgent = best <= STREET.draw.ped + 64
+      if (!st.warmUrgent && performance.now() - (st.warmAt || 0) < 3) { yield 'frame'; continue }
       st.warmQ.delete(k)
       if (st.cells.has(k)) continue
       const X = (i - st.S / 2) * 96 + 48, Z = (j - st.S / 2) * 96 + 48
-      let near = false
-      for (const c of players.values()) if ((!c.bot || !(c.dead > 0)) && Math.hypot(c.x - X, c.z - Z) < 340) { near = true; break }
-      if (!near) continue
-      yield* slCellSteps(i, j); st.warmAt = performance.now(); yield 'frame'
+      if (!slWarmNear(X, Z, 420)) continue
+      yield* slCellSteps(i, j); st.warmAt = performance.now()
+      yield st.warmUrgent ? undefined : 'frame'
     }
-  }, { valid: () => slState === st }).catch(() => {}).finally(() => { if (st) st.warmJob = false })
+    st.warmUrgent = false
+  }, { priority: () => st.warmUrgent ? 1.35 : 0.65, cap: () => st.warmUrgent ? 3.5 : 1.8, stream: true, valid: () => slState === st }).catch(() => {}).finally(() => { if (st) { st.warmJob = false; st.warmUrgent = false; if (st.warmQ?.size || st.fbWarmQ?.size) slWarmStep() } })
 }
 const SL_ROAD_CELL = 32
 const slRoadGrids = new WeakMap(), slObsWarmOut = []
@@ -66434,8 +66737,15 @@ function slFrame(t, dt, obl) {
   let people = 0
   const cellsNear = slCellsNear; cellsNear.length = 0
   const frMark = st.frame
-  const cellT0 = performance.now()
+  const cellT0 = performance.now(), slPaced = faustLivePlay()
   let builtCells = 0
+  if ((st.frame & 7) === 0) {
+    const mw = m + 1
+    for (let i = Math.max(0, ci0 - mw); i <= Math.min(st.S - 1, ci0 + mw); i++) for (let j = Math.max(0, cj0 - mw); j <= Math.min(st.S - 1, cj0 + mw); j++) {
+      const k = i + ' ' + j
+      if (!st.cells.has(k) && near((i - st.S / 2) * 96 + 48, (j - st.S / 2) * 96 + 48, D.ped + 190)) (st.warmQ ||= new Map()).set(k, [i, j])
+    }
+  }
   for (let i = Math.max(0, ci0 - m); i <= Math.min(st.S - 1, ci0 + m); i++) for (let j = Math.max(0, cj0 - m); j <= Math.min(st.S - 1, cj0 + m); j++) {
     const X = (i - st.S / 2) * 96 + 48, Z = (j - st.S / 2) * 96 + 48, cGy = faustCityY(st.seed, X, Z, st.S)
     if (!near(X, Z, D.ped + 85)) continue
@@ -66444,12 +66754,19 @@ function slFrame(t, dt, obl) {
       continue
     }
     const key = i + ' ' + j
-    if (!st.cells.has(key) && (builtCells > 0 && performance.now() - cellT0 > 2.2 || slCellGap(X, Z, cx, cz) > D.ped + SL_CELL_PAD && !slPlan(i, j).chan)) { (st.warmQ ||= new Map()).set(key, [i, j]); continue }
+    if (!st.cells.has(key)) {
+      const gap = slCellGap(X, Z, cx, cz)
+      if (slPaced || builtCells > 0 && performance.now() - cellT0 > 2.2 || gap > D.ped + SL_CELL_PAD && !slPlan(i, j).chan) {
+        (st.warmQ ||= new Map()).set(key, [i, j])
+        if (gap <= D.ped + SL_CELL_PAD) st.warmUrgent = true
+        continue
+      }
+    }
     const wasCached = st.cells.has(key), c = slCell(i, j)
     if (!wasCached) builtCells++
     c._nearF = frMark; cellsNear.push(c)
   }
-  if (st.warmQ?.size) slWarmStep()
+  if (st.warmQ?.size || st.fbWarmQ?.size) slWarmStep()
   slSubNear.length = 0
   for (const c of slSubCellsIn(cx - D.ped - 10, cz - D.ped - 10, cx + D.ped + 10, cz + D.ped + 10, slSubNear)) if (seen(c.X + 75, 10, c.Z + 75, 130)) { c._nearF = frMark; cellsNear.push(c) }
   if (st.byId.size || slHold.size) {
@@ -66628,8 +66945,8 @@ function slFrame(t, dt, obl) {
   people += festFormDraw(kit, cx, cy, cz, T)
   for (const G of slRideGroups()) {
     const P = G.carrier.pose(T)
-    if (Math.hypot(P.x - cx, P.y + G.ly - cy, P.z - cz) > D.ped + G.span && !G.agents.some(ag => st.byId.has(ag.id))) continue
-    for (const ag of G.agents) {
+    if (Math.hypot(P.x - cx, P.y + G.ly - cy, P.z - cz) > D.ped + G.span && !slRideHasMod(st, G)) continue
+    for (const ag of G.ensure()) {
       const e = slAvoidPose(ag, T), p = e.p, py = p.y || 0, d = Math.hypot(p.x - cx, py - cy, p.z - cz)
       if ((p.rec?.kind === 2 || p.rec?.kind === 15) && T - p.rec.t > STREET.backS * 1000 - 8000 && !slHold.has(ag.id) && slHoldEval(ag, T, true)) slHoldSet(ag.id, { key: p.rec.key, ekey: null, ag, at: T, amb: true })
       slLieNote(ag, p, cx, cz, T)
@@ -67238,7 +67555,7 @@ function dsPostsLook(recs, g) {
     }
   }
   if (hi < 0) return
-  pos.addUpdateRange(lo * 3, (hi - lo + 1) * 3); pos.needsUpdate = true
+  pos.addUpdateRange(lo * 3, (hi - lo + 1) * 3); pos.needsUpdate = true; realBoxesKeep(g, lo, hi)
 }
 function dsLampOut(rec) {
   const F = faustState, c = F.chunks.get(faustKey(rec.p.ci, rec.p.cj))
@@ -69423,7 +69740,7 @@ function dsFencesLook(c, mesh) {
     lo = Math.min(lo, v[0]); hi = Math.max(hi, v[1] - 1)
   }
   if (hi < 0) return
-  pos.addUpdateRange(lo * 3, (hi - lo + 1) * 3); pos.needsUpdate = true
+  pos.addUpdateRange(lo * 3, (hi - lo + 1) * 3); pos.needsUpdate = true; realBoxesKeep(g, lo, hi)
 }
 function dsPropRecord(key) {
   const F = faustState, local = key - DS_PROP * 4294967296, chunk = Math.floor(local / 1024), i = local % 1024
@@ -69447,7 +69764,7 @@ function dsPropsLook(c, g) {
     lo = Math.min(lo, v[0]); hi = Math.max(hi, v[1] - 1)
   }
   if (hi < 0) return
-  pos.addUpdateRange(lo * 3, (hi - lo + 1) * 3); pos.needsUpdate = true
+  pos.addUpdateRange(lo * 3, (hi - lo + 1) * 3); pos.needsUpdate = true; realBoxesKeep(g, lo, hi)
 }
 function dsPropApply(rec) {
   const F = faustState, c = F.chunks.get(faustKey(rec.p.ci, rec.p.cj)), mesh = c?.visual?.children.find(m => m.isMesh && m.material === F.materials?.stone)
@@ -70054,7 +70371,7 @@ function dsFeatsLook(c, g) {
     lo = Math.min(lo, v[0]); hi = Math.max(hi, v[1] - 1)
   }
   if (hi < 0) return
-  pos.addUpdateRange(lo * 3, (hi - lo + 1) * 3); pos.needsUpdate = true
+  pos.addUpdateRange(lo * 3, (hi - lo + 1) * 3); pos.needsUpdate = true; realBoxesKeep(g, lo, hi)
 }
 function dsFeatApply(rec) {
   if (isHost && rec.p.f.k === 'tree') dsTreeQ.push(rec)
@@ -71801,27 +72118,29 @@ const FEST_DESIGNS = ['sound', 'carnival', 'cabaret', 'canopy']
 function festRideGroups(groups) {
   const st = slState, F = FEST.float
   for (const fl of festFloats) {
-    const rng = genRng(slHash(st.seed, fl.p, fl.k, 0x666c)), base = FEST.id + 0x38000 + fl.p * 1024 + fl.k * 32, agents = []
-    const put = (x, z, ly, clip, hold, more) => agents.push(festAgent({ id: base + agents.length, kind: SL_K.idle, body: festPrideBody(rng), tint: [1, 1, 1], x, z, yaw: rng() * 6.283, clip, ph: rng(), carrier: fl.id, ly, lbox: [-1.5, -5.0, 1.5, 4.0], ...more }, rng, hold, fl.theme))
-    const d = F.deck
-    if (fl.design === 0) {
-      put(0, 3.2, d, 'talk', null, { yaw: 0, role: 'dj', lbox: [-1, 2.6, 1, 3.8] })
-      for (const sx of [-1, 1]) put(sx * 0.9, -0.6, d + 0.62, 'patron_cheer', null, { lbox: [sx * 0.9 - 0.3, -0.9, sx * 0.9 + 0.3, -0.3] })
-      for (const [x, z] of [[-0.9, 1.3], [0.9, 1.4], [0, -2.6], [-0.8, -3.6], [0.8, -3.7]]) put(x, z, d, 'patron_cheer', rng() < 0.4 ? 'flag' : 'pom')
-    } else if (fl.design === 1) {
-      for (const [x, z, ly] of [[-1.1, 2.8, d], [1.1, 2.6, d], [-1.1, 0.2, d], [1.1, 0.3, d], [-0.6, -1.2, d + 0.7], [0.6, -1.3, d + 0.7], [0, -2.2, d + 1.4]]) put(x, z, ly, 'patron_cheer', rng() < 0.5 ? 'flag' : 'pom', { lbox: [x - 0.3, z - 0.3, x + 0.3, z + 0.3] })
-    } else if (fl.design === 2) {
-      for (let i = 0; i < 4; i++) {
-        const v = 0.7 + rng() * 0.2, pts = [[0, 3.4], [0, -2.4]]
-        agents.push(festAgent({ id: base + agents.length, kind: SL_K.ped, body: [3, 0, 3, 2][i], tint: [1, 1, 1], route: slLoop(i & 1 ? pts : pts.slice().reverse(), v, 0, new Map([[0, [2 + rng() * 2, 1, i & 1 ? 0 : Math.PI]]]), -rng() * 9e4), carrier: fl.id, ly: d + 0.42, lbox: [-0.4, -2.6, 0.4, 3.6], plume: true }, rng, null))
+    const base = FEST.id + 0x38000 + fl.p * 1024 + fl.k * 32, d = F.deck
+    groups.push(slRideLazy(st, fl.carrier, d, F.span, base, base + 32, () => {
+      const rng = genRng(slHash(st.seed, fl.p, fl.k, 0x666c)), agents = []
+      const put = (x, z, ly, clip, hold, more) => agents.push(festAgent({ id: base + agents.length, kind: SL_K.idle, body: festPrideBody(rng), tint: [1, 1, 1], x, z, yaw: rng() * 6.283, clip, ph: rng(), carrier: fl.id, ly, lbox: [-1.5, -5.0, 1.5, 4.0], ...more }, rng, hold, fl.theme))
+      if (fl.design === 0) {
+        put(0, 3.2, d, 'talk', null, { yaw: 0, role: 'dj', lbox: [-1, 2.6, 1, 3.8] })
+        for (const sx of [-1, 1]) put(sx * 0.9, -0.6, d + 0.62, 'patron_cheer', null, { lbox: [sx * 0.9 - 0.3, -0.9, sx * 0.9 + 0.3, -0.3] })
+        for (const [x, z] of [[-0.9, 1.3], [0.9, 1.4], [0, -2.6], [-0.8, -3.6], [0.8, -3.7]]) put(x, z, d, 'patron_cheer', rng() < 0.4 ? 'flag' : 'pom')
+      } else if (fl.design === 1) {
+        for (const [x, z, ly] of [[-1.1, 2.8, d], [1.1, 2.6, d], [-1.1, 0.2, d], [1.1, 0.3, d], [-0.6, -1.2, d + 0.7], [0.6, -1.3, d + 0.7], [0, -2.2, d + 1.4]]) put(x, z, ly, 'patron_cheer', rng() < 0.5 ? 'flag' : 'pom', { lbox: [x - 0.3, z - 0.3, x + 0.3, z + 0.3] })
+      } else if (fl.design === 2) {
+        for (let i = 0; i < 4; i++) {
+          const v = 0.7 + rng() * 0.2, pts = [[0, 3.4], [0, -2.4]]
+          agents.push(festAgent({ id: base + agents.length, kind: SL_K.ped, body: [3, 0, 3, 2][i], tint: [1, 1, 1], route: slLoop(i & 1 ? pts : pts.slice().reverse(), v, 0, new Map([[0, [2 + rng() * 2, 1, i & 1 ? 0 : Math.PI]]]), -rng() * 9e4), carrier: fl.id, ly: d + 0.42, lbox: [-0.4, -2.6, 0.4, 3.6], plume: true }, rng, null))
+        }
+        for (const [x, z] of [[-1.25, 1.5], [1.25, 1.2], [-1.25, -1.5], [1.25, -1.8]]) put(x, z, d, 'patron_cheer', 'pom')
+        put(0, -4.2, d + 0.5, 'idle', null, { yaw: 0, plume: true, lbox: [-0.2, -4.4, 0.2, -4.0] })
+      } else {
+        for (const [x, z] of [[-1.0, 2.7], [1.0, 2.5], [-1.0, 0.4], [1.0, 0.2], [-1.0, -1.9], [1.0, -2.1], [0, -3.6]]) put(x, z, d, rng() < 0.7 ? 'patron_cheer' : 'talk', rng() < 0.6 ? 'flag' : 'sign')
       }
-      for (const [x, z] of [[-1.25, 1.5], [1.25, 1.2], [-1.25, -1.5], [1.25, -1.8]]) put(x, z, d, 'patron_cheer', 'pom')
-      put(0, -4.2, d + 0.5, 'idle', null, { yaw: 0, plume: true, lbox: [-0.2, -4.4, 0.2, -4.0] })
-    } else {
-      for (const [x, z] of [[-1.0, 2.7], [1.0, 2.5], [-1.0, 0.4], [1.0, 0.2], [-1.0, -1.9], [1.0, -2.1], [0, -3.6]]) put(x, z, d, rng() < 0.7 ? 'patron_cheer' : 'talk', rng() < 0.6 ? 'flag' : 'sign')
-    }
-    festLooks({ agents })
-    groups.push({ carrier: fl.carrier, ly: d, span: F.span, agents })
+      festLooks({ agents })
+      return agents
+    }))
   }
   return groups
 }
@@ -72319,7 +72638,7 @@ function festApplyRanges(B) {
     for (let k = r[0]; k < r[1]; k++) pos.array[k * 3 + 1] = -60
     lo = Math.min(lo, r[0]); hi = Math.max(hi, r[1])
   }
-  if (hi >= 0) { pos.clearUpdateRanges?.(); pos.addUpdateRange?.(lo * 3, (hi - lo) * 3); pos.needsUpdate = true }
+  if (hi >= 0) { pos.clearUpdateRanges?.(); pos.addUpdateRange?.(lo * 3, (hi - lo) * 3); pos.needsUpdate = true; realBoxesKeep(B.mesh.geometry, lo, hi - 1) }
 }
 function festPieceJobs(S, plan, cam) {
   const want = []
@@ -72327,8 +72646,8 @@ function festPieceJobs(S, plan, cam) {
   for (const par of plan.parades) if (festEvOn('p', par.i)) festBoxes(par).forEach((b, j) => { const d = Math.max(b[0] - cam.x, cam.x - b[2], b[1] - cam.z, cam.z - b[3], 0); want.push([d + 60, 'p ' + par.i + ' ' + j, par, j]) })
   for (const [d, key] of want) { const B = S.built.get(key); if (B && d > FEST.far) { festDrop(B); S.built.delete(key) } }
   if (S.job) {
-    const t0 = performance.now(); let r
-    do r = S.job.it.next(); while (!r.done && performance.now() - t0 < 3)
+    const t0 = performance.now(), cap = faustLivePlay() ? 1.2 : 3; let r
+    do r = S.job.it.next(); while (!r.done && r.value !== 'frame' && performance.now() - t0 < cap)
     if (!r.done) return
     const U = r.value, mesh = festMesh(U.geo), J = S.job
     mesh.name = 'fest ' + J.key; worldGroup.add(mesh); inkPrepare(mesh)
@@ -72380,8 +72699,9 @@ function festHost() {
     const S = festSt || (festSt = festNew(F))
     if (S.hf !== simFrameN) {
       S.hf = simFrameN
-      const plan = festPlan(F.seed, F.S), p = [...players.values()].find(c => c.body)
-      festCodes(plan); festSolidSync(S, plan)
+      const plan = festPlan(F.seed, F.S), p = [...players.values()].find(c => !c.bot && c.body) || [...players.values()].find(c => c.body), nowMs = performance.now()
+      festCodes(plan)
+      if (nowMs - (S.syncT || 0) >= 150) { S.syncT = nowMs; festSolidSync(S, plan) }
       if (p) festCellJobs(S, plan, p)
     }
     festPush()
@@ -72454,7 +72774,7 @@ function festCellJobs(S, plan, cam) {
     })
     if (best) S.cellJob = festChunkSteps(best[0], best[1])
   }
-  if (S.cellJob) { const t0 = performance.now(); let r; do r = S.cellJob.next(); while (!r.done && performance.now() - t0 < 3); if (r.done) S.cellJob = null; return }
+  if (S.cellJob) { const t0 = performance.now(), cap = faustLivePlay() ? 1.2 : 3; let r; do r = S.cellJob.next(); while (!r.done && r.value !== 'frame' && performance.now() - t0 < cap); if (r.done) S.cellJob = null; return }
   const who = [[cam.x, cam.z], ...(isHost ? [...players.values()].filter(p => p.body).map(p => [p.x, p.z]) : [])], o = festA, K = FEST.pride, T = slNow()
   let best = null, bd = 230
   for (const f of plan.diwali) if (festEvOn('d', f.i)) for (const p of f.pieces) if (!st.cells.has(p.key)) for (const [x, z] of who) { const b = p.box, d = Math.max(b[0] - x, x - b[2], b[1] - z, z - b[3], 0); if (d < bd) { bd = d; best = () => festPieceCell(p) } }
@@ -72773,6 +73093,13 @@ function festKitLoad(kit) {
   if (festKitJob || !FEST_BODY_FILES.length || !kit?.clips) return
   festKitJob = Promise.all(FEST_BODY_FILES.map(([, f]) => rigFetch(f))).then(gs => background.run('fest-kit', (function* () {
     for (let i = 0; i < gs.length; i++) { const b = {}; yield* slSkinnedSteps(gs[i], kit.clips, SL_CLIPS.civ, 300, FEST_BODY_FILES[i][0], b); kit.bodies[FEST_B0 + i] = b; for (const im of b.ims) { im.userData.fest = true; kit.root.add(im) } }
+    yield
+    if (FB.on && festFbInit(kit) && typeof warmSceneSteps === 'function') {
+      const lk = activeLook || 'plain', root = { children: FB.meshes.slice(), name: 'fest block', userData: {} }
+      yield* warmSceneSteps(lk, [root])
+      if (lk === (activeLook || 'plain')) FB.warm = lk
+      if (lookPending?.name && lookPending.name !== lk) yield* warmSceneSteps(lookPending.name, [root])
+    }
   })(), { gpu: true, priority: 2 })).catch(e => modelFail('festival crowd', e))
 }
 let festAcc = null
@@ -73357,10 +73684,20 @@ function festFbGeom(u, T, cx, cy, cz) {
 }
 function festFbCell(c, cx, cy, cz, T, pushers) {
   const st = slState, kit = slKit, sp = !c.unit && typeof c.key === 'string' && c.key.startsWith('fest s ')
-  if (!(c.unit || sp) || !festFbOk(kit)) return false
-  if (FB.f !== st.frame) festFbFrame(T, pushers)
-  if (sp) return festFbStaticCell(c, kit, cx, cy, cz, T, pushers)
+  if (!(c.unit || sp)) return false
+  if (!festFbOk(kit)) {
+    return faustLivePlay() && !!FB.warmJob && Math.hypot(c.X + 75 - cx, c.Z + 75 - cz) > 85
+  }
+  if (FB.f !== st.frame) { festFbFrame(T, pushers); FB.buildMs = 0 }
+  const cold = sp ? !(c._fbs && c._fbs.gen === FB.gen) : !(c._fb && c._fb.gen === FB.gen)
+  if (cold && faustLivePlay() && (FB.buildMs || 0) > 1.5) {
+    ;(st.fbWarmQ ||= new Set()).add(c); slWarmStep()
+    return true
+  }
+  const bt0 = cold ? performance.now() : 0
+  if (sp) { const ok = festFbStaticCell(c, kit, cx, cy, cz, T, pushers); if (cold) FB.buildMs = (FB.buildMs || 0) + (performance.now() - bt0); return ok }
   const u = festFbUnit(c, kit)
+  if (cold) FB.buildMs = (FB.buildMs || 0) + (performance.now() - bt0)
   if (!u) return false
   const was = u.f === st.frame - 1
   festFbGeom(u, T, cx, cy, cz)
@@ -82486,18 +82823,30 @@ const fieldRefresh = (quiet, seq, room) => {
   const e = quiet.get(FIELD_KEYS[seq / FIELD_EVERY % FIELD_KEYS.length])
   return e && e.length <= room ? e : ''
 }
+let snapCacheFrame = -1, snapCache = null
 function sendSnapshot(s, light = false) {
-  const pk = JSON.stringify(s.pk)
+  const pk = light ? '' : JSON.stringify(s.pk)
   if (!light && s.t >= pkRefreshAt) { pkRefreshAt = s.t + PK_REFRESH_MS; pkSent.clear() }
   const tierOf = hz => { const k = tierK(hz); return [k, Math.max(1, Math.round(hz / snapHz(players.size))), Math.max(k, Math.round(hz))] }
   const seqAll = light ? snapSeq : ++snapSeq, tierAll = tierOf(snapRateNow()), tierOwn = tierOf(SNAP_MAX)
-  const seats = JSON.stringify(objs.flatMap(o => o.V ? o.riders.flatMap((p, i) => p === undefined ? [] : [o.id, i, p]) : []))
-  const held = JSON.stringify(objs.flatMap(o => o.heldBy === undefined ? [] : [o.id, o.heldBy]))
-  const cars = trafficCars(), carIds = new Set(cars.map(o => o.id)), live = objLiveRow()
-  const tuned = light ? '' : JSON.stringify(objs.flatMap(o => o.V && o.radio !== RADIO_START ? [o.id, o.radio] : []))
-  const rows = s.P.map(r => ({ id: r[GAME.schema.col.id], json: JSON.stringify(wireRow(r)), state: rowState(r), c: players.get(r[GAME.schema.col.id]) }))
+  if (snapCacheFrame !== simFrameN || snapCache?.P !== s.P) {
+    const cars0 = trafficCars()
+    snapCacheFrame = simFrameN
+    snapCache = {
+      P: s.P,
+      seats: JSON.stringify(objs.flatMap(o => o.V ? o.riders.flatMap((p, i) => p === undefined ? [] : [o.id, i, p]) : [])),
+      held: JSON.stringify(objs.flatMap(o => o.heldBy === undefined ? [] : [o.id, o.heldBy])),
+      cars: cars0,
+      carIds: new Set(cars0.map(o => o.id)),
+      rows: s.P.map(r => ({ id: r[GAME.schema.col.id], json: JSON.stringify(wireRow(r)), state: rowState(r), c: players.get(r[GAME.schema.col.id]) })),
+    }
+  }
+  const { seats, held, cars, carIds, rows } = snapCache
+  let liveAll = null
+  const tunedObjs = light ? null : objs.filter(o => o.V && o.radio !== RADIO_START)
   const head = '{"k":"' + (light ? 'v' : 's') + '","t":' + JSON.stringify(s.t) + ',"P":['
-  const rest = Object.assign({}, s, { k: undefined, t: undefined, P: undefined })
+  const fxList = Array.isArray(s.fx) ? s.fx : null
+  const rest = Object.assign({}, s, { k: undefined, t: undefined, P: undefined, fx: undefined })
   const tails = {}
   const lightTail = light && (r => r === '{}' ? ']}' : '],' + r.slice(1))(JSON.stringify(rest))
   const tail = withPk => light ? lightTail : tails[withPk] || (tails[withPk] = '],' +
@@ -82525,14 +82874,40 @@ function sendSnapshot(s, light = false) {
     }
     const sent = objSent.get(gid) || objSent.set(gid, new Map()).get(gid), ob = []
     const sat = objs.find(o => o.V && o.riders.includes(gid)), at = sat || players.get(gid), far = o => Math.hypot(o.x - at.x, o.z - at.z)
-    const was = trafficSeen.get(gid), carsIn = new Set()
-    if (at) for (const o of cars) { const d = far(o); if (o === sat || d <= SEEN_M || was?.has(o.id) && d <= SEEN_OUT_M) carsIn.add(o.id) }
-    if (was) for (const id of was) if (!carsIn.has(id)) sent.delete(id)
-    trafficSeen.set(gid, carsIn)
-    const traffic = JSON.stringify(at ? cars.filter(o => carsIn.has(o.id)).map(trafficRow) : cars.map(trafficRow))
+    const was = trafficSeen.get(gid), seenSet = new Set(), tfRows = []
+    if (at) {
+      for (let i = 0; i < cars.length; i++) {
+        const o = cars[i], hw = !!o.traffic?.hw, inM = hw ? SEEN_M : 340, outM = hw ? SEEN_OUT_M : 375
+        const keep = o === sat || o.heldBy !== undefined || o.riders?.some(v => v !== undefined) || squadIds.has(o.id)
+        if (keep) { seenSet.add(o.id); tfRows.push(trafficRow(o)); continue }
+        const d = far(o)
+        if (d <= inM || was?.has(o.id) && d <= outM) { seenSet.add(o.id); tfRows.push(trafficRow(o)) }
+      }
+      for (let i = 0; i < objs.length; i++) {
+        const o = objs[i]
+        if (carIds.has(o.id)) continue
+        const keep = o === sat || o.heldBy !== undefined || o.K.plane || o.K.boat || o.storyOf !== undefined || squadIds.has(o.id) || o.riders?.some(v => v !== undefined)
+        if (keep) { seenSet.add(o.id); continue }
+        const d = far(o)
+        if (d <= 440 || was?.has(o.id) && d <= 485) seenSet.add(o.id)
+      }
+    } else for (let i = 0; i < cars.length; i++) tfRows.push(trafficRow(cars[i]))
+    if (was && at) for (const id of was) if (!seenSet.has(id)) sent.delete(id)
+    if (at) trafficSeen.set(gid, seenSet)
+    const traffic = JSON.stringify(tfRows), live = at ? objLiveFor(seenSet) : (liveAll ||= objLiveRow())
+    const tuned = light ? '' : !tunedObjs.length ? '[]' : JSON.stringify(tunedObjs.flatMap(o => !at || seenSet.has(o.id) ? [o.id, o.radio] : []))
+    const cbJson = light ? '' : !chainMarks.length ? '[]' : JSON.stringify(at ? chainMarks.filter(m => m[12] >= 0 ? seenSet.has(m[12]) : Math.hypot(m[2] - at.x, m[4] - at.z) <= 480) : chainMarks)
+    let fxStr = ''
+    if (fxList) {
+      if (!fxList.length) fxStr = light ? '' : ',"fx":[]'
+      else {
+        const myFx = at ? fxList.filter(f => !Array.isArray(f) || f[8] === gid || !Number.isFinite(f[0]) || Math.hypot(f[0] - at.x, f[2] - at.z) <= 550 || f[7] === 0 && Number.isFinite(f[3]) && Math.hypot(f[3] - at.x, f[5] - at.z) <= 550) : fxList
+        fxStr = myFx.length ? ',"fx":' + JSON.stringify(myFx) : light ? '' : ',"fx":[]'
+      }
+    }
     const undo = [], quiet = new Map(), hs0 = holdSent.get(gid), rs0 = restSent.get(gid)
     const oh = ['oh', 'od'].map((key, i) => repeatField(sent, key, i ? seats : held, undo, quiet)).join('')
-    const exact = at ? [...sat ? [sat] : [], ...objs.filter(o => o !== sat && o.body.isActive() && far(o) < 15).sort((a, b) => far(a) - far(b)).slice(0, 6)] : []
+    const exact = at ? [...sat ? [sat] : [], ...objs.filter(o => o !== sat && seenSet.has(o.id) && o.body.isActive() && far(o) < 15).sort((a, b) => far(a) - far(b)).slice(0, 6)] : []
     const ov = exact.length ? ',"ov":' + JSON.stringify(exact.map(o => [o.id, ...objState(o).map(v => +v.toPrecision(9))])) : ''
     const hn = holdN.get(gid) || 0, hnNew = hn !== (holdSent.get(gid) ?? 0), rest = restSent.get(gid)
     if (hnNew) holdSent.set(gid, hn)
@@ -82542,8 +82917,8 @@ function sendSnapshot(s, light = false) {
     const sp = me?.dead > 0 && me.spawnPick ? ',"sp":' + JSON.stringify([Math.round(me.spawnPick[0] * 100) / 100, Math.round(me.spawnPick[2] * 100) / 100]) : ''
     const vh = sat ? Math.round(Math.max(0, sat.hp)) : null
     const vhs = vh === null ? '' : repeatField(sent, 'vh', vh, undo, quiet), rbn = propHits.get(gid) || 0, rbs = rbn ? repeatField(sent, 'rb', rbn, undo, quiet) : ''
-    const ot = repeatField(sent, 'tf', traffic, undo, quiet) + repeatField(sent, 'ol', live, undo, quiet) + (light ? '' : repeatField(sent, 'or', tuned, undo, quiet) + repeatField(sent, 'cb', JSON.stringify(chainMarks), undo, quiet))
-    const core = oh + ot + ov + pv + sp + vhs + rbs, pRows = out.join(',')
+    const ot = repeatField(sent, 'tf', traffic, undo, quiet) + repeatField(sent, 'ol', live, undo, quiet) + (light ? '' : repeatField(sent, 'or', tuned, undo, quiet) + repeatField(sent, 'cb', cbJson, undo, quiet))
+    const core = oh + ot + ov + pv + sp + vhs + rbs + fxStr, pRows = out.join(',')
     let room = c.local ? Infinity : LINK_MSG_MAX - head.length - pRows.length - tail(false).length - core.length
     if (room < 0) {
       for (let i = undo.length - 3; i >= 0; i -= 3) { const h = undo[i + 1]; if (h) { h.n = undo[i + 2]; sent.set(undo[i], h) } else sent.delete(undo[i]) }
@@ -82557,7 +82932,7 @@ function sendSnapshot(s, light = false) {
       const i = (from + j) % list.length, o = list[i]
       const h = sent.get(o.id), held = o.heldBy !== undefined
       if (!o.row || h && h.row === o.row && !held && h.n >= OBJ_REPEAT) continue
-      if (at && carIds.has(o.id) && !carsIn.has(o.id)) continue
+      if (at && !seenSet.has(o.id)) continue
       const dx = o.x - (me ? me.x : 0), dz = o.z - (me ? me.z : 0), d = Math.hypot(dx, dz)
       if (o.K.drive && me && (!h || h.row !== o.row) && d > TIER_NEAR * 4 && d <= NEAR_M && fx * dx + fz * dz < Math.cos(TIER_VIEW) * d && (seq + o.id) % k) continue
       if (me && d > NEAR_M && o !== sat && o.heldBy !== gid && (!h || h.row !== o.row) && fx * dx + fz * dz < Math.cos(TIER_VIEW) * d &&
