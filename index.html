@@ -35937,6 +35937,7 @@ function* rigBuildSteps(M, gltf, anims) {
   M.anims = (anims || gltf).animations
   const lods = rigLods(root), idle = M.anims.find(c => c.name === M.clips.idle), mixer = new THREE.AnimationMixer(root)
   lods.forEach((m, i) => { if (m) m.visible = i === 0 })
+  { const tp = new Map(); root.traverse(n => { if (n.isBone) tp.set(n.name, [n.position.clone(), n.quaternion.clone()]) }); M.tpose = tp }
   if (idle) { mixer.clipAction(idle).play(); mixer.update(0) }
   const b = yield* boundsSteps(root)
   mixer.stopAllAction(); mixer.uncacheRoot(root)
@@ -44311,11 +44312,10 @@ function rigAnimate(a, want, dt, t) {
   rigInert(a, R, t, down)
   rigStopRecord(a, R, rigFloor, stopGround)
   rigCape(a, R, dt)
-  if (hold === 'held' && a.noodle && R.lod < 2) noodleRig(a, R, a.noodle.b, a.noodle.w, a.noodle.g || 0)
   goreBones(a, R)
 }
 function rigInert(a, R, t, down) {
-  if (!a.mesh?.visible) { R.inLast = R.inert = null; return }
+  if (!a.mesh?.visible || a.ropeOn) { R.inLast = R.inert = null; return }
   const B = R.inB ||= ['pelvis', 'spine_01', 'spine_02', 'spine_03', 'neck_01', 'Head', 'clavicle_l', 'clavicle_r', 'upperarm_l', 'upperarm_r', 'lowerarm_l', 'lowerarm_r', 'thigh_l', 'thigh_r', 'calf_l', 'calf_r', 'foot_l', 'foot_r'].map(n => R.bones.get(n)).filter(Boolean)
   if (B[0]?.name !== 'pelvis') return
   const P = B[0], dead = a.dying >= 0, o = R.over?.hit ? R.over : null, ov = o ? o.at : 0, p = a.mesh.position
@@ -58437,7 +58437,7 @@ function partsStreetPose(ag, r, t, o) {
       const th = partsHeldTilt(r.by, h.x, h.y, h.z, h.yaw, C, 0.32), sn = Math.sin(th), cs = Math.cos(th)
       o.pitch = th; o.x = p[0] - Math.sin(o.yaw) * H * sn; o.z = p[2] - Math.cos(o.yaw) * H * sn; o.y = p[1] - H * cs; o.clip = 'knockback'; o.ct = 0.2
     }
-    if (!dog) noodleStreet(r, h, o, t)
+    if (!dog) ropeStreetPose(ag, r, h, o, t)
     if (ag.kind === SL_K.pram) o.pramAt = [r.x, r.z, r.yaw]
     if (ag.kind === SL_K.cyclist) { o.bikeDown = [r.x, r.z, r.yaw]; o.wheel = 0 }
     return
@@ -58567,16 +58567,21 @@ function partsDraw(me, others, t, dt, meD) {
       a.mesh.position.set(q[0], q[1], q[2]); a.mesh.rotation.order = tilt ? 'YXZ' : 'XYZ'; a.mesh.rotation.x = tilt
       const hm = avatars.get(g - 1)?.mesh
       if (hm) a.mesh.rotation.y = hm.rotation.y + Math.PI
-      if (noodleChar(a, g - 1, H, C, T)) { q[0] = a.mesh.position.x; q[1] = a.mesh.position.y; q[2] = a.mesh.position.z } else a.noodle = null
+      if (ropeCharDraw(a, p.id, g - 1, H, C, T)) { a.ropeOn = true; q[0] = a.mesh.position.x; q[1] = a.mesh.position.y; q[2] = a.mesh.position.z }
+      else if (a.ropeOn) { a.ropeOn = false; a.mesh.rotation.set(tilt, a.mesh.rotation.y, 0, tilt ? 'YXZ' : 'XYZ') }
       partsCarryHeld(a)
       if (p.id === myId) { if (meD) { meD.x = q[0]; meD.y = q[1]; meD.z = q[2] } if (predicted && !isHost) { predicted.x = q[0]; predicted.y = q[1]; predicted.z = q[2] } }
       a.partsSpin = 0
-    } else if (g === -1) {
-      a.partsSpin = (a.partsSpin || 0) + dt * GRAB.punt.spin * 0.5
-      a.mesh.rotation.x = a.partsSpin
-    } else if (a.partsSpin) { a.partsSpin = 0; a.mesh.rotation.x = 0 }
-    if (g <= 0 && a.mesh.rotation.order !== 'XYZ') { a.mesh.rotation.order = 'XYZ'; a.mesh.rotation.x = 0 }
+    } else {
+      if (a.ropeOn) { a.ropeOn = false; a.mesh.rotation.set(0, a.mesh.rotation.y, 0, 'XYZ') }
+      if (g === -1) {
+        a.partsSpin = (a.partsSpin || 0) + dt * GRAB.punt.spin * 0.5
+        a.mesh.rotation.x = a.partsSpin
+      } else if (a.partsSpin) { a.partsSpin = 0; a.mesh.rotation.x = 0 }
+    }
+    if (g <= 0 && a.mesh.rotation.order !== 'XYZ') { a.mesh.rotation.order = 'XYZ'; a.mesh.rotation.x = 0; a.mesh.rotation.z = 0 }
   }
+  ropeStreetFrame(T)
 }
 const PARTS_CLIPS = { grab: 'maniak_grab', hold: 'maniak_hold', scruff: 'maniak_hold_scruff', over: 'maniak_hold_over', pull: 'maniak_pull', throw: 'maniak_throw', punt: 'maniak_punt', slam: 'maniak_slam', club: 'maniak_club', spear: 'maniak_spear', disc: 'maniak_disc' }
 const ARM_CARRY = { ease: 0.35, smash: 0.08, out: 0.12, bend: 0.96, wrist: 0.07, edge: 0.05, half: [0.2, 0.34], k: 0.45 }
@@ -58782,9 +58787,10 @@ function partsDrawHand(o, p, C) {
 }
 const SWEEP = { T: 0.48, wind: 0.1, strike: 0.4, arc: 1.45, cock: 0.3, from: 0.12, hit: [0.12, 0.42], grip: 0.6, up: [0.55, 0.22], lift: [0.1, -0.06], poleLift: [0.6, 0.02], hands: [0.1, 0.35], reach: 0.3, dmg: 30, speed: 24, self: 1 / 3, len: 1.85 }
 const SWEEP_POLE = new Set(['Utility pole', 'Lamp post', 'Signal pole', 'Clock post', 'Girder', 'Log', 'Steel pipe', 'Statue sword'])
-const NOODLE = { k: 225, z: 0.32, w: 15, drag: 0.05, max: 1.5, h: 0.004, lead: 0.2, ankle: 0.06, bake: 1.4, arm: 0.45, sag: 1, sagMin: 0.5, sagW: 10, sagK: 100, levels: 4,
-  chain: [['pelvis', 0.18], ['spine_01', 0.18], ['spine_02', 0.18], ['spine_03', 0.16], ['neck_01', 0.16], ['Head', 0.14]] }
-const NOODLE_C = { r: 0.48, h: 0.5 }
+const ROPE_ANKLE = 0.06, ROPE_C = { r: 0.48, h: 0.5 }
+const ROPE_RAD = [0.05, 0.08, 0.14, 0.13, 0.15, 0.12, 0.08, 0.06, 0.04, 0.06, 0.04]
+const ROPE_INVM = [0, 1.1, 0.72, 0.85, 0.82, 1.12, 1.1, 1.35, 1.65, 1.35, 1.65]
+const ROPE_BONES = ['pelvis', 'spine_01', 'spine_02', 'spine_03', 'neck_01', 'Head', 'clavicle_l', 'clavicle_r', 'upperarm_l', 'lowerarm_l', 'hand_l', 'upperarm_r', 'lowerarm_r', 'hand_r', 'thigh_l', 'calf_l', 'foot_l', 'thigh_r', 'calf_r', 'foot_r']
 const THROW_STYLE = { spear: { speed: 34, mass: 6.5, up: 0.04, side: 0.32, lift: 0.62 }, disc: { speed: 26, mass: 2, up: 0.06, side: 0.1, lift: 0.25, spin: 18, glide: 10, float: 0.45 }, whip: { speed: 30, mass: 1, up: 0.02, side: 0.55, lift: 0.05, spin: 11, tumble: 4 }, min: 5 }
 const THROW_DISC = new Set(['Fence panel', 'Tin panel', 'Picket panel']), THROW_WHIP = new Set(['Bottle', 'Cone', 'Ball', 'Arm', 'Leg', 'Plank', 'Wood plank', 'Metal scrap'])
 const throwStyleOf = K => SWEEP_POLE.has(K.name) ? 'spear' : carDoorRow(K) || THROW_DISC.has(K.name) ? 'disc' : THROW_WHIP.has(K.name) ? 'whip' : ''
@@ -58816,26 +58822,29 @@ function sweepAge(id, k, age) {
   if (age !== e[1]) { e[1] = age; e[2] = T }
   return e[3] = Math.max(e[3], age + Math.min(T - e[2], 0.12))
 }
-const noodleSt = new Map()
-function noodleBend(key, code, age, yaw, t) {
-  let s = noodleSt.get(key)
-  if (!s || t - s.t > 0.4) {
-    if (noodleSt.size > 64) noodleSt.clear()
-    noodleSt.set(key, s = { t, yaw, psi: yaw + Math.PI - sweepPhi(code, age), w: 0, d: 0, v: 0, g: NOODLE.sag, gv: 0 })
-    return s
+const sweepHoldOut = { g: [0, 0, 0], u: [0, 0, 0], psi: 0, e: 0, relax: 0 }
+const sweepGripMem = new Map()
+function sweepPersonPose(id, code, age, x, y, z, yaw, C, out = sweepHoldOut) {
+  sweepPose(code, Math.min(age, SWEEP.T), x, y, z, yaw, C, false, SWEEP.len, out)
+  const relax = partsEase((age - SWEEP.strike) / 0.38)
+  out.relax = relax
+  if (relax > 0) {
+    const k = (C?.r || 0.48) / 0.48, phi = sweepPhi(code, SWEEP.T) * (1 - 0.26 * relax), psi = yaw + Math.PI - phi
+    const gr = SWEEP.grip * k * (1 - 0.16 * relax), gh = SWEEP.up[0] * k * (1 - 0.38 * relax), sx = Math.sin(psi), sz = Math.cos(psi)
+    out.g[0] = x + sx * gr; out.g[1] = y + gh; out.g[2] = z + sz * gr; out.psi = psi
   }
-  const dt = t - s.t
-  if (dt <= 0) return s
-  const N = NOODLE, n = Math.ceil(dt / N.h), h = dt / n, dy = partsWrap(yaw - s.yaw)
-  for (let i = 1; i <= n; i++) {
-    const p = s.yaw + dy * i / n + Math.PI - sweepPhi(code, Math.max(0, age - dt + h * i)), w = clamp(partsWrap(p - s.psi) / h, -40, 40), acc = clamp((w - s.w) / h, -600, 600)
-    s.psi = p; s.w = w
-    s.v += (-N.k * (s.d + N.drag * w) - 2 * N.z * N.w * s.v - acc) * h; s.d += s.v * h
-    if (Math.abs(s.d) > N.max) { s.d = Math.sign(s.d) * N.max; s.v = 0 }
-    s.gv += (-N.sagK * (s.g - N.sag + (N.sag - N.sagMin) * Math.min(1, Math.abs(w) / N.sagW)) - 0.7 * Math.sqrt(N.sagK) * s.gv) * h; s.g = clamp(s.g + s.gv * h, -0.2, N.sag * 1.3)
+  if (id !== undefined) {
+    let mem = sweepGripMem.get(id)
+    const nowS = performance.now() / 1000
+    if (mem && nowS - mem.t < 0.25 && mem.code !== code && age < 0.08) {
+      const e = partsEase(age / 0.08), wx = x + mem.ox, wy = y + mem.oy, wz = z + mem.oz
+      out.g[0] = wx + (out.g[0] - wx) * e; out.g[1] = wy + (out.g[1] - wy) * e; out.g[2] = wz + (out.g[2] - wz) * e
+    }
+    if (!mem) { if (sweepGripMem.size > 32) sweepGripMem.clear(); sweepGripMem.set(id, mem = { code, t: nowS, ox: 0, oy: 0, oz: 0 }) }
+    if (age > 0.08 || mem.code === code) { mem.code = code; mem.ox = out.g[0] - x; mem.oy = out.g[1] - y; mem.oz = out.g[2] - z }
+    mem.t = nowS
   }
-  s.t = t; s.yaw = yaw
-  return s
+  return out
 }
 function sweepStart(c, S, held) {
   const was = S.act
@@ -58953,78 +58962,667 @@ function sweepRig(a, R, M, t, code, age0, hold) {
   if (base) rigPose(R, base, 0, 1, RIG_UPPER)
   if (sc) rigPose(R, sc, (t / 1000) % sc.duration, 1 - w, RIG_UPPER)
   if (R.lod >= 2) return
-  const tw = clamp(-sweepPhi(code, age) * 0.42, -0.75, 0.75) * w
+  const yaw = m.rotation.y, ph = pole && hold.obj.K?.half
+  const P = pole ? sweepPose(code, age, m.position.x, m.position.y, m.position.z, yaw, a.spec, true, ph ? 2 * ph[longAxis(ph)] - SWEEP.hands[1] - 0.1 : SWEEP.len)
+    : sweepPersonPose(a.partsId, code, age, m.position.x, m.position.y, m.position.z, yaw, a.spec)
+  const tw = clamp(-sweepPhi(code, Math.min(age, SWEEP.T)) * 0.42, -0.75, 0.75) * w * (pole ? 1 : 1 - 0.68 * P.relax)
   rigTurn(R, [['spine_01', 1, tw * 0.3], ['spine_02', 1, tw * 0.35], ['spine_03', 1, tw * 0.35], ['neck_01', 1, -tw * 0.3], ['Head', 1, -tw * 0.3]], 1)
-  const yaw = m.rotation.y, ph = pole && hold.obj.K?.half, P = sweepPose(code, age, m.position.x, m.position.y, m.position.z, yaw, a.spec, pole, ph ? 2 * ph[longAxis(ph)] - SWEEP.hands[1] - 0.1 : SWEEP.len), rx = Math.cos(yaw), rz = -Math.sin(yaw), [goal, pl, s0] = sweepIK
+  const rx = Math.cos(yaw), rz = -Math.sin(yaw), lx = Math.cos(P.psi), lz = -Math.sin(P.psi), [goal, pl, s0] = sweepIK
   m.updateMatrixWorld(true)
   for (const [s, sg, off] of [['r', 1, 0], ['l', -1, SWEEP.hands[pole ? 1 : 0]]]) {
     const sh = R.bones.get('upperarm_' + s)
     if (!sh) continue
     sh.getWorldPosition(s0)
-    goal.set(P.g[0] - P.u[0] * off, P.g[1] - P.u[1] * off, P.g[2] - P.u[2] * off)
+    if (pole) goal.set(P.g[0] - P.u[0] * off, P.g[1] - P.u[1] * off, P.g[2] - P.u[2] * off)
+    else goal.set(P.g[0] + lx * sg * 0.06, P.g[1], P.g[2] + lz * sg * 0.06)
     pl.set(s0.x + rx * sg * 0.3, s0.y - 0.45, s0.z + rz * sg * 0.3)
     armReach(R, 'upperarm_' + s, 'lowerarm_' + s, 'hand_' + s, goal, pl, w)
   }
 }
-function noodleChar(a, id, H, C, T) {
-  const [k, a0] = partsActOf(id)
-  if (!sweepCode(k)) return false
-  const hm = avatars.get(id)?.mesh, yaw = hm ? hm.rotation.y : H.yaw, age = sweepAge(id, k, a0), P = sweepPose(k, age, H.x, H.y, H.z, yaw, C, false)
-  const B = noodleBend('c' + id, k, age, yaw, T / 1000), d = B.d, ps = P.psi + d * NOODLE.lead, ce = Math.cos(P.e), hh = (a.spec?.h ?? 0.5) + (a.spec?.r ?? 0.4) - NOODLE.ankle, w = k === 14 ? partsEase(age / SWEEP.from) : 1, m = a.mesh
-  m.position.x += (P.g[0] + Math.sin(ps) * ce * hh - m.position.x) * w
-  m.position.y += (P.g[1] + Math.sin(P.e) * hh - m.position.y) * w
-  m.position.z += (P.g[2] + Math.cos(ps) * ce * hh - m.position.z) * w
-  m.rotation.order = 'YXZ'; m.rotation.y += partsWrap(ps - m.rotation.y) * w; m.rotation.x += (Math.PI / 2 - P.e - m.rotation.x) * w
-  const N = a.noodle ||= { b: 0, w: 0 }
-  N.b = -d * (1 - NOODLE.lead); N.g = B.g; N.w = w
+
+const ropeStates = new Map(), ropeGroundHit = [], ropeDecP = new THREE.Vector3(), ropeDecS = new THREE.Vector3()
+const ropeV = Array.from({ length: 18 }, () => new THREE.Vector3())
+const ropeQ = Array.from({ length: 8 }, () => new THREE.Quaternion())
+const ropeM = Array.from({ length: 4 }, () => new THREE.Matrix4())
+const ropeWasQ = Array.from({ length: 20 }, () => new THREE.Quaternion())
+const ROPE_DEFAULT_L = { calf: 0.44, thigh: 0.43, spine: 0.23, chest: 0.26, head: 0.22, uarm: 0.25, larm: 0.24, shHalf: 0.18, hipHalf: 0.11 }
+
+function ropeRestOf(R) {
+  if (R.ropeRest !== undefined) return R.ropeRest
+  const pelvis = R.bones?.get('pelvis')
+  if (!pelvis) return R.ropeRest = null
+  const tp = R.M?.tpose, saved = []
+  for (const [nm, b] of R.bones) {
+    saved.push([b, b.position.clone(), b.quaternion.clone()])
+    const r = tp?.get(nm)
+    if (r) { b.position.copy(r[0]); b.quaternion.copy(r[1]) }
+  }
+  const wasPosY = R.inst.position.y, y0 = R.inst.userData?.y ?? wasPosY
+  R.inst.position.y = y0
+  const root = R.inst.parent || R.inst
+  root.updateMatrixWorld(true)
+  const invRoot = R.inst.parent ? R.inst.parent.matrixWorld.clone().invert() : new THREE.Matrix4()
+  const localP0 = new Map(), localQ0 = new Map(), meshP0 = new Map(), meshQ0 = new Map(), tmpM = new THREE.Matrix4(), tmpS = new THREE.Vector3()
+  for (const nm of ROPE_BONES) {
+    const b = R.bones.get(nm); if (!b) continue
+    localP0.set(nm, b.position.clone()); localQ0.set(nm, b.quaternion.clone())
+    tmpM.multiplyMatrices(invRoot, b.matrixWorld)
+    const mp = new THREE.Vector3(), mq = new THREE.Quaternion()
+    tmpM.decompose(mp, mq, tmpS)
+    meshP0.set(nm, mp); meshQ0.set(nm, mq)
+  }
+  R.inst.position.y = wasPosY
+  for (const [b, p, q] of saved) { b.position.copy(p); b.quaternion.copy(q) }
+  root.updateMatrixWorld(true)
+  const d = (a, b, fb) => (meshP0.has(a) && meshP0.has(b) ? Math.max(0.05, meshP0.get(a).distanceTo(meshP0.get(b))) : fb)
+  const sc = Math.abs(R.inst.scale.y) || 1
+  const L = {
+    calf: d('calf_r', 'foot_r', 0.44 * sc), thigh: d('thigh_r', 'calf_r', 0.43 * sc),
+    spine: d('pelvis', 'spine_02', 0.23 * sc), chest: d('spine_02', 'neck_01', 0.26 * sc),
+    head: d('neck_01', 'Head', 0.085 * sc) + 0.13 * sc,
+    uarm: d('upperarm_r', 'lowerarm_r', 0.25 * sc), larm: d('lowerarm_r', 'hand_r', 0.24 * sc),
+    shHalf: 0.5 * d('upperarm_l', 'upperarm_r', 0.36 * sc), hipHalf: 0.5 * d('thigh_l', 'thigh_r', 0.22 * sc)
+  }
+  return R.ropeRest = { localP0, localQ0, meshP0, meshQ0, L, y0 }
+}
+
+function ropeHolderGrip(holderId, code, age, H, C, outMid, outL, outR) {
+  const P = sweepPersonPose(holderId, code, age, H.x, H.y, H.z, H.yaw, C)
+  const av = avatars.get(holderId), R = av?.rig, m = av?.mesh
+  if (R && m && R.lod < 2) {
+    const hr = R.bones.get('hand_r'), hl = R.bones.get('hand_l')
+    if (hr && hl) {
+      m.updateMatrixWorld(true)
+      hr.getWorldPosition(outR); hl.getWorldPosition(outL)
+      if (sweepCode(code)) {
+        outMid.addVectors(outR, outL).multiplyScalar(0.5)
+        return P
+      }
+      outMid.copy(outR); outL.copy(outR)
+      return P
+    }
+  }
+  const lx = Math.cos(P.psi) * 0.06, lz = -Math.sin(P.psi) * 0.06
+  outMid.set(P.g[0], P.g[1], P.g[2])
+  outR.set(P.g[0] + lx, P.g[1], P.g[2] + lz)
+  outL.set(P.g[0] - lx, P.g[1], P.g[2] - lz)
+  return P
+}
+
+function ropeDist(px, py, pz, a, b, rest, wa, wb, stiff = 1, minOnly = false) {
+  const dx = px[b] - px[a], dy = py[b] - py[a], dz = pz[b] - pz[a], d = Math.hypot(dx, dy, dz)
+  if (d < 1e-7 || (minOnly && d >= rest)) return
+  const w = wa + wb; if (w <= 0) return
+  const diff = (d - rest) / d * stiff, ca = diff * (wa / w), cb = diff * (wb / w)
+  px[a] += dx * ca; py[a] += dy * ca; pz[a] += dz * ca
+  px[b] -= dx * cb; py[b] -= dy * cb; pz[b] -= dz * cb
+}
+
+function ropeImpactCheck(st, holderId, victimCharId, ownStreetId, activeStrike) {
+  if (!activeStrike) return
+  const { px, py, pz, ox, oy, oz } = st
+  const hx = px[5], hy = py[5], hz = pz[5], cx = px[4], cy = py[4], cz = pz[4]
+  const vhx = hx - ox[5], vhz = hz - oz[5]
+  if (vhx * vhx + vhz * vhz < 1e-5) return
+  let hit = false
+  for (const [id, av] of avatars) {
+    if (id === holderId || id === victimCharId || !av?.mesh?.visible || st.hits.has('c' + id)) continue
+    const p = av.mesh.position, r = (av.spec?.r || 0.4) + 0.36, h = (av.spec?.h || 0.5) + 0.5
+    if (Math.abs(p.y - hy) <= h && (Math.hypot(p.x - hx, p.z - hz) <= r || Math.hypot(p.x - cx, p.z - cz) <= r)) {
+      st.hits.add('c' + id); hit = true; break
+    }
+  }
+  if (!hit && slState && slAv?.pool) {
+    for (let i = 0, n = Math.min(slAv.n || 0, slAv.pool.length); i < n; i++) {
+      const e = slAv.pool[i], ag = e?.ag, p = e?.p
+      if (!ag || ag.id === ownStreetId || !p || p.hidden || st.hits.has('s' + ag.id)) continue
+      const py0 = (p.y || 0) + 0.9
+      if (Math.abs(py0 - hy) <= 1.0 && (Math.hypot(p.x - hx, p.z - hz) <= 0.62 || Math.hypot(p.x - cx, p.z - cz) <= 0.62)) {
+        st.hits.add('s' + ag.id); hit = true; break
+      }
+    }
+  }
+  if (!hit && drawOblById?.size) {
+    for (const o of drawOblById.values()) {
+      if (!o?.K || o.K.carry || st.hits.has('o' + o.id)) continue
+      const r = (o.R || objR(o.K)) * 0.75 + 0.25
+      if (r >= 0.65 && Math.abs(o.y - hy) <= 1.3 && Math.hypot(o.x - hx, o.z - hz) <= r) {
+        st.hits.add('o' + o.id); hit = true; break
+      }
+    }
+  }
+  if (!hit || st.recoilCd > 0) return
+  st.recoilCd = 0.09
+  for (const [i, k] of [[3, 0.7], [4, 1.15], [5, 1.45], [7, 1.2], [8, 1.5], [9, 1.2], [10, 1.5]]) {
+    const dx = px[i] - ox[i], dz = pz[i] - oz[i]
+    ox[i] = px[i] + dx * (0.45 * k); oz[i] = pz[i] + dz * (0.45 * k)
+    oy[i] = py[i] - 0.035 * k
+  }
+}
+
+function ropeStep(key, holderId, victimCharId, ownStreetId, code, age, H, C, gx, gy, gz, P, L, tSec) {
+  let st = ropeStates.get(key)
+  const fresh = !st || tSec - st.t > 0.35 || st.victim !== (ownStreetId >= 0 ? -1 - ownStreetId : victimCharId)
+  if (fresh) {
+    if (ropeStates.size > 24) { for (const [k, v] of ropeStates) if (tSec - v.t > 1.2) ropeStates.delete(k) }
+    const px = new Float64Array(11), py = new Float64Array(11), pz = new Float64Array(11)
+    const ox = new Float64Array(11), oy = new Float64Array(11), oz = new Float64Array(11)
+    const hr = 0.22, uy = -0.975
+    const ux = Math.sin(P.psi) * hr, uz = Math.cos(P.psi) * hr
+    const d = [0, L.calf, L.calf + L.thigh, L.calf + L.thigh + L.spine, L.calf + L.thigh + L.spine + L.chest, L.calf + L.thigh + L.spine + L.chest + L.head]
+    const fl = H.y - (C?.h || 0.5) - (C?.r || 0.4)
+    for (let i = 0; i < 6; i++) {
+      px[i] = ox[i] = gx + ux * d[i]; py[i] = oy[i] = Math.max(fl + ROPE_RAD[i], gy + uy * d[i]); pz[i] = oz[i] = gz + uz * d[i]
+    }
+    px[6] = ox[6] = px[1]; py[6] = oy[6] = py[1]; pz[6] = oz[6] = pz[1]
+    const ryaw = H.yaw + Math.PI, rx0 = Math.cos(ryaw), rz0 = -Math.sin(ryaw)
+    for (const [ei, wi, sg] of [[7, 8, -1], [9, 10, 1]]) {
+      px[ei] = ox[ei] = px[4] + rx0 * sg * L.shHalf; py[ei] = oy[ei] = Math.max(fl + 0.06, py[4] - L.uarm); pz[ei] = oz[ei] = pz[4] + rz0 * sg * L.shHalf
+      px[wi] = ox[wi] = px[ei]; py[wi] = oy[wi] = Math.max(fl + 0.04, py[ei] - L.larm); pz[wi] = oz[wi] = pz[ei]
+    }
+    const t0n = Math.hypot(ux, uy, uz) || 1
+    st = {
+      t: tSec, victim: ownStreetId >= 0 ? -1 - ownStreetId : victimCharId, code, age,
+      px, py, pz, ox, oy, oz, gx, gy, gz, hx: H.x, hy: H.y, hz: H.z, psi: P.psi,
+      tx: ux / t0n, ty: uy / t0n, tz: uz / t0n, rx: rx0, ry: 0, rz: rz0, twist: 0, groundY: fl, hits: new Set(), recoilCd: 0
+    }
+    ropeStates.set(key, st)
+    return st
+  }
+  if (code !== st.code || age < st.age - 0.05) { st.code = code; st.hits.clear() }
+  st.age = age
+  const dt = clamp(tSec - st.t, 0, 0.06)
+  st.t = tSec
+  if (dt <= 1e-5) return st
+  st.recoilCd = Math.max(0, st.recoilCd - dt)
+
+  const holderFl = H.y - (C?.h || 0.5) - (C?.r || 0.4)
+  let groundY = st.groundY ?? holderFl
+  st.rayN = (st.rayN || 0) + 1
+  if ((st.rayN & 3) === 1 || Math.abs(H.y - st.hy) > 0.08) {
+    groundY = holderFl
+    try {
+      const rayY = Math.max(H.y + 0.4, st.py[4] + 0.7), d = staticRay(st.px[4], rayY, st.pz[4], 0, -1, 0, 4.2, ropeGroundHit)
+      if (d < 4.2 && ropeGroundHit.length >= 6 && ropeGroundHit[4] > 0.45) groundY = ropeGroundHit[1]
+      else if (LV.faust && typeof faustStreetY === 'function') groundY = Math.min(holderFl, faustStreetY(st.px[4], st.pz[4]) + faustGroundAt(st.px[4], st.pz[4]))
+    } catch (e) {}
+    st.groundY = groundY
+  }
+
+  const activeSwing = sweepCode(code) && age < SWEEP.T
+  const sub = Math.max(1, Math.min(8, Math.ceil(dt / 0.006))), h = dt / sub
+  const { px, py, pz, ox, oy, oz } = st
+  const gx0 = st.gx, gy0 = st.gy, gz0 = st.gz, hx0 = st.hx, hy0 = st.hy, hz0 = st.hz
+  const psi0 = st.psi, dPsi = partsWrap(P.psi - psi0), omega = dPsi / dt, absW = Math.abs(omega)
+  const wDrive = clamp((absW - 1.5) / 10, 0, 1)
+  const cuff = activeSwing ? (1 - partsEase((age - 0.24) / 0.11)) * (0.25 + 0.75 * wDrive) : 0
+  const dampH = Math.exp(-(cuff > 0.05 ? 2.4 : 2.2) * h), dampY = Math.exp(-(cuff > 0.05 ? 2.6 : 1.9) * h), dampArmH = Math.exp(-1.8 * h)
+  const grav = -18.5, hvx = (H.x - hx0) / dt, hvz = (H.z - hz0) / dt
+
+  let prevTx = gx0 + Math.sin(psi0) * Math.cos(P.e) * L.calf, prevTy = gy0 + (Math.sin(P.e) - 0.22) * L.calf, prevTz = gz0 + Math.cos(psi0) * Math.cos(P.e) * L.calf
+  for (let s = 1; s <= sub; s++) {
+    const f = s / sub, cgx = gx0 + (gx - gx0) * f, cgy = gy0 + (gy - gy0) * f, cgz = gz0 + (gz - gz0) * f
+    const chx = hx0 + (H.x - hx0) * f, chy = hy0 + (H.y - hy0) * f, chz = hz0 + (H.z - hz0) * f, cpsi = psi0 + dPsi * f
+    const sx = Math.sin(cpsi), sz = Math.cos(cpsi), ce = Math.cos(P.e), ux = sx * ce, uy = Math.sin(P.e), uz = sz * ce
+    const tx1 = cgx + ux * L.calf, ty1 = cgy + (uy - 0.22) * L.calf, tz1 = cgz + uz * L.calf
+    const tvx = (tx1 - prevTx) / h, tvy = (ty1 - prevTy) / h, tvz = (tz1 - prevTz) / h
+    prevTx = tx1; prevTy = ty1; prevTz = tz1
+
+    px[0] = ox[0] = cgx; py[0] = oy[0] = cgy; pz[0] = oz[0] = cgz
+    for (let i = 1; i < 11; i++) {
+      const dh = i >= 7 ? dampArmH : dampH
+      const rvx = ((px[i] - ox[i]) / h - hvx) * dh + hvx * Math.exp(-1.6 * h)
+      const rvz = ((pz[i] - oz[i]) / h - hvz) * dh + hvz * Math.exp(-1.6 * h)
+      const vy = (py[i] - oy[i]) / h * dampY
+      ox[i] = px[i]; oy[i] = py[i]; oz[i] = pz[i]
+
+      let ax = 0, ay = grav, az = 0
+      if (cuff > 0.001) {
+        if (i === 1 || i === 6) {
+          const k = 320 * cuff, c = 26 * cuff
+          ax += (tx1 - px[i]) * k + (tvx - rvx) * c
+          ay += (ty1 - py[i]) * k + (tvy - vy) * c - grav * 0.45 * cuff
+          az += (tz1 - pz[i]) * k + (tvz - rvz) * c
+        } else {
+          let rx = px[i] - chx, rz = pz[i] - chz, rd = Math.hypot(rx, rz)
+          if (rd < 0.2) { rx = sx; rz = sz; rd = 0.2 } else { rx /= rd; rz /= rd }
+          const tdx = rz, tdz = -rx, sling = cuff * wDrive
+          const wantSp = omega * Math.min(rd + 0.45, 2.05) * (i === 2 ? 0.94 : i === 3 ? 0.80 : i === 4 ? 0.66 : i === 5 ? 0.52 : 0.60)
+          const curT = (rvx - hvx) * tdx + (rvz - hvz) * tdz
+          const tAcc = (wantSp - curT) * (i === 2 ? 34 : i === 3 ? 22 : i === 4 ? 14 : 9) * cuff
+          const cent = Math.min(46, absW * absW * 0.22 * (i >= 7 ? 1.25 : 1)) * sling
+          ax += rx * cent + tdx * tAcc; az += rz * cent + tdz * tAcc
+          const liftK = i === 2 ? 0.38 : i === 3 ? 0.24 : i === 4 ? 0.12 : i === 5 ? 0 : 0.10
+          ay += (-vy * 3 - grav * liftK) * sling
+        }
+      }
+      px[i] += (rvx + ax * h) * h; py[i] += (vy + ay * h) * h; pz[i] += (rvz + az * h) * h
+    }
+
+    for (let it = 0; it < 5; it++) {
+      ropeDist(px, py, pz, 0, 1, L.calf * 0.985, 0, ROPE_INVM[1])
+      ropeDist(px, py, pz, 1, 2, L.thigh * 0.985, ROPE_INVM[1], ROPE_INVM[2])
+      ropeDist(px, py, pz, 2, 3, L.spine, ROPE_INVM[2], ROPE_INVM[3])
+      ropeDist(px, py, pz, 3, 4, L.chest, ROPE_INVM[3], ROPE_INVM[4])
+      ropeDist(px, py, pz, 4, 5, L.head, ROPE_INVM[4], ROPE_INVM[5])
+      ropeDist(px, py, pz, 0, 6, L.calf * 0.985, 0, ROPE_INVM[6])
+      ropeDist(px, py, pz, 6, 2, L.thigh * 0.985, ROPE_INVM[6], ROPE_INVM[2] * 0.25)
+      ropeDist(px, py, pz, 1, 6, 0.14, ROPE_INVM[1], ROPE_INVM[6], 0.35, true)
+      ropeDist(px, py, pz, 0, 2, (L.calf + L.thigh) * 0.58, 0, ROPE_INVM[2], 0.38, true)
+      ropeDist(px, py, pz, 1, 3, (L.thigh + L.spine) * 0.66, ROPE_INVM[1], ROPE_INVM[3], 0.38, true)
+      ropeDist(px, py, pz, 2, 4, (L.spine + L.chest) * 0.70, ROPE_INVM[2], ROPE_INVM[4], 0.38, true)
+      ropeDist(px, py, pz, 3, 5, (L.chest + L.head) * 0.70, ROPE_INVM[3], ROPE_INVM[5], 0.38, true)
+
+      const shLx = px[4] - st.rx * L.shHalf, shLy = py[4] - st.ry * L.shHalf, shLz = pz[4] - st.rz * L.shHalf
+      const shRx = px[4] + st.rx * L.shHalf, shRy = py[4] + st.ry * L.shHalf, shRz = pz[4] + st.rz * L.shHalf
+      { const dx = px[7] - shLx, dy = py[7] - shLy, dz = pz[7] - shLz, d = Math.hypot(dx, dy, dz) || 1e-7, k = (d - L.uarm) / d; px[7] -= dx * k; py[7] -= dy * k; pz[7] -= dz * k }
+      ropeDist(px, py, pz, 7, 8, L.larm, ROPE_INVM[7], ROPE_INVM[8])
+      { const dx = px[9] - shRx, dy = py[9] - shRy, dz = pz[9] - shRz, d = Math.hypot(dx, dy, dz) || 1e-7, k = (d - L.uarm) / d; px[9] -= dx * k; py[9] -= dy * k; pz[9] -= dz * k }
+      ropeDist(px, py, pz, 9, 10, L.larm, ROPE_INVM[9], ROPE_INVM[10])
+
+      const minCyl = (C?.r || 0.48) * 0.96
+      for (let i = 1; i < 11; i++) {
+        const dx = px[i] - chx, dz = pz[i] - chz, d = Math.hypot(dx, dz), minR = minCyl + ROPE_RAD[i]
+        if (d < minR && py[i] > chy - 0.85 && py[i] < chy + 1.05) {
+          const ux0 = d > 1e-4 ? dx / d : sx, uz0 = d > 1e-4 ? dz / d : sz
+          px[i] = chx + ux0 * minR; pz[i] = chz + uz0 * minR
+        }
+        const minY = groundY + ROPE_RAD[i]
+        if (py[i] < minY) {
+          const pen = minY - py[i]; py[i] = minY; if (oy[i] < minY) oy[i] = minY
+          const fr = Math.max(0.52, 1 - 0.38 * clamp(pen * 12, 0.2, 1))
+          ox[i] = px[i] - (px[i] - ox[i]) * fr; oz[i] = pz[i] - (pz[i] - oz[i]) * fr
+        }
+      }
+    }
+  }
+
+  ropeImpactCheck(st, holderId, victimCharId, ownStreetId, sweepCode(code) && age >= SWEEP.hit[0] && age <= SWEEP.hit[1])
+
+  const [tOld, tNew, rVec, refR, downV] = ropeV, [qPt, qRef] = ropeQ
+  tOld.set(st.tx, st.ty, st.tz).normalize()
+  tNew.set(px[3] - px[2], py[3] - py[2], pz[3] - pz[2])
+  if (tNew.lengthSq() < 1e-8) tNew.copy(tOld); else tNew.normalize()
+  qPt.setFromUnitVectors(tOld, tNew)
+  rVec.set(st.rx, st.ry, st.rz).applyQuaternion(qPt)
+  rVec.addScaledVector(tNew, -rVec.dot(tNew))
+  if (rVec.lengthSq() < 1e-6) rVec.set(Math.cos(P.psi), 0, -Math.sin(P.psi)).addScaledVector(tNew, -tNew.x * Math.cos(P.psi) + tNew.z * Math.sin(P.psi))
+  rVec.normalize()
+  if (tNew.y < 0.75) {
+    downV.set(0, -1, 0); qRef.setFromUnitVectors(downV, tNew)
+    refR.set(Math.cos(P.psi), 0, -Math.sin(P.psi)).applyQuaternion(qRef)
+    refR.addScaledVector(tNew, -refR.dot(tNew))
+    if (refR.lengthSq() > 1e-4) {
+      refR.normalize()
+      if (refR.dot(rVec) < 0) refR.negate()
+      rVec.lerp(refR, Math.min(1, dt * (cuff > 0.05 ? 2.5 : 4.5))).addScaledVector(tNew, -rVec.dot(tNew)).normalize()
+    }
+  }
+  const wantTwist = clamp(-omega * 0.032, -0.55, 0.55)
+  st.twist += (wantTwist - st.twist) * Math.min(1, dt * 11)
+  st.tx = tNew.x; st.ty = tNew.y; st.tz = tNew.z
+  st.rx = rVec.x; st.ry = rVec.y; st.rz = rVec.z
+  st.gx = gx; st.gy = gy; st.gz = gz; st.hx = H.x; st.hy = H.y; st.hz = H.z; st.psi = P.psi
+  return st
+}
+
+function ropePose(a, R, st, grL, grR, w) {
+  const m = a.mesh, rest = R && R.lod < 2 ? ropeRestOf(R) : null
+  const { px, py, pz } = st
+  const [u0, u1, u2, uSeg, rSeg, bSeg, fwdP, pTmp, pTmp2, pole, goal, mPosWas, pPosWas, bPelv, fwdC] = ropeV
+  const [qFrame, qParent, qWant, qTw, mQuatWas] = ropeQ, M0 = ropeM[0]
+
+  u0.set(px[3] - px[2], py[3] - py[2], pz[3] - pz[2]).normalize()
+  u1.set(px[4] - px[3], py[4] - py[3], pz[4] - pz[3]).normalize()
+  u2.set(px[5] - px[4], py[5] - py[4], pz[5] - pz[4]).normalize()
+  rSeg.set(st.rx, st.ry, st.rz).addScaledVector(u0, -u0.dot(pTmp.set(st.rx, st.ry, st.rz))).normalize()
+  bPelv.crossVectors(rSeg, u0).normalize()
+  fwdP.copy(bPelv).negate()
+  fwdC.copy(fwdP)
+
+  if (!rest) {
+    mPosWas.copy(m.position); mQuatWas.copy(m.quaternion)
+    M0.makeBasis(rSeg, u0, bPelv); qFrame.setFromRotationMatrix(M0)
+    m.position.set((px[2] + px[3]) * 0.5, (py[2] + py[3]) * 0.5, (pz[2] + pz[3]) * 0.5)
+    m.quaternion.copy(qFrame)
+    if (w < 0.999) { m.position.lerpVectors(mPosWas, m.position, w); m.quaternion.slerpQuaternions(mQuatWas, m.quaternion, w) }
+    return
+  }
+
+  const pelvis = R.bones.get('pelvis')
+  if (w < 0.999) {
+    mPosWas.copy(m.position); mQuatWas.copy(m.quaternion); pPosWas.copy(pelvis.position)
+    for (let i = 0; i < ROPE_BONES.length; i++) { const b = R.bones.get(ROPE_BONES[i]); if (b) ropeWasQ[i].copy(b.quaternion) }
+  }
+
+  R.inst.position.y = rest.y0
+  for (const nm of ROPE_BONES) { const b = R.bones.get(nm), q0 = rest.localQ0.get(nm); if (b && q0) b.quaternion.copy(q0) }
+  pelvis.position.copy(rest.localP0.get('pelvis'))
+
+  M0.makeBasis(rSeg, u0, bPelv); qFrame.setFromRotationMatrix(M0)
+  pTmp.copy(rest.meshP0.get('pelvis')).applyQuaternion(qFrame)
+  m.rotation.order = 'YXZ'
+  m.quaternion.copy(qFrame)
+  m.position.set(px[2] - pTmp.x, py[2] - pTmp.y, pz[2] - pTmp.z)
+  m.updateMatrixWorld(true)
+
+  const spinePlan = [['spine_01', u0, u1, 0.35, 0.25], ['spine_02', u1, u1, 0, 0.5], ['spine_03', u1, u2, 0.45, 0.75], ['neck_01', u2, u2, 0, 0.92], ['Head', u2, u1, -0.25, 1.1]]
+  let prevU = pTmp2.copy(u0)
+  for (const [nm, ua, ub, f, twK] of spinePlan) {
+    const b = R.bones.get(nm), mq0 = rest.meshQ0.get(nm)
+    if (!b?.parent || !mq0) continue
+    uSeg.copy(ua); if (f) uSeg.addScaledVector(pTmp.subVectors(ub, ua), f); uSeg.normalize()
+    qTw.setFromUnitVectors(prevU, uSeg); rSeg.applyQuaternion(qTw)
+    if (st.twist) { qTw.setFromAxisAngle(uSeg, st.twist * twK * 0.35); rSeg.applyQuaternion(qTw) }
+    rSeg.addScaledVector(uSeg, -rSeg.dot(uSeg)).normalize()
+    bSeg.crossVectors(rSeg, uSeg).normalize()
+    if (nm === 'spine_03') fwdC.copy(bSeg).negate()
+    M0.makeBasis(rSeg, uSeg, bSeg); qWant.setFromRotationMatrix(M0).multiply(mq0)
+    b.parent.matrixWorld.decompose(ropeDecP, qParent, ropeDecS)
+    b.quaternion.copy(qParent.invert().multiply(qWant))
+    b.updateMatrix(); b.matrixWorld.multiplyMatrices(b.parent.matrixWorld, b.matrix)
+    prevU.copy(uSeg)
+  }
+  pelvis.updateWorldMatrix(false, true)
+
+  const rPelv = pTmp2.set(st.rx, st.ry, st.rz).addScaledVector(u0, -u0.dot(pTmp.set(st.rx, st.ry, st.rz))).normalize()
+  const swapFeet = (grR.x - grL.x) * rPelv.x + (grR.y - grL.y) * rPelv.y + (grR.z - grL.z) * rPelv.z < 0
+  for (const [s, sg, ki, gAnk] of [['r', 1, 1, swapFeet ? grL : grR], ['l', -1, 6, swapFeet ? grR : grL]]) {
+    const th = R.bones.get('thigh_' + s), cf = R.bones.get('calf_' + s), ft = R.bones.get('foot_' + s)
+    if (!th) continue
+    th.getWorldPosition(pTmp)
+    goal.copy(gAnk)
+    pole.set(px[ki], py[ki], pz[ki]).addScaledVector(rPelv, sg * 0.08)
+    pTmp.add(goal).multiplyScalar(0.5)
+    const fn = pole.sub(pTmp).dot(fwdP)
+    if (fn < 0.16) pole.addScaledVector(fwdP, 0.16 - fn)
+    pole.add(pTmp)
+    armReach(R, 'thigh_' + s, 'calf_' + s, 'foot_' + s, goal, pole, 1)
+    if (ft?.parent && cf) {
+      th.updateMatrix(); th.matrixWorld.multiplyMatrices(th.parent.matrixWorld, th.matrix)
+      cf.updateMatrix(); cf.matrixWorld.multiplyMatrices(th.matrixWorld, cf.matrix)
+      ft.parent.matrixWorld.decompose(ropeDecP, qParent, ropeDecS)
+      M0.makeBasis(rPelv, u0, bPelv); qWant.setFromRotationMatrix(M0).multiply(rest.meshQ0.get('foot_' + s) || qTw.identity())
+      ft.quaternion.slerp(qParent.invert().multiply(qWant), 0.45)
+    }
+  }
+
+  for (const [s, sg, ei, wi] of [['l', -1, 7, 8], ['r', 1, 9, 10]]) {
+    const cl = R.bones.get('clavicle_' + s), up = R.bones.get('upperarm_' + s), lo = R.bones.get('lowerarm_' + s), hd = R.bones.get('hand_' + s), mid = R.bones.get('middle_01_' + s)
+    if (!up) continue
+    if (cl && cl.parent) {
+      cl.getWorldPosition(pTmp); up.getWorldPosition(pole)
+      pTmp.subVectors(pole, pTmp).normalize()
+      goal.set(px[ei] - pole.x, py[ei] - pole.y, pz[ei] - pole.z).normalize()
+      qTw.setFromUnitVectors(pTmp, goal); qWant.identity().slerp(qTw, 0.25)
+      cl.parent.matrixWorld.decompose(ropeDecP, qParent, ropeDecS)
+      cl.quaternion.premultiply(qParent.clone().invert().multiply(qWant).multiply(qParent))
+      cl.updateMatrix(); cl.matrixWorld.multiplyMatrices(cl.parent.matrixWorld, cl.matrix)
+      up.updateWorldMatrix(false, true)
+    }
+    up.getWorldPosition(pTmp)
+    goal.set(px[wi], py[wi], pz[wi])
+    pole.set(px[ei], py[ei], pz[ei])
+    pTmp.add(goal).multiplyScalar(0.5)
+    const fn = pole.sub(pTmp).dot(fwdC)
+    if (fn > -0.06) pole.addScaledVector(fwdC, -0.06 - fn)
+    pole.addScaledVector(rSeg, sg * 0.08).add(pTmp)
+    armReach(R, 'upperarm_' + s, 'lowerarm_' + s, 'hand_' + s, goal, pole, 1)
+    if (hd && mid && lo) {
+      up.updateMatrix(); up.matrixWorld.multiplyMatrices(up.parent.matrixWorld, up.matrix)
+      lo.updateMatrix(); lo.matrixWorld.multiplyMatrices(up.matrixWorld, lo.matrix)
+      hd.updateMatrix(); hd.matrixWorld.multiplyMatrices(lo.matrixWorld, hd.matrix)
+      mid.updateMatrix(); mid.matrixWorld.multiplyMatrices(hd.matrixWorld, mid.matrix)
+      hd.getWorldPosition(pTmp); mid.getWorldPosition(pole)
+      pTmp.subVectors(pole, pTmp)
+      if (pTmp.lengthSq() > 1e-8) {
+        goal.set(px[wi] - px[ei], py[wi] - py[ei] - 0.12, pz[wi] - pz[ei]).normalize()
+        rigReachAim(hd, pTmp, goal)
+      }
+    }
+  }
+
+  if (w < 0.999) {
+    m.position.lerpVectors(mPosWas, m.position, w)
+    m.quaternion.slerpQuaternions(mQuatWas, m.quaternion, w)
+    pelvis.position.lerpVectors(pPosWas, pelvis.position, w)
+    for (let i = 0; i < ROPE_BONES.length; i++) { const b = R.bones.get(ROPE_BONES[i]); if (b) b.quaternion.slerpQuaternions(ropeWasQ[i], b.quaternion, w) }
+  }
+  m.updateMatrixWorld(true)
+  if (a.goreMask) goreBones(a, R)
+}
+
+function ropeCharDraw(a, victimId, holderId, H, C, T) {
+  const [k, a0] = partsActOf(holderId), tSec = T / 1000, key = 'c' + holderId
+  const prev = ropeStates.get(key), throwing = k === 2 && prev && tSec - prev.t < 0.25
+  if (!sweepCode(k) && !throwing) return false
+  const hm = avatars.get(holderId)?.mesh, yaw = hm ? hm.rotation.y : H.yaw
+  const age = sweepCode(k) ? sweepAge(holderId, k, a0) : SWEEP.T + 0.5
+  const hPos = { x: H.x, y: H.y, z: H.z, yaw }
+  const [gMid, gL, gR] = ropeV.slice(15, 18)
+  const P = ropeHolderGrip(holderId, sweepCode(k) ? k : prev.code, age, hPos, C, gMid, gL, gR)
+  const rest = a.rig ? ropeRestOf(a.rig) : null, L = rest ? rest.L : ROPE_DEFAULT_L
+  const st = ropeStep(key, holderId, victimId, -1, sweepCode(k) ? k : prev.code, age, hPos, C, gMid.x, gMid.y, gMid.z, P, L, tSec)
+  const w = k === 14 ? partsEase(age / SWEEP.from) : 1
+  ropePose(a, a.rig, st, gL, gR, w)
   return true
 }
-function noodleStreet(r, h, o, t) {
+
+let slBakeCv = null, slBakeCtx = null, slLinLut = null, slSrgbLut = null
+const slBakedMaps = new Map(), ropeStreetRigs = new Map(), ropeStreetLive = new Map()
+function slEnsureLuts() {
+  if (slLinLut) return
+  slLinLut = new Float32Array(256); for (let i = 0; i < 256; i++) slLinLut[i] = (i / 255) ** 2.2
+  slSrgbLut = new Uint8Array(1025); for (let i = 0; i <= 1024; i++) slSrgbLut[i] = Math.min(255, Math.round((i / 1024) ** (1 / 2.2) * 255))
+}
+function slLimbUvMask(km, flipY) {
+  if (km._uvMask) return km._uvMask
+  const mask = new Uint8Array(256 * 256), geo = km.ims?.[0]?.geometry
+  const uv = geo?.attributes.uv, lb = geo?.attributes.slLimb, idx = geo?.index?.array
+  if (!uv || !lb || !idx) return km._uvMask = mask
+  for (let i = 0; i < idx.length; i += 3) {
+    const a = idx[i], b = idx[i + 1], c = idx[i + 2]
+    const bit = lb.getX(a) || lb.getX(b) || lb.getX(c)
+    if (!bit) continue
+    const u0 = uv.getX(a), u1 = uv.getX(b), u2 = uv.getX(c)
+    const v0 = flipY ? 1 - uv.getY(a) : uv.getY(a), v1 = flipY ? 1 - uv.getY(b) : uv.getY(b), v2 = flipY ? 1 - uv.getY(c) : uv.getY(c)
+    const x0 = clamp(Math.floor(Math.min(u0, u1, u2) * 256), 0, 255), x1 = clamp(Math.ceil(Math.max(u0, u1, u2) * 256), 0, 255)
+    const y0 = clamp(Math.floor(Math.min(v0, v1, v2) * 256), 0, 255), y1 = clamp(Math.ceil(Math.max(v0, v1, v2) * 256), 0, 255)
+    if ((x1 - x0) > 64 || (y1 - y0) > 64) continue
+    for (let y = y0; y <= y1; y++) { const row = y << 8; for (let x = x0; x <= x1; x++) mask[row + x] = bit }
+  }
+  return km._uvMask = mask
+}
+function slBakeLookMap(km, srcMap, tint, agLook) {
+  if (!srcMap?.image) return srcMap
+  const c = km.look ? slLookOf(tint || [1, 1, 1], km, agLook) : null
+  const tn = tint || [1, 1, 1]
+  const key = (km.tag || 'b') + ':' + (c ? c.slice(0, 4).join(',') : 'n') + ':' + tn.map(v => Math.round(v * 100)).join(',')
+  if (slBakedMaps.has(key)) return slBakedMaps.get(key)
+  try {
+    slEnsureLuts()
+    if (!slBakeCv) { slBakeCv = document.createElement('canvas'); slBakeCv.width = slBakeCv.height = 256; slBakeCtx = slBakeCv.getContext('2d', { willReadFrequently: true }) }
+    slBakeCtx.clearRect(0, 0, 256, 256); slBakeCtx.drawImage(srcMap.image, 0, 0, 256, 256)
+    const raw = slBakeCtx.getImageData(0, 0, 256, 256).data, out = new Uint8Array(256 * 256 * 4)
+    const tl = [tn[0], tn[1], tn[2]]
+    if (c) {
+      const iTop = clamp(Math.round(c[0]), 0, SL_CLOTH.length - 1), iBot = clamp(Math.round(c[1]), 0, SL_CLOTH.length - 1)
+      const iSkin = clamp(Math.round(c[2]), 0, SL_SKIN.length - 1), wVal = c[3] + (km.vee || 0), iHair = clamp(wVal & 15, 0, SL_HAIR.length - 1)
+      const topC = slLin(SL_CLOTH[iTop]), botC = slLin(SL_CLOTH[iBot]), hairC = slLin(SL_HAIR[iHair]), skinC = SL_SKIN[iSkin].map(v => v ** 2.2)
+      const slRp = wVal > 255, veeKind = ((wVal & 255) / 16) | 0, isInmate = iTop >= 36 && iTop <= 39, isGuard = iTop === 40
+      const mask = slLimbUvMask(km, !!srcMap.flipY)
+      for (let p = 0; p < 65536; p++) {
+        const o = p * 4, tr = slLinLut[raw[o]], tg = slLinLut[raw[o + 1]], tb = slLinLut[raw[o + 2]]
+        const lum = tr * 0.299 + tg * 0.587 + tb * 0.114, mx = Math.max(tr, tg, tb), mn = Math.min(tr, tg, tb), sat = mx > 1e-4 ? (mx - mn) / mx : 0
+        const ix = p & 255, iy = p >> 8, qx = (ix + 0.5) * 6, qy = (srcMap.flipY ? 255.5 - iy : iy + 0.5) * 6
+        const lb = mask[p], isArm = lb === 1 || lb === 2, isLeg = lb === 4 || lb === 8, isHead = lb === 16
+        const skin = sat > 0.2 && lum > 0.12 && tr >= tg && tg >= tb
+        const head = isHead || (qx < 470 && qy > 250 && qy < 700) || (qx > 300 && qx < 640 && qy > 600 && qy < 880)
+        const legs = isLeg || (!isArm && qx > 350 && qx < 1090 && qy > 830)
+        const garm = isArm || isLeg || (qx < 350 && qy > 690) || legs || (qx > 900 && qx < 1290 && qy > 590) || (qx > 1290 && qy > 580) || (qx < 1290 && qy < 250)
+        const hairc = qx > 1290 && qy < 250
+        const rpTop = slRp && qx >= 1104 && qy >= 896, rpBot = slRp && qx >= 352 && qx < 1088 && qy >= 896
+        const vy0 = veeKind === 2 ? 920 : 814, vt = clamp((qy - vy0) / (1076 - vy0), 0, 1), vhw = veeKind === 2 ? 10 + 36 * vt : 12 + 60 * vt
+        const vee = veeKind > 0 && qy > vy0 && qy < 1076 && Math.abs(qx - 172) < vhw
+        const shade = clamp((Math.max(lum, 0.004) / 0.055) ** 0.55, 0.52, 1.32)
+        let rr = tr, rg = tg, rb = tb
+        const eyeUv = wVal > 511 && isHead && qx > 18 && qx < 282 && qy > 725 && qy < 797
+        if (eyeUv) { if (lum >= 0.03) { const ek = lum * (skinC[0] * 0.2126 + skinC[1] * 0.7152 + skinC[2] * 0.0722) ** 0.65; rr = 1.04 * ek; rg = 0.98 * ek; rb = 0.91 * ek } }
+        else if (skin) { rr = tr * skinC[0]; rg = tg * skinC[1]; rb = tb * skinC[2] }
+        else if (hairc || (head && lum >= 0.03 && lum < 0.14)) { const hk = clamp(lum / 0.05, 0.4, 2.2); rr = hairC[0] * hk; rg = hairC[1] * hk; rb = hairC[2] * hk }
+        else if (isInmate && !isHead && !hairc && !(isLeg && lum < 0.025)) {
+          const tieUv = qx > 190 && qx < 300 && qy > 385 && qy < 495, ik = tieUv ? 1 : clamp((Math.max(lum, 0.004) / 0.08) ** 0.16, 0.8, 1)
+          rr = topC[0] * ik; rg = topC[1] * ik; rb = topC[2] * ik
+          const cp = Math.min(1, 0.46 / Math.max(1e-4, rr, rg, rb)); rr *= cp; rg *= cp; rb *= cp
+        } else if (isGuard && !isHead && !hairc) {
+          if (isLeg && lum < 0.025) rr = rg = rb = 0.012
+          else { const gk = clamp(shade, 0.45, 1); rr = topC[0] * gk; rg = topC[1] * gk; rb = topC[2] * gk }
+        } else if (rpTop && lum < 0.48) { rr = topC[0] * shade; rg = topC[1] * shade; rb = topC[2] * shade }
+        else if (rpBot && lum < 0.48) { rr = botC[0] * shade; rg = botC[1] * shade; rb = botC[2] * shade }
+        else if (garm && !head && lum >= 0.5 && sat < 0.35 && legs) { rr = botC[0] * 1.12; rg = botC[1] * 1.12; rb = botC[2] * 1.12 }
+        else if (garm && !head && vee) {
+          if (sat < 0.24) { const u = clamp((lum - 0.05) / 0.4, 0, 1), vk = 0.84 + 0.16 * u * u * (3 - 2 * u); rr = 0.72 * vk; rg = 0.70 * vk; rb = 0.66 * vk }
+        } else if (garm && !head && !vee && sat < 0.3 && lum >= 0.48 && qy > 940 && qx > 350 && qx < 1290) { rr = botC[0] * 1.12; rg = botC[1] * 1.12; rb = botC[2] * 1.12 }
+        else if (garm && !head && lum < 0.48) { const pl = legs ? botC : topC; rr = pl[0] * shade; rg = pl[1] * shade; rb = pl[2] * shade }
+        const cap = Math.min(1, 0.72 / Math.max(1e-4, rr, rg, rb))
+        rr = rr * cap * tl[0]; rg = rg * cap * tl[1]; rb = rb * cap * tl[2]
+        out[o] = slSrgbLut[clamp(Math.round(rr * 1024), 0, 1024)]
+        out[o + 1] = slSrgbLut[clamp(Math.round(rg * 1024), 0, 1024)]
+        out[o + 2] = slSrgbLut[clamp(Math.round(rb * 1024), 0, 1024)]
+        out[o + 3] = raw[o + 3]
+      }
+    } else {
+      for (let p = 0; p < 65536; p++) {
+        const o = p * 4
+        out[o] = slSrgbLut[clamp(Math.round(slLinLut[raw[o]] * tl[0] * 1024), 0, 1024)]
+        out[o + 1] = slSrgbLut[clamp(Math.round(slLinLut[raw[o + 1]] * tl[1] * 1024), 0, 1024)]
+        out[o + 2] = slSrgbLut[clamp(Math.round(slLinLut[raw[o + 2]] * tl[2] * 1024), 0, 1024)]
+        out[o + 3] = raw[o + 3]
+      }
+    }
+    if (slBakedMaps.size >= 6) { const oldK = slBakedMaps.keys().next().value; slBakedMaps.get(oldK)?.dispose(); slBakedMaps.delete(oldK) }
+    const tex = new THREE.DataTexture(out, 256, 256, THREE.RGBAFormat)
+    tex.colorSpace = THREE.SRGBColorSpace; tex.flipY = !!srcMap.flipY; tex.wrapS = srcMap.wrapS; tex.wrapT = srcMap.wrapT; tex.needsUpdate = true
+    slBakedMaps.set(key, tex)
+    return tex
+  } catch (e) { return srcMap }
+}
+
+function ropeStreetDispose(v) {
+  if (!v) return
+  v.mesh.removeFromParent()
+  v.mesh.traverse(n => {
+    if (n.isSkinnedMesh) n.skeleton?.dispose()
+    if (n.material) { if (Array.isArray(n.material)) n.material.forEach(m => m?.dispose()); else n.material.dispose() }
+  })
+}
+
+function ropeStreetEnsure(by, ag, T_sl) {
+  if (!slKit || !avatarGroup) return null
+  const km = slBodyOf(slKit, ag)
+  if (!km?.scene) return null
+  let v = ropeStreetRigs.get(by)
+  if (v && v.agId === ag.id) { if (v.mesh.parent !== avatarGroup) avatarGroup.add(v.mesh); return v }
+  if (v) { ropeStreetDispose(v); ropeStreetRigs.delete(by) }
+  const inst = cloneSkinned(km.scene), lk = ag.dancer ? null : (ag.look || slLookForAgent(ag))
+  const c = km.look ? slLookOf(ag.tint || [1, 1, 1], km, lk) : null, bh = c ? c[4] : 1, bw = c ? c[5] : 1
+  const tint = ag.dancer && slKit.dancer ? slDancerTint(ag, T_sl) : ag.shimmer ? slShimmer(ag, T_sl) : ag.tint
+  const mapSrc = km.mapImage ? new THREE.Source(km.mapImage) : null
+  inst.traverse(n => {
+    if (!n.isMesh) return
+    n.frustumCulled = false; n.castShadow = true; n.receiveShadow = true
+    const m = n.material = n.material.clone()
+    if (mapSrc && m.map) { const tm = m.map.clone(); tm.source = mapSrc; tm.needsUpdate = true; m.map = tm }
+    if (m.map && (km.look || tint)) m.map = slBakeLookMap(km, m.map, tint, lk)
+  })
+  const lods = rigLods(inst)
+  if (lods.length) lods.forEach((m, i) => { if (m) m.visible = i === 0 })
+  inst.rotation.y = Math.PI
+  inst.scale.set(bw, bh, bw)
+  inst.position.y = (-0.9 - (km.footY || 0)) * bh
+  inst.userData.y = inst.position.y
+  const mesh = new THREE.Group(); mesh.add(inst); mesh.visible = false
+  const rig = rigParts(inst, RIG_CIV); rig.lod = 0
+  ropeRestOf(rig)
+  const idleClip = slKit.clips?.find(cl => cl.name === 'cower' || cl.name === 'idle')
+  if (idleClip) { const act = rig.mixer.clipAction(idleClip); act.play(); rig.mixer.update(0) }
+  if (ag.hat && slKit.acc?.[ag.hat]) {
+    const hb = rig.bones.get('Head'), srcIm = slKit.acc[ag.hat]
+    if (hb && srcIm) {
+      const pal = SL_HAT_COLS[ag.hat] || SL_HAT_COLS.hat_cap, hm = srcIm.material.clone()
+      hm.color.setHex(ag.hatCol ?? pal[slHash(ag.id, 71) % pal.length])
+      const hatM = new THREE.Mesh(srcIm.geometry, hm); hatM.castShadow = false; hatM.receiveShadow = true; hb.add(hatM)
+    }
+  }
+  inkPrepare(mesh)
+  mesh.traverse(n => { if (n.material && !Array.isArray(n.material) && !n.material.userData.ghostDither && !n.material.userData.faustEye) ghostMaterial(n.material, n); if (n.isSkinnedMesh) depthFor(n) })
+  avatarGroup.add(mesh)
+  const av = { mesh, rig, spec: { r: 0.36, h: 0.54 }, goreMask: 0 }
+  v = { agId: ag.id, mesh, inst, rig, av }
+  ropeStreetRigs.set(by, v)
+  return v
+}
+
+function ropeStreetFrame(T) {
+  ropeStreetLive.clear()
+  if (!partsGrabbed.size || !slKit) {
+    if (ropeStreetRigs.size) {
+      for (const v of ropeStreetRigs.values()) ropeStreetDispose(v)
+      ropeStreetRigs.clear()
+    }
+    return
+  }
+  const T_sl = slNow(), tSec = T / 1000, seenBy = new Set()
+  for (const r of partsGrabbed.values()) {
+    if (r.kind !== 8 || r.what || r.t > T_sl || T_sl - r.t >= STREET.backS * 1000) continue
+    let ag = partsAgent(r.id)
+    if (!ag && slState && Number.isFinite(r.x) && Number.isFinite(r.z)) {
+      const A = slState.S * 48
+      if (Math.abs(r.x) < A && Math.abs(r.z) < A) slCell(Math.floor((r.x + A) / 96), Math.floor((r.z + A) / 96))
+      else slSubCellsIn(r.x, r.z, r.x, r.z, [])
+      ag = partsAgent(r.id)
+    }
+    if (!ag || ag.kind === SL_K.stray) continue
+    seenBy.add(r.by)
+    const v = ropeStreetEnsure(r.by, ag, T_sl)
+    if (!v) continue
+    const H = partsHolder(r.by, partsHolderTmp)
+    if (!H) { v.mesh.visible = false; continue }
+    const [k, a0] = partsActOf(r.by), key = 's' + r.by, prev = ropeStates.get(key)
+    const throwing = k === 2 && prev && tSec - prev.t < 0.25
+    if (!sweepCode(k) && !throwing) { v.mesh.visible = false; continue }
+    const hm = avatars.get(r.by)?.mesh, yaw = hm ? hm.rotation.y : H.yaw
+    const C = GAME.participant(r.by, 0) || ROPE_C, hPos = { x: H.x, y: H.y, z: H.z, yaw }
+    const age = sweepCode(k) ? sweepAge(r.by, k, a0) : SWEEP.T + 0.5
+    const [gMid, gL, gR] = ropeV.slice(15, 18)
+    const P = ropeHolderGrip(r.by, sweepCode(k) ? k : prev.code, age, hPos, C, gMid, gL, gR)
+    const rest = ropeRestOf(v.rig), L = rest ? rest.L : ROPE_DEFAULT_L
+    if (k === 14 && age < SWEEP.from) {
+      const p0 = partsCarryAt(r.by, H.x, H.y, H.z, yaw, C, 'scruff', 0.32, [0, 0, 0])
+      v.mesh.position.set(p0[0], p0[1], p0[2]); v.mesh.rotation.set(0, yaw + Math.PI, 0, 'YXZ')
+    }
+    const st = ropeStep(key, r.by, -1, ag.id, sweepCode(k) ? k : prev.code, age, hPos, C, gMid.x, gMid.y, gMid.z, P, L, tSec)
+    v.av.goreMask = partsGoreOf(ag.id)
+    v.mesh.visible = true
+    ropePose(v.av, v.rig, st, gL, gR, k === 14 ? partsEase(age / SWEEP.from) : 1)
+    ropeStreetLive.set(ag.id, st)
+  }
+  for (const [by, v] of ropeStreetRigs) if (!seenBy.has(by)) {
+    ropeStreetDispose(v); ropeStreetRigs.delete(by)
+  }
+}
+
+function ropeStreetPose(ag, r, h, o, t) {
+  if (r.what) return
+  const st = ropeStreetLive.get(ag.id)
+  if (st) {
+    o.ragdoll = true; o.x = st.px[2]; o.y = Math.max(0, st.py[2] - 0.9); o.z = st.pz[2]; o.yaw = st.psi
+    return
+  }
   const [k, a0] = partsActOf(r.by)
   if (!sweepCode(k)) return
-  const age = sweepAge(r.by, k, a0), P = sweepPose(k, age, h.x, h.y, h.z, h.yaw, NOODLE_C, false), B = noodleBend('s' + r.by, k, age, h.yaw, t / 1000), d = B.d
-  const ps = P.psi + d * NOODLE.lead, ce = Math.cos(P.e), w = k === 14 ? partsEase(age / SWEEP.from) : 1, a = NOODLE.ankle
-  o.x += (P.g[0] - Math.sin(ps) * ce * a - o.x) * w; o.y += (P.g[1] - Math.sin(P.e) * a - o.y) * w; o.z += (P.g[2] - Math.cos(ps) * ce * a - o.z) * w
-  o.yaw += partsWrap(ps - o.yaw) * w; o.pitch = (o.pitch || 0) + (Math.PI / 2 - P.e - (o.pitch || 0)) * w
-  o.clip = 'noodle' + clamp(Math.round(B.g / NOODLE.sag * NOODLE.levels), 0, NOODLE.levels); o.ct = (clamp(-d * (1 - NOODLE.lead) / NOODLE.bake, -1, 1) + 1) / 2
-}
-const noodleV = Array.from({ length: 6 }, () => new THREE.Vector3()), noodleQ = Array.from({ length: 4 }, () => new THREE.Quaternion())
-function noodleBones(get, beta, X, Y, Z, w, keep, sag = 0) {
-  const N = NOODLE, [p0, p1, dir] = noodleV, [pq, dq, iq] = noodleQ
-  const turn = (bn, ang, dn = 0) => { const b = get(bn); if (!b?.parent) return; keep?.(b); b.parent.getWorldQuaternion(pq); dq.setFromAxisAngle(Z, ang * w); iq.setFromAxisAngle(X, dn * w); dq.multiply(iq); iq.copy(pq).invert().multiply(dq).multiply(pq); b.quaternion.premultiply(iq) }
-  const aim = (bn, kn, to, k) => {
-    const b = get(bn), kid = get(kn)
-    if (!b?.parent || !kid) return
-    keep?.(b); b.getWorldPosition(p0); kid.getWorldPosition(p1)
-    if (p1.sub(p0).lengthSq() < 1e-8) return
-    dq.setFromUnitVectors(p1.normalize(), to); iq.identity().slerp(dq, k * w); b.parent.getWorldQuaternion(pq); dq.copy(pq).invert().multiply(iq).multiply(pq); b.quaternion.premultiply(dq)
-  }
-  const mid = get('pelvis') || get('spine_01'), side = bn => { const b = get(bn); if (!b || !mid) return 0; b.getWorldPosition(p0); mid.getWorldPosition(p1); return Math.sign(p0.sub(p1).dot(X)) }
-  for (const s of ['l', 'r']) {
-    dir.copy(Y).multiplyScalar(-1).addScaledVector(X, side('thigh_' + s) * 0.05).normalize()
-    aim('thigh_' + s, 'calf_' + s, dir, 0.9); aim('calf_' + s, 'foot_' + s, dir, 0.9)
-  }
-  const hips = N.chain[0][1] * beta, hs = N.chain[0][1] * sag
-  turn('pelvis', hips, hs); turn('thigh_l', -hips, -hs); turn('thigh_r', -hips, -hs)
-  for (let i = 1; i < N.chain.length; i++) turn(N.chain[i][0], N.chain[i][1] * beta, N.chain[i][1] * sag)
-  const ab = beta * (1 + N.arm), c = Math.cos(ab), sn = Math.sin(ab), ga = sag * 1.3, cg = Math.cos(ga), sg = Math.sin(ga)
-  for (const s of ['l', 'r']) {
-    const sx = side('upperarm_' + s) * 0.3
-    dir.copy(X).multiplyScalar(sx * c - sn * cg).addScaledVector(Y, sx * sn + c * cg).addScaledVector(Z, sg).normalize()
-    aim('upperarm_' + s, 'lowerarm_' + s, dir, 0.85); aim('lowerarm_' + s, 'hand_' + s, dir, 0.6)
-  }
-}
-function noodleRig(a, R, beta, w, sag) {
-  const m = a.mesh, [, , , X, Y, Z] = noodleV, q = noodleQ[3]
-  m.updateMatrixWorld(true); m.getWorldQuaternion(q)
-  X.set(1, 0, 0).applyQuaternion(q); Y.set(0, 1, 0).applyQuaternion(q); Z.set(0, 0, 1).applyQuaternion(q)
-  noodleBones(n => R.bones.get(n), beta, X, Y, Z, w, null, sag)
-}
-function slNoodlePose(skel, root, u, sag) {
-  const by = new Map(skel.bones.map(b => [b.name.replace(/\./g, ''), b])), saved = [], seen = new Set()
-  root.updateMatrixWorld(true)
-  noodleBones(n => by.get(n), (2 * u - 1) * NOODLE.bake, new THREE.Vector3(1, 0, 0), new THREE.Vector3(0, 1, 0), new THREE.Vector3(0, 0, 1), 1, b => { if (!seen.has(b)) { seen.add(b); saved.push([b, b.quaternion.clone(), null]) } }, sag * NOODLE.sag)
-  return saved
+  const age = sweepAge(r.by, k, a0), P = sweepPersonPose(r.by, k, age, h.x, h.y, h.z, h.yaw, ROPE_C), w = k === 14 ? partsEase(age / SWEEP.from) : 1
+  o.x += (P.g[0] - o.x) * w; o.y += (Math.max(0, P.g[1] - 0.9 * P.relax) - o.y) * w; o.z += (P.g[2] - o.z) * w; o.yaw += partsWrap(P.psi - o.yaw) * w
 }
 function throwAs(c, o, sty, k) {
   const S = THROW_STYLE[sty], s = S.speed * Math.min(1, Math.sqrt(S.mass / Math.max(0.05, o.K.mass))), [yaw, pitch] = aimAngles(c, 40), h = halfOf(o.K, o.R || 0.5)
@@ -59069,8 +59667,8 @@ function partsCarryHeld(a) {
 function partsCharAt(c, h) {
   const [k, age] = partsActOf(c.id)
   if (!sweepCode(k)) return partsCarryAt(c.id, c.x, c.y, c.z, c.yaw, c, 'scruff', h.r)
-  const P = sweepPose(k, age, c.x, c.y, c.z, c.yaw, c, false), hh = h.h + h.r - NOODLE.ankle
-  return [P.g[0] + P.u[0] * hh, P.g[1] + P.u[1] * hh, P.g[2] + P.u[2] * hh]
+  const P = sweepPersonPose(undefined, k, age, c.x, c.y, c.z, c.yaw, c), hh = h.h + h.r - ROPE_ANKLE, rl = P.relax
+  return [P.g[0] + P.u[0] * hh * (1 - 0.72 * rl), Math.max(c.y - c.h - c.r + 0.55, P.g[1] + P.u[1] * hh * (1 - rl) - 0.65 * rl), P.g[2] + P.u[2] * hh * (1 - 0.72 * rl)]
 }
 
 function partsMask(cur) {
@@ -65218,7 +65816,7 @@ function slPose(ag, t, o) {
     if (t >= fz.t0 && fz.st === slState && slState.byId.get(ag.id)?.at(-1) === fz.r && !slGone.has(fz.r.key)) return Object.assign(o, fz.p)
     slFrozen.delete(ag.id)
   }
-  o.y = 0; o.scale = 1; o.down = false; o.hidden = false; o.rec = null; o.lieRoll = 0; o.roll = 0; o.pitch = 0; o.dead = false; o.fw = 0; o.fwOwn = 0; o.cv = null; o.food = null
+  o.y = 0; o.scale = 1; o.down = false; o.hidden = false; o.ragdoll = false; o.rec = null; o.lieRoll = 0; o.roll = 0; o.pitch = 0; o.dead = false; o.fw = 0; o.fwOwn = 0; o.cv = null; o.food = null
   if (ag.prison !== undefined && ((faustPrisonGuardMask() >>> ag.prison) & 1)) { o.hidden = true; o.scale = 0; o.x = ag.x; o.z = ag.z; o.yaw = ag.yaw; return o }
   if (ag.prisonRiotSlot !== undefined && ((faustPrisonInmateMask() >>> ((ag.prisonTier - 2) * 6 + ag.prisonRiotSlot)) & 1)) { o.hidden = true; o.scale = 0; o.x = ag.x; o.z = ag.z; o.yaw = ag.yaw; return o }
   const ck = ag.carrier ? carriers.get(ag.carrier) : null
@@ -66706,7 +67304,7 @@ function slBuildAccMeshes(root) {
 }
 const slAccH = new Float32Array(6), slAccQ = new THREE.Quaternion(), slAccV = new THREE.Vector3(), slAccUp = new THREE.Vector3(0, 1, 0)
 function slAccDraw(kit, ag, K, p, agLook, gone) {
-  const acc = kit.acc; if (!acc || p.down || p.dead) return
+  const acc = kit.acc; if (!acc || p.ragdoll || p.down || p.dead) return
   const C = K && K.clips.get(p.clip); if (!C) return
   const s = p.scale * (agLook ? agLook[4] : 1), bw = agLook ? agLook[5] : 1
   const c = Math.cos(p.yaw), sn = Math.sin(p.yaw), lift = C.abs ? 0 : -(K.footY || 0) * s
@@ -66874,7 +67472,6 @@ const SL_DOG_PAWS = [
   ['BackLowerLeg.L', 'IKBackLeg.L'], ['BackLowerLeg.R', 'IKBackLeg.R'],
 ]
 function slBakePose(skel, root, kind, u, t, dogPaws) {
-  if (kind.startsWith('noodle')) return slNoodlePose(skel, root, u, +kind.slice(6) / NOODLE.levels)
   const rows = SL_POSE_D[kind]
   if (!rows) return null
   const DEG = Math.PI / 180, E = new THREE.Euler(0, 0, 0, 'XYZ'), Q = new THREE.Quaternion(), Q0 = new THREE.Quaternion()
@@ -66926,7 +67523,6 @@ function* slSkinnedSteps(g, clipSrc, want, cap, tag, out, mapImage) {
   const sitSrc = list.find(l => l.name === 'sit')
   if (sitSrc && !list.some(l => l.name === 'sit_cower')) list.push({ name: 'sit_cower', c: sitSrc.c, fps: 15, loop: 1, n: 12, dur: 0.8, pose: 'sit_cower' })
   const normB = s => s.replace(/\./g, ''), isDog = skel.bones.some(b => normB(b.name) === 'FrontUpperLegL'), idleSrc = list.find(l => l.name === 'idle')
-  if (!isDog && idleSrc && tag !== 'dancer') for (let k = 0; k <= NOODLE.levels; k++) list.push({ name: 'noodle' + k, c: idleSrc.c, fps: 15, loop: 0, n: 9, dur: 1, pose: 'noodle' + k })
   let dogPaws = null
   if (isDog && idleSrc) {
     mixer.stopAllAction(); const ia = mixer.clipAction(idleSrc.c); ia.play(); ia.time = 0; mixer.update(0); root.updateMatrixWorld(true)
@@ -66949,7 +67545,7 @@ function* slSkinnedSteps(g, clipSrc, want, cap, tag, out, mapImage) {
     const CR = rb >= 0 && civAcc ? (clips.get(l.name).handR = new Float32Array(l.n * 6)) : null
     for (let f = 0; f < l.n; f++) {
       const u = l.loop ? f / l.n : f / (l.n - 1)
-      act.time = l.pose === 'dog_down' || /^noodle/.test(l.pose) ? 0 : u * l.c.duration; mixer.update(0)
+      act.time = l.pose === 'dog_down' ? 0 : u * l.c.duration; mixer.update(0)
       const saved = l.pose ? slBakePose(skel, root, l.pose, u, act.time, dogPaws) : l.name === 'death' && !isDog ? slBakePose(skel, root, 'death', u, act.time, null) : null
       root.updateMatrixWorld(true); skel.update()
       if (CH) { const e = skel.bones[hb].matrixWorld.elements; CH.set([e[12], e[13], e[14], e[4], e[5], e[6]], f * 6) }
@@ -67023,7 +67619,7 @@ function* slSkinnedSteps(g, clipSrc, want, cap, tag, out, mapImage) {
   if (idle) { mixer.stopAllAction(); const a = mixer.clipAction(idle.c); a.play(); a.time = 0; mixer.update(0); root.updateMatrixWorld(true); const b = yield* boundsSteps(root); if (b && Number.isFinite(b.minY)) footY = b.minY }
   mixer.stopAllAction(); mixer.uncacheRoot(root)
   for (const [k, C] of clips) C.abs = /^cycle/.test(k)
-  Object.assign(out, { tex, clips, ims, nb, rows, footY, look: !!tag && tag !== 'dancer' && !mapImage, fem: !!tag && tag[0] === 'f', dress: tag === 'f_dress', vee: /^m_(suit|coat|worker|heavy|trench|vagrant)$/.test(tag) ? 768 : tag === 'f_suit' ? 256 : 0 })
+  Object.assign(out, { tex, clips, ims, nb, rows, footY, look: !!tag && tag !== 'dancer' && !mapImage, fem: !!tag && tag[0] === 'f', dress: tag === 'f_dress', vee: /^m_(suit|coat|worker|heavy|trench|vagrant)$/.test(tag) ? 768 : tag === 'f_suit' ? 256 : 0, scene: g.scene, mapImage, tag })
 }
 function slPart(g, name, cap, metal) {
   const node = g.scene.getObjectByName(name); if (!node) return null
@@ -67163,6 +67759,7 @@ function slShimmer(ag, T) {
   return slShim
 }
 function slPlume(kit, ag, p) {
+  if (p.ragdoll) return
   const K = slBodyOf(kit, ag), C = K && K.clips.get(p.clip), im = kit.plume
   if (!C || !C.head || !im || im.count >= im.instanceMatrix.count) return
   const f = (p.ct / C.dur - Math.floor(p.ct / C.dur)) * C.n, a = Math.floor(f) % C.n, b = (a + 1) % C.n, w = f - Math.floor(f), H = C.head
@@ -67221,7 +67818,7 @@ function slFrameOf(kitm, name, ct, out, i) {
   out.array[i * 4] = C.row + Math.min(a, C.n - 1); out.array[i * 4 + 1] = C.row + b; out.array[i * 4 + 2] = f - a; out.array[i * 4 + 3] = 0
 }
 function slDrawSkinned(kitm, p, d, tint, scale = 1, gone = 0, agLook = null) {
-  if (((gone | 0) & 12) === 12) return
+  if (p.ragdoll || ((gone | 0) & 12) === 12) return
   const L = STREET.qualityLod[settings.quality] || STREET.lod, k = d < L[0] ? 0 : d < L[1] ? 1 : d < L[2] ? 2 : 3, im = kitm.ims[Math.min(k, kitm.ims.length - 1)]
   let bw = 1
   if (kitm.look && (agLook || tint)) { const c = slLookOf(tint, kitm, agLook); scale *= c[4]; bw = c[5] }
