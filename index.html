@@ -2865,7 +2865,7 @@ const RING_BASE = { side: 'freaks', hidden: true, atk: 'Jab', jump: 6 }
 const MANIAK_BASE = {
   name: 'The Maniak', side: 'maniak', primary: 'Haymaker', r: 0.48, h: 0.50, model: 'maniak', speed: 7.4, jump: 8.6, hp: 150, color: 0xe8e2d4,
   role: TEXT.roles['The Maniak'],
-  sprintSpd: 11.5, runSpd: 6, grip: { acc: 55, stop: 38, whip: 3 }, gaitGap: { lo: 1.5, hi: 4.79, up: 3.47, down: 3.15 },
+  sprintSpd: 11.5, runSpd: 6, grip: { acc: 55, stop: 38, whip: 3, turn: 30 }, gaitGap: { lo: 1.5, hi: 4.79, up: 3.47, down: 3.15 },
   spring: { full: 1.15, k: 3.4, hop: 6.6 }, leapSmash: true, mantle: true, smash: { speed: 18, r: 2.4, depth: 0.35 },
   poise: { at: 20, down: 24, armour: 2, push: 3.2, stagger: 0.35, fade: 0.6, window: 2, chain: 3, immune: 1.5 },
   swing: { range: 60, pace: 24 }, hurl: { speed: 20, dmg: 0, reach: 1.5 },
@@ -3861,7 +3861,7 @@ function rigAnimate(a, want, dt, t) {
     once = name === K.jump; fade = name === K.jump ? 0.08 : fade
   }
   else if (M.boxGuard && R.lod < 2 && v < BOX_STEP.max * (R.name === K.idle ? 1 : 0.85)) name = K.idle
-  else if (M.stops && v > 0.6 && (R.over?.settle ? R.brakeDv < -2 : R.brakeDv < -18 && R.brakeT > 0.05 && [K.jog, K.run, K.sprint].includes(R.name) && !rigStopHold(a, R))) name = K.idle
+  else if (M.stops && v > 0.6 && a.halt && (R.over?.settle ? R.brakeDv < -2 : R.brakeDv < -18 && R.brakeT > 0.05 && [K.jog, K.run, K.sprint].includes(R.name) && !rigStopHold(a, R))) name = K.idle
   else if (want === 1 || want === 'crouchRun' || !standCarry && v > 0.6) {
     const P = M.pace, Gt = M.gaits, walk = P.walk * H, run = P.run * H, sprint = P.sprint * H, at = Gt?.sprintAt ? Gt.sprintAt * H : (run + sprint) / 2
     if (Gt?.at) { const G = ['walk', ...Object.keys(Gt.at)], cur = G.indexOf(R.gait); let g = 0; for (let i = 1; i < G.length; i++) if (v >= Gt.at[G[i]] * H * (cur >= i ? 1 - Gt.band : 1)) g = i; R.gait = G[g] }
@@ -3870,7 +3870,7 @@ function rigAnimate(a, want, dt, t) {
     name = K[R.gait]; rate = clamp(v / (P[R.gait] * H), lo, hi)
   }
   if (M.dances && name === K.idle && !(a.dying >= 0)) { name = perfDance(a); fade = 0.35 }
-  if (R.over?.settle && (name !== K.idle || airborne)) { if (airborne) R.over = null; else if (!(R.over.until <= t + 150)) R.over.until = t + 150 }
+  if (R.over?.settle && (name !== K.idle || airborne || !a.halt)) { const out = a.halt ? 150 : 60; if (airborne) R.over = null; else if (!(R.over.until <= t + out)) R.over.until = t + out }
   if (airborne && !R.wasAir) { R.airAt = t; R.airVyMin = 0 }
   if (airborne) R.airVyMin = Math.min(R.airVyMin || 0, a.airVy || 0)
   const hardK = R.wasAir && !airborne && -(R.airVyMin || 0) > HARD_LAND.from ? clamp((-R.airVyMin - HARD_LAND.from) / (HARD_LAND.full - HARD_LAND.from), 0, 1) : -1
@@ -3899,7 +3899,7 @@ function rigAnimate(a, want, dt, t) {
     const prev = R.base, gaits = [K.walk, K.jog, K.run, K.sprint, K.crouchRun]
     const blendW = next.isRunning() ? next.getEffectiveWeight() : 0
     if (prev && name === K.idle && gaits.includes(R.name)) { prev.timeScale = 0; fade = Math.min(fade, 0.15) }
-    if (prev && name === K.idle && M.stops && [K.jog, K.run, K.sprint].includes(R.name) && !R.over && !airborne && !hold && !a.held?.visible) {
+    if (prev && name === K.idle && M.stops && a.halt && [K.jog, K.run, K.sprint].includes(R.name) && !R.over && !airborne && !hold && !a.held?.visible) {
       const ov = rigStopPick(a, R, M, t, t < (a.holdTo || 0) ? 0 : dt)
       if (ov) R.over = ov
     }
@@ -31369,6 +31369,7 @@ function applyIntent(c, inp, dt) {
   const gap = GAME.participantOf(c)?.gaitGap
   if (gap && c.grounded && !c.dashing && c.swK >= 1) { const s = Math.hypot(mx, mz); c.gapUp = s >= gap.hi || s > gap.lo && s >= (c.gapUp ? gap.down : gap.up); if (s > gap.lo && s < gap.hi) { const k = (c.gapUp ? gap.hi : gap.lo) / s; mx *= k; mz *= k } }
   const sm = Math.hypot(mx, mz)
+  c.halt = sm < 0.1
   if (ram && S.cap && !c.dashing && sm > 0.1) {
     const H = sweepHits(c, c.x, c.y, c.z, c.x + mx * TICK, c.y, c.z + mz * TICK, G_OBJ), B = H.get_m_hitCollisionObjects(), F = H.get_m_hitFractions()
     let lim = Infinity
@@ -31390,8 +31391,9 @@ function applyIntent(c, inp, dt) {
     mx = c.vx - CX + dx * k; mz = c.vz - CZ + dz * k
   }
   else if (!c.bot && c.grounded && !c.dashing && !c.tie && GAME.participantOf(c)?.grip) {
-    const G = GAME.participantOf(c).grip, rx = (c.vx || 0) - CX, rz = (c.vz || 0) - CZ, sk = c.springT > SPRING_TAP ? (e => 1 - (1 - CHARGE_RUN) * e * e * (3 - 2 * e))(clamp((c.springT - SPRING_TAP) / CHARGE_EASE, 0, 1)) : 1, live = c.gripLive && Math.hypot(rx, rz) > Math.hypot(c.gripVx, c.gripVz) * sk - 1, vx = live ? c.gripVx : rx, vz = live ? c.gripVz : rz, dx = mx - vx, dz = mz - vz, d = Math.hypot(dx, dz), acc = (Math.hypot(mx, mz) < 0.1 ? G.stop : G.acc) * dt, k = d > acc ? acc / d : 1
-    mx = vx + dx * k; mz = vz + dz * k; c.gripVx = mx; c.gripVz = mz; c.gripOn = true
+    const G = GAME.participantOf(c).grip, rx = (c.vx || 0) - CX, rz = (c.vz || 0) - CZ, sk = c.springT > SPRING_TAP ? (e => 1 - (1 - CHARGE_RUN) * e * e * (3 - 2 * e))(clamp((c.springT - SPRING_TAP) / CHARGE_EASE, 0, 1)) : 1, live = c.gripLive && Math.hypot(rx, rz) > Math.hypot(c.gripVx, c.gripVz) * sk - 1, vx = live ? c.gripVx : rx, vz = live ? c.gripVz : rz, s0 = Math.hypot(vx, vz), s1 = Math.hypot(mx, mz), acc = (s1 < 0.1 ? G.stop : G.acc) * dt, sp = s0 + clamp(s1 - s0, -acc, acc), h0 = Math.atan2(vx, vz)
+    const h = s1 < 0.1 ? h0 : s0 < 0.5 ? Math.atan2(mx, mz) : h0 + clamp(wrapPi(Math.atan2(mx, mz) - h0), -(G.turn ?? Infinity) * dt, (G.turn ?? Infinity) * dt)
+    mx = sp * Math.sin(h); mz = sp * Math.cos(h); c.gripVx = mx; c.gripVz = mz; c.gripOn = true
   }
   else if (c.bot && !c.dashing && !c.tie) {
     const vx = (c.vx || 0) - CX, vz = (c.vz || 0) - CZ, dx = mx - vx, dz = mz - vz, d = Math.hypot(dx, dz), acc = (c.rushK > 0 ? ROLE.rush.acc : rowOf(c).accel ?? BOT_ACC) * dt, k = d > acc ? acc / d : 1
@@ -57437,7 +57439,7 @@ function remoteAt(t) {
     out.push({ id, x: s.x + tr.ox, y: s.y + tr.oy, z: s.z + tr.oz, ox: tr.ox, oy: tr.oy, oz: tr.oz,
                yaw: q[F.yaw] + dy * k, face: qf + (wrapPi(pf - qf) || 0) * k, vx: p[F.vx], vz: p[F.vz], hp: p[F.hp], dead: p[F.dead], cid: looksCidOf(p[F.cid], p[F.disg]), disg: p[F.disg] || 0, post: p[F.post] || 0, smk: p[F.smk] >= q[F.smk] ? lerp(q[F.smk] || 0, p[F.smk] || 0, k) : p[F.smk] || 0, kills: p[F.kills] | 0,
                prot: p[F.prot] || 0, anim: p[F.anim] >= 0 && p[F.anim] < 7 ? p[F.anim] | 0 : 0, pow: p[F.pow] || 0, markT: p[F.markT] || 0, web: p[F.web] || 0, jl: p[F.jLock] || 0, swim: p[F.swim] | 0,
-               cap: p[F.cap] || 0, gun: p[F.gun] | 0, move: p[F.move] || 0, springT: p[F.leapCharge] || 0, hayAge: p[F.hay] >= q[F.hay] ? lerp(q[F.hay] || 0, p[F.hay] || 0, k) : p[F.hay] || 0, chainNet: chainBetween(q[F.chain], p[F.chain], k),
+               cap: p[F.cap] || 0, gun: p[F.gun] | 0, move: p[F.move] || 0, mv: p[F.mv] | 0, springT: p[F.leapCharge] || 0, hayAge: p[F.hay] >= q[F.hay] ? lerp(q[F.hay] || 0, p[F.hay] || 0, k) : p[F.hay] || 0, chainNet: chainBetween(q[F.chain], p[F.chain], k),
                prof: p[F.prof] | 0, sprof: p[F.sprof] | 0, vy: p[F.vy], mark: effId(p[F.mark]), grab: p[F.grab] | 0, act: p[F.act] || 0, gm: p[F.gm] | 0,
                ...(kd => ({ kdT: kd > 0 ? kd : 0, stagT: kd < 0 ? -kd : 0 }))(p[F.kd] > 0 && q[F.kd] > 0 && p[F.kd] <= q[F.kd] ? lerp(q[F.kd], p[F.kd], k) : p[F.kd] || 0) })
   }
@@ -58150,6 +58152,7 @@ const PLAYER_STATE = stateSchema([
   ['post', c => c.postHold ? 1 : 0],
   ['cash', c => c.cash | 0, (c, v) => { c.cash = Math.max(0, v | 0) }],
   ['lprof', c => GAME.participantOf(c)?.leapSmash ? profBits(c, 'Leap-smash') : 0, (c, v) => { c.lprof = v | 0 }],
+  ['mv', c => c.halt ? 0 : 1],
 ])
 GAME.schema = PLAYER_STATE
 
@@ -86553,6 +86556,7 @@ function draw(dt, t) {
       v.yaw = c.yaw; v.wy = c.wy; v.vx = c.vx; v.vz = c.vz; v.dead = c.dead
       v.cid = looksCid(c); v.disg = c.disguised ? 1 : 0; v.post = c.postHold ? 1 : 0; v.smk = c.smk || 0; v.prot = c.prot; v.anim = animOf(c); v.cap = c.cap | 0; v.web = c.web
       v.move = c.winIn ? 5 : c.mantle || c.mantleFall ? 4 : smashDiving(c) ? 3 : c.leap ? 2 : c.springT > SPRING_TAP ? 1 : 0
+      v.mv = c.halt ? 0 : 1
       v.chainNet = drawnChain(c, id); v.hayAge = c.hayAge || 0; v.springT = c.springT || 0; v.grab = partsPack(c); v.act = partsAct(c); v.gm = c.gm | 0
       v.gun = c.gun; v.pitch = c.pitch; v.hp = c.hp; v.kills = c.kills | 0; v.mark = c.mark; v.markT = c.markT; v.vy = c.vy; v.jl = c.jLock; v.swim = c.water | 0; v.kdT = c.kdT || 0; v.stagT = c.stagT || 0; v.ceil = false
       drawHostOthers.push(v)
@@ -86612,7 +86616,7 @@ function draw(dt, t) {
   const myHold = holdOf(NET.myId, me) || me.ceil && 'ceiling'
   avatars.get(NET.myId).moveState = me.moveNet !== undefined ? me.moveNet : me.winIn ? 5 : me.mantle || me.mantleFall ? 4 : smashDiving(me) ? 3 : me.leap ? 2 : me.springT > SPRING_TAP ? 1 : 0;
   avatars.get(NET.myId).moveCharge = clamp(((me.springT || 0) - SPRING_TAP) / (1.15 - SPRING_TAP), 0, 1);
-  avatars.get(NET.myId).airVy = me.vy || 0
+  avatars.get(NET.myId).airVy = me.vy || 0; avatars.get(NET.myId).halt = !(Math.hypot(input.f, input.r) > 0.1)
   avatars.get(NET.myId).chainState = isHost ? chainPack(me) : me.chainNet; avatars.get(NET.myId).hayAge = !isHost && me.pAge > 0 ? me.pAge : me.hayAge || 0; avatars.get(NET.myId).kdT = me.kdT || 0; avatars.get(NET.myId).stagT = me.stagT || 0
   const myTicks = simView() ? undefined : tickSamples.get(NET.myId) || []
   meMesh.rotation.y = GAME.view.faceYaw(NET.myId, me, animOf(me), fpView, t, dt, input.fire || input.alt, myTicks)
@@ -86646,7 +86650,7 @@ function draw(dt, t) {
     background.acc('ceil')
     const hold = holdOf(o.id, o) || o.ceil && 'ceiling'
     avatars.get(o.id).netOx = o.ox || 0; avatars.get(o.id).netOy = o.oy || 0; avatars.get(o.id).netOz = o.oz || 0
-    avatars.get(o.id).moveState = o.move;
+    avatars.get(o.id).moveState = o.move; avatars.get(o.id).halt = !o.mv;
     avatars.get(o.id).airVy = o.vy || 0;
     avatars.get(o.id).moveCharge = clamp(((o.springT || 0) - SPRING_TAP) / (1.15 - SPRING_TAP), 0, 1);
     avatars.get(o.id).chainState = o.chainNet;
