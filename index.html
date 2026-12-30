@@ -3856,9 +3856,10 @@ function rigAnimate(a, want, dt, t) {
   else if (want === 'crouch') { name = K.crouch; fade = 0.12 }
   else if (want === 'crouchRun' && !M.chargeGait) { name = K.crouchRun; rate = clamp(v / (M.pace.crouch * H), 0.6, 1.6) }
   else if (airborne) {
-    const rising = want === 2 || a.moveState === 2 && a.airVy > 0.6
-    name = t - (R.charged ?? -Infinity) < 2500 ? K.leap : K.jump && rising ? K.jump : K.fall
-    once = name === K.jump; fade = name === K.jump ? 0.08 : fade
+    const up = a.airVy || 0, airT = R.wasAir ? (t - (R.airAt ?? t)) / 1000 : 0
+    if (t - (R.charged ?? -Infinity) < 2500) name = K.leap
+    else if (K.jump && up > AIR_POSE.liftVy && airT < AIR_POSE.takeoff && (R.wasAir ? R.name === K.jump : true)) { name = K.jump; once = true; fade = 0.08 }
+    else { name = K.fall; fade = R.name === K.jump ? AIR_POSE.turn : fade; rate = clamp(AIR_POSE.rate[0] + AIR_POSE.rate[1] * Math.abs(up) / AIR_POSE.fullVy, AIR_POSE.rate[0], AIR_POSE.rate[2]) }
   }
   else if (M.boxGuard && R.lod < 2 && v < BOX_STEP.max * (R.name === K.idle ? 1 : 0.85)) name = K.idle
   else if (M.stops && v > 0.6 && a.halt && (R.over?.settle ? R.brakeDv < -2 : R.brakeDv < -18 && R.brakeT > 0.05 && [K.jog, K.run, K.sprint].includes(R.name) && !rigStopHold(a, R))) name = K.idle
@@ -4053,6 +4054,7 @@ function rigAnimate(a, want, dt, t) {
   } else { R.inst.position.y = R.inst.userData.y - R.boatDrop; a.mesh.updateWorldMatrix(true, false) }
   if (swimReq && a.dying < 0 && !(K[want] && rigClip(M, K[want]))) rigSwimFallback(a, R, want, t, H)
   rigFallPose(a, R, airborne && name === K.fall && !swimReq && !(a.chainState?.[0] > 0) && a.moveState < 2, dt, t, H)
+  rigAirPose(a, R, airborne && (name === K.fall || name === K.jump) && !swimReq && !(a.chainState?.[0] > 0) && a.moveState <= 2, dt, t, H)
   rigMovePose(a, R, want, t)
   rigReach(a, R, t)
   rigBoxPose(a, R, down, dt, t)
@@ -4351,6 +4353,57 @@ function rigFallPose(a, R, on, dt, t, H) {
   turn('thigh_l', [1, 0, 0], 0.3 * k + 0.06 * w2); turn('thigh_r', [1, 0, 0], 0.22 * k - 0.06 * w)
   turn('calf_l', [1, 0, 0], 0.55 * k); turn('calf_r', [1, 0, 0], 0.7 * k)
   a.mesh.updateMatrixWorld(true)
+}
+function rigAirPose(a, R, on, dt, t, H) {
+  const P = AIR_POSE, W = R.airW ||= { k: 0, rise: 0, apex: 0, fall: 0, brace: 0, ph: 0 }, h = dt || 0.016
+  let rise = 0, apex = 0, fall = 0, brace = 0
+  if (on && bodyOf(a.spec.model) === 'maniak' && a.dying < 0) {
+    const vy = a.airVy || 0, p = a.mesh.position, feet = p.y - a.spec.h - a.spec.r
+    rise = swRamp(vy, ...P.riseVy); fall = swRamp(-vy, ...P.fallVy); apex = Math.max(0, 1 - rise - fall)
+    if (vy < 0) { const reach = -vy * P.brace + 1, ttg = staticRay(p.x, feet, p.z, 0, -1, 0, reach) / Math.max(-vy, 1); brace = 1 - swRamp(ttg, P.brace * 0.4, P.brace) }
+  }
+  const go = (key, want, r) => W[key] += clamp(want - W[key], -r * h, r * h)
+  go('k', on && a.dying < 0 ? 1 - (R.fallK || 0) : 0, on ? P.inRate : P.outRate); go('rise', rise, P.blend); go('apex', apex, P.blend); go('fall', fall, P.blend); go('brace', brace, P.braceRate)
+  const k = W.k
+  if (k < 0.01) { W.ph = 0; return }
+  W.ph += h * (P.hz[0] + P.hz[1] * W.fall) * 2 * Math.PI
+  const S = R.moveSaved ||= { bones: MOVE_BONES.map(n => R.bones.get(n)).filter(Boolean).map(b => [b, b.quaternion.clone()]),
+    v: Array.from({ length: 12 }, () => new THREE.Vector3()), q: Array.from({ length: 5 }, () => new THREE.Quaternion()) }
+  if (!S.active) {
+    for (const [b, q] of S.bones) q.copy(b.quaternion)
+    S.x = R.inst.position.x; S.y = R.inst.position.y; S.z = R.inst.position.z; (S.root ||= new THREE.Quaternion()).copy(R.inst.quaternion); S.active = true
+  }
+  const [axis] = S.v, [rootQ, parentQ, delta] = S.q
+  a.mesh.updateMatrixWorld(true); R.inst.getWorldQuaternion(rootQ)
+  const turn = (name, xyz, angle) => {
+    const b = R.bones.get(name); if (!b || !angle) return
+    b.parent.getWorldQuaternion(parentQ)
+    axis.set(...xyz).applyQuaternion(rootQ).applyQuaternion(parentQ.invert())
+    b.quaternion.premultiply(delta.setFromAxisAngle(axis, angle * k))
+  }
+  const s1 = Math.sin(W.ph), s2 = Math.sin(W.ph + 1.9), wr = W.rise, wa = W.apex, wf = W.fall * (1 - W.brace), wb = W.brace
+  const rest = R.airRest ||= rigRestQ(R, P.arms)
+  for (const n of P.arms) { const b = R.bones.get(n), q = rest.get(n); if (b && q) b.quaternion.slerp(q, P.armRest * k * (1 - 0.5 * wb)) }
+  const mix = i => wr * P.rise[i] + wa * P.apex[i] + wf * P.fall[i] + wb * P.land[i]
+  turn('spine_02', [1, 0, 0], mix(0)); turn('spine_03', [1, 0, 0], 0.5 * mix(0)); turn('Head', [1, 0, 0], mix(1))
+  const sw = P.swing * (wa * 0.5 + wf), lg = P.pedal * (wa * 0.4 + wf)
+  turn('upperarm_l', [0, 0, 1], mix(2) + sw * 0.4 * s1); turn('upperarm_r', [0, 0, 1], -mix(2) + sw * 0.4 * s2)
+  turn('upperarm_l', [1, 0, 0], mix(3) + sw * s1); turn('upperarm_r', [1, 0, 0], mix(3) - sw * s1)
+  turn('lowerarm_l', [1, 0, 0], mix(4) - sw * 0.5 * (1 + s1)); turn('lowerarm_r', [1, 0, 0], mix(4) - sw * 0.5 * (1 - s1))
+  turn('thigh_l', [1, 0, 0], mix(5) + lg * s2); turn('thigh_r', [1, 0, 0], mix(6) - lg * s2)
+  turn('calf_l', [1, 0, 0], mix(7) + lg * (1 + Math.cos(W.ph + 1.9))); turn('calf_r', [1, 0, 0], mix(8) + lg * (1 - Math.cos(W.ph + 1.9)))
+  a.mesh.updateMatrixWorld(true)
+}
+function rigRestQ(R, names) {
+  const m = new Map(), sk = R.inst.getObjectByProperty('isSkinnedMesh', true)?.skeleton
+  if (!sk) return m
+  const world = sk.boneInverses.map(b => b.clone().invert()), pos = new THREE.Vector3(), scl = new THREE.Vector3()
+  sk.bones.forEach((b, i) => {
+    if (!names.includes(b.name)) return
+    const pi = sk.bones.indexOf(b.parent), q = new THREE.Quaternion()
+    ;(pi >= 0 ? world[pi].clone().invert().multiply(world[i]) : world[i]).decompose(pos, q, scl); m.set(b.name, q)
+  })
+  return m
 }
 function rigMovePose(a, R, want, t) {
   if (bodyOf(a.spec.model) !== 'maniak' || a.dying >= 0) return
@@ -45572,6 +45625,13 @@ function restoreMovePose(R) {
   R.inst.position.set(R.moveSaved.x, R.moveSaved.y, R.moveSaved.z); R.inst.quaternion.copy(R.moveSaved.root); R.moveSaved.active = false
 }
 const FALL_POSE = { from: 14, full: 30, tilt: 1.15, flip: [0.3, 0.75], start: 1.1, rise: 4, drop: 3.5 }
+const AIR_POSE = { takeoff: 0.27, liftVy: 0.6, turn: 0.3, rate: [0.7, 0.5, 1.25], fullVy: 18, riseVy: [1.5, 8], fallVy: [1.5, 8], brace: 0.42,
+  inRate: 6, outRate: 12, blend: 5, braceRate: 14, hz: [0.7, 0.25], swing: 0.3, pedal: 0.14, armRest: 0.5, arms: ['upperarm_l', 'upperarm_r', 'lowerarm_l', 'lowerarm_r'],
+  // spine, head, arm out, arm fwd(-), elbow(-), thigh l, thigh r (- = knee up), calf l, calf r
+  rise: [0.34, -0.25, 0, -0.5, -0.5, -0.6, -0.15, 0.95, 0.45],
+  apex: [0.4, -0.15, 0.25, 0.25, -0.25, -0.4, -0.1, 0.7, 0.5],
+  fall: [0.3, -0.05, 0.15, 0.1, -0.3, -0.35, -0.2, 0.75, 0.65],
+  land: [0.42, 0.1, -0.1, -0.6, -0.3, -0.25, -0.2, 0.3, 0.35] }
 
 const CAPE_ROWS = [0, 0.1, 0.25, 0.42, 0.52, 0.6, 0.68, 0.78, 0.93], CAPE_COLS = [-1, -0.5, 0, 0.5, 1]
 const CAPE_MAX = [1.7, 1, 1], CAPE_SLACK = 0.01, CAPE_ASIDE = 0.9, CAPE_ASIDE_FOOT = 0.06, CAPE_SWAY = 0.014, CAPE_STRIDE_SW = [0, 0.038, 0.052], CAPE_STRIDE_UP = [0, 0.065, 0.105], CAPE_STRIDE_LAG = 0.95, CAPE_STRIDE_WALK = 0.55, CAPE_SEAT = 0.45, CAPE_HIPS = [0, 0.5, 1]
