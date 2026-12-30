@@ -3686,6 +3686,28 @@ function rigStopPick(a, R, M, t, step) {
   const stepMs = Math.min(40, Math.max(0, (step || 0) * 1000)), t0 = planted || !hasPrev ? 0 : STOP_IK.flightT0
   return { clip, t0, at: t - stepMs, full: true, settle: true, speed, leadSide }
 }
+const STOP_LEAN = ['spine_01', 'spine_02', 'spine_03', 'neck_01', 'Head', 'clavicle_l', 'clavicle_r', 'upperarm_l', 'upperarm_r', 'lowerarm_l', 'lowerarm_r', 'hand_l', 'hand_r'], stopLeanQ = new THREE.Quaternion()
+function rigStopLean(R, t, ok) {
+  const L = R.stopLean ||= { bones: STOP_LEAN.map(n => R.bones.get(n)), pel: R.bones.get('pelvis'), prev: STOP_LEAN.map(() => new THREE.Quaternion()), hold: STOP_LEAN.map(() => new THREE.Quaternion()), frame: -9, at: -Infinity, w: 0 }
+  if (!L.pel || L.bones.some(b => !b)) return
+  const k = (t - L.at) / (STOP_IK.lean * 1000)
+  L.w = ok && k >= 0 && k < 1 ? 1 - k * k * (3 - 2 * k) : 0
+  if (!ok) L.at = -Infinity
+  if (L.w > 0) {
+    stopLeanQ.copy(L.pel.quaternion).multiply(L.bones[0].quaternion).slerp(L.hold[0], L.w)
+    L.bones[0].quaternion.copy(L.pel.quaternion).invert().multiply(stopLeanQ)
+    for (let i = 1; i < L.bones.length; i++) L.bones[i].quaternion.slerp(L.hold[i], L.w)
+  }
+  L.prev[0].copy(L.pel.quaternion).multiply(L.bones[0].quaternion)
+  for (let i = 1; i < L.bones.length; i++) L.prev[i].copy(L.bones[i].quaternion)
+  L.frame = R.frame
+}
+function rigStopLeanStart(R, t) {
+  const L = R.stopLean
+  if (!L || L.frame !== R.frame - 1) return
+  for (let i = 0; i < L.prev.length; i++) L.hold[i].copy(L.prev[i])
+  L.at = t
+}
 function rigStopPose(a, R, rigFloor, overW, t, active) {
   const S = R.stopState
   if (!active || !R.M.stops || !R.over?.settle) { if (S) S.pins.l.on = S.pins.r.on = false; return }
@@ -3913,7 +3935,7 @@ function rigAnimate(a, want, dt, t) {
     if (prev && name === K.idle && gaits.includes(R.name)) { prev.timeScale = 0; fade = Math.min(fade, 0.15) }
     if (prev && name === K.idle && M.stops && a.halt && [K.jog, K.run, K.sprint].includes(R.name) && !R.over && !airborne && !hold && !a.held?.visible) {
       const ov = rigStopPick(a, R, M, t, t < (a.holdTo || 0) ? 0 : dt)
-      if (ov) R.over = ov
+      if (ov) { R.over = ov; rigStopLeanStart(R, t) }
     }
     if (R.name === K.idle && gaits.includes(name)) fade = Math.min(fade, 0.12)
     if (M.stops && (R.name === K.fall || R.name === K.jump) && gaits.includes(name)) fade = Math.min(fade, 0.08)
@@ -4030,6 +4052,7 @@ function rigAnimate(a, want, dt, t) {
     const w = R.postureW * (R.over && !R.over.settle ? 1 - overW : 1)
     if (w > 0.001) rigPosture(R, M.posture.bones, w)
   }
+  if (M.stops) rigStopLean(R, t, a.dying < 0 && !down && !stag && !airborne && !swimReq && !hold)
   if (R.over && a.dying < 0) {
     const o = R.over, fx = SWING_FX[o.clip.name]
     if (fx) {
@@ -45667,7 +45690,7 @@ function seatPose(a, R) {
   }
   sync()
 }
-const STOP_IK = { ground: 0.08, touch: 0.055, ahead: 0.04, margin: 0.18, decel: 38, flightT0: 0.08, trailOff: [0.065, 0.09], leadOff: [0.26, 0.12], reach: 0.965, max: 0.985, lift: [0.045, 0.018], yaw: 0.9 }
+const STOP_IK = { ground: 0.08, touch: 0.065, ahead: 0.04, margin: 0.18, decel: 38, flightT0: 0.08, trailOff: [0.065, 0.09], leadOff: [0.26, 0.12], reach: 0.965, max: 0.985, lift: [0.045, 0.018], yaw: 0.9, lean: 0.22 }
 const stopV = Array.from({ length: 8 }, () => new THREE.Vector3()), stopQ = Array.from({ length: 2 }, () => new THREE.Quaternion())
 function restoreStopPose(R) {
   const S = R.stopState
