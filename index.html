@@ -21417,12 +21417,22 @@ function* faustVisualSteps(c) {
     const neo = faustGothic(lot)
     const art = faustArtDeco(lot), deco = art ? faustDecoStyle(lot).palette : null
     const B = faustInterior(P, P.lots.indexOf(lot)), house = district === 'tenement' ? mass[1] : district === 'industrial' ? mass[2] : null
-    const roof = B.roof.exit ? (district === 'core' || district === 'civic' ? mass[2] : mass[0]) : null
-    for (const b of mass) if (b === house) faustHouse(facade, b, faustWall(lot), B)
-      else facade.box(b === mass[0] ? faustBox(b.cx, (b.cy + b.ey + 4.6) / 2, b.cz, b.ex, (b.cy + b.ey - 4.6) / 2, b.ez) : b, faustWall(lot), by, (b === roof ? 4 : 0) | (b === mass[0] ? 8 : 0))
-    if (roof) { const C = B.core, y = roof.cy + roof.ey, x0 = roof.cx - roof.ex, x1 = roof.cx + roof.ex, z0 = roof.cz - roof.ez, z1 = roof.cz + roof.ez
-      for (const [a0, a1, c0, c1] of [[x0, x1, C.z1, z1], [x0, x1, z0, C.z0], [x0, C.x0, C.z0, C.z1], [C.x1, x1, C.z0, C.z1]])
-        if (a1 - a0 > 0.01 && c1 - c0 > 0.01) facade.box(faustBox((a0 + a1) / 2, y - 0.01, (c0 + c1) / 2, (a1 - a0) / 2, 0.01, (c1 - c0) / 2), faustWall(lot), by, 8) }
+    const isTower = district === 'core' || district === 'civic', roof = B.roof.exit ? (isTower ? mass[2] : mass[0]) : null
+    const capHole = (b, mi) => {
+      if (isTower && mi >= 0 && mi < B.masses.length - 1) return B.masses[mi + 1]
+      if (b === roof) return B.core
+      if (stop && isTower && b === mass[2] && B.core.lift) { const LG = inLiftGeom(B); return { x0: LG.lx0, x1: LG.lx1, z0: LG.cz0, z1: LG.cz1 } }
+      return null
+    }
+    for (let mi = 0; mi < mass.length; mi++) {
+      const b = mass[mi], hole = b === house ? null : capHole(b, mi)
+      if (b === house) faustHouse(facade, b, faustWall(lot), B)
+      else facade.box(mi === 0 ? faustBox(b.cx, (b.cy + b.ey + 4.6) / 2, b.cz, b.ex, (b.cy + b.ey - 4.6) / 2, b.ez) : b, faustWall(lot), by, (hole ? 4 : 0) | (mi === 0 || isTower ? 8 : 0))
+      if (hole) { const y = b.cy + b.ey, x0 = b.cx - b.ex, x1 = b.cx + b.ex, z0 = b.cz - b.ez, z1 = b.cz + b.ez
+        const hx0 = Math.max(x0, hole.x0), hx1 = Math.min(x1, hole.x1), hz0 = Math.max(z0, hole.z0), hz1 = Math.min(z1, hole.z1)
+        for (const [a0, a1, c0, c1] of [[x0, x1, hz1, z1], [x0, x1, z0, hz0], [x0, hx0, hz0, hz1], [hx1, x1, hz0, hz1]])
+          if (a1 - a0 > 0.01 && c1 - c0 > 0.01) facade.box(faustBox((a0 + a1) / 2, y - 0.01, (c0 + c1) / 2, (a1 - a0) / 2, 0.01, (c1 - c0) / 2), faustWall(lot), by, 8) }
+    }
     faustRing(ornament, faustBox(x, 2.9, z, w + 0.25, 2.9, d + 0.25), 0x343d4b, 0.95, B.door, false, B.backDoors)
     const shopSG = faustShopSides(lot, B, dsSlot(lot, c.ci, c.cj))
     faustShopfronts(ornament, lot, shopSG, P)
@@ -21690,8 +21700,9 @@ function faustSkyCell(c, visible) {
   if (!sky) return
   const pose = new THREE.Object3D(), { mesh, offset, n } = sky
   for (let i = 0; i < n; i++) {
-    const lot = c.plan.lots[i / FAUST_SKY | 0], by = lot?.baseY || 0, b = lot && faustSkyBoxes(lot)[i % FAUST_SKY]
-    if (visible && b) { const pBot = (i % FAUST_SKY === 0 || b.cy - b.ey < 0.25) && by > 0.05 ? -0.5 : by + b.cy - b.ey, pTop = by + b.cy + b.ey
+    const li = i / FAUST_SKY | 0, lot = c.plan.lots[li], by = lot?.baseY || 0, b = lot && faustSkyBoxes(lot)[i % FAUST_SKY]
+    const hideSelf = visible && i % FAUST_SKY < 3 && faustIn.skyHide === c.ci + ' ' + c.cj + ' ' + li
+    if (visible && b && !hideSelf) { const pBot = (i % FAUST_SKY === 0 || b.cy - b.ey < 0.25) && by > 0.05 ? -0.5 : by + b.cy - b.ey, pTop = by + b.cy + b.ey
       pose.position.set(b.cx, (pBot + pTop) / 2, b.cz); pose.scale.set(b.ex * 2, pTop - pBot, b.ez * 2) }
     else { pose.position.set(0, -100, 0); pose.scale.set(0, 0, 0) }
     pose.updateMatrix(); mesh.setMatrixAt(offset + i, pose.matrix)
@@ -23157,16 +23168,31 @@ function faustInteriorTick(participants) {
     if (far && now_ - O.seen > 3000) inClose(O)
   }
 }
-function faustInStairs(c, mx, vy, mz) {
-  if (skyLairStairsActive(c)) return skyLairStairs(c, mx, vy, mz)
+function faustInRampAt(c) {
   const feet = c.y - c.h - c.r
   for (const r of faustIn.ramps) {
-    if (c.x < r.x0 || c.x > r.x1 || c.z < r.z0 - 0.3 || c.z > r.z1 + 0.3) continue
-    const s = (r.y1 - r.y0) / (r.z1 - r.z0), along = r.up > 0 ? c.z - r.z0 : r.z1 - c.z, surface = r.y0 + Math.min(Math.max(along, 0), r.z1 - r.z0) * s
-    if (feet > surface + 0.45 || feet < surface - 0.5) continue
-    const follow = r.up * s * mz
-    if (follow < 0 && vy > follow - 0.5 && vy < 3) return follow - 0.4
+    if (c.x < r.x0 || c.x > r.x1 || c.z < r.z0 - 0.35 || c.z > r.z1 + 0.35) continue
+    const span = r.z1 - r.z0, s = (r.y1 - r.y0) / span, along = r.up > 0 ? c.z - r.z0 : r.z1 - c.z
+    const surface = r.y0 + Math.min(Math.max(along, 0), span) * s
+    if (feet <= surface + 0.45 && feet >= surface - 0.5) return { r, s, along, span, surface, top: along >= span - 0.4 }
   }
+  return null
+}
+function faustInStairs(c, mx, vy, mz) {
+  if (skyLairStairsActive(c)) return skyLairStairs(c, mx, vy, mz)
+  if (c.zip || c.knT > 0 || c.kdT > 0) { c.inStairOn = 0; return vy }
+  if (vy > 2 && vy !== c.vy && (c.jLock || !(c.overT > 0))) c.inStairUp = 1
+  else if (c.grounded && vy <= 0.5) c.inStairUp = 0
+  const S = faustInRampAt(c)
+  if (!S) {
+    if (c.inStairOn > 0) { c.inStairOn--; if (!c.inStairUp && vy > 0.3) vy = 0.3 }
+    return vy
+  }
+  c.inStairOn = 12
+  const follow = S.r.up * S.s * mz, feet = c.y - c.h - c.r
+  if (!c.inStairUp && vy > Math.max(follow, 0) + 0.45) vy = Math.max(follow, 0) + 0.45
+  if (!c.inStairUp && S.top && vy > 0.3 && feet >= S.r.y1 - 0.04) vy = 0.3
+  if (follow < 0 && vy > follow - 0.5 && vy < 3) return follow - 0.4
   return vy
 }
 function inLiftGeom(B) {
@@ -24474,10 +24500,24 @@ function faustInteriorFrame(cam) {
     const wet = cam.position.y < -1.2 && GAME.faustland.water?.at?.(cam.position.x, cam.position.z, faustCamWater), open = wet && cam.position.y > faustCamWater.floor
     const liftCam = faustLiftCamHit(cam.position)
     const mode = faustIn.camera && faustIn.camera.k >= 3 && faustIn.camera.inside || liftCam && (liftCam.st.moving || liftCam.st.open < 0.72 && liftCam.cabY - liftCam.LG.baseY > 2.5) || cam.position.y < -1.2 && !open && !subMouthCam ? 1 : 0
+    const hostB = liftCam ? liftCam.rec.B : faustIn.camera?.inside ? faustIn.camera.B : null
+    const skyHide = hostB && (mode || !faustState.chunks.get(faustKey(hostB.ci, hostB.cj))?.visual) ? hostB.id : null
+    const prevHide = faustIn.skyHide
+    faustIn.skyHide = skyHide
+    const skyRefreshId = id => {
+      if (!id) return
+      const [ci, cj] = id.split(' ').map(Number), ch = faustState.chunks.get(faustKey(ci, cj))
+      if (ch) faustSkyCell(ch, !!mode || !ch.visual)
+    }
     if (mode !== faustIn.mode) {
       faustIn.mode = mode
       for (const c of faustState.chunks.values()) if (c.visual) faustSkyCell(c, !!mode)
+      if (prevHide) skyRefreshId(prevHide)
+      if (skyHide && skyHide !== prevHide) skyRefreshId(skyHide)
+    } else if (skyHide !== prevHide) {
+      skyRefreshId(prevHide); skyRefreshId(skyHide)
     }
+    faustTierCapsSync(mode && hostB ? hostB.id : null)
     let n = 0; for (const D of faustIn.drawn.values()) n += D.storeys.size
     faustIn.stats.drawnStoreys = n
     const fade = faustIn.fade ? 1 - (performance.now() - faustIn.fade) / 700 : 0
@@ -25553,7 +25593,35 @@ function inReset() {
   faustIn.plugSig = ''; faustOpenSet([]); faustIn.openIds = []; faustIn.depth = null
   if (faustIn.ground) { faustIn.ground.visible = false; faustIn.ground.scale.set(4 * ARENA, 4 * ARENA, 1) }
   faustIn.frame = -1; faustIn.lampKey = null
+  if (faustIn.tierCaps) { faustIn.tierCaps.removeFromParent(); faustIn.tierCaps.geometry.dispose(); faustIn.tierCaps = null }
+  faustIn.skyHide = null; faustIn.tierCapsId = null
   faustIn.plans.clear(); faustIn.ramps = []; faustIn.queue = []; faustIn.rays.clear(); faustIn.broken.clear(); faustIn.brokenWins.clear(); faustIn.mode = 0; faustIn.camera = null; faustIn.job = null; faustIn.doorsDirty = true
+}
+function faustTierCapsSync(id) {
+  if (faustIn.tierCapsId === id) return
+  faustIn.tierCapsId = id
+  if (faustIn.tierCaps) {
+    faustIn.tierCaps.removeFromParent()
+    faustIn.tierCaps.geometry.dispose()
+    faustIn.tierCaps = null
+  }
+  if (!id || !faustIn.root || !faustState?.materials) return
+  const B = inBuilding(id)
+  if (!B || B.masses.length < 2) return
+  const lot = faustState.chunks.get(faustKey(B.ci, B.cj))?.plan?.lots?.[B.li]
+  const tint = lot ? faustWall(lot) : 0x515963, by = B.baseY || 0, g = faustBatch(256)
+  for (let j = 0; j < B.masses.length - 1; j++) {
+    const m = B.masses[j], hole = B.masses[j + 1]
+    const hx0 = Math.max(m.x0, hole.x0), hx1 = Math.min(m.x1, hole.x1), hz0 = Math.max(m.z0, hole.z0), hz1 = Math.min(m.z1, hole.z1)
+    for (const [a0, a1, c0, c1] of [[m.x0, m.x1, hz1, m.z1], [m.x0, m.x1, m.z0, hz0], [m.x0, hx0, hz0, hz1], [hx1, m.x1, hz0, hz1]])
+      if (a1 - a0 > 0.01 && c1 - c0 > 0.01) g.box(faustBox((a0 + a1) / 2, by + m.y1 - 0.01, (c0 + c1) / 2, (a1 - a0) / 2, 0.01, (c1 - c0) / 2), tint, 0, 8)
+  }
+  if (!g.count) return
+  const geo = g.geometry()
+  if (typeof realBoxes === 'function') realBoxes(geo)
+  const mesh = new THREE.Mesh(geo, faustState.materials.stone)
+  mesh.receiveShadow = true; still(mesh); inkPrepare(mesh)
+  faustIn.tierCaps = mesh; faustIn.root.add(mesh)
 }
 function inBuilding(id) {
   let B = faustIn.plans.get(id)
@@ -30683,7 +30751,7 @@ function restoreChar(c, x, y, z, vx, vy, vz, fuel) {
 function groundCheck(c) {
   if (!c.body || c.wallRun || c.ceil) { c.grounded = false; return }
   if (c.flyTurn) { c.grounded = castRay(c.x, c.y - c.h * axisOf(c)[1] - c.r + 0.08, c.z, 0, -1, 0, 0.22, RAY_GROUP | G_OBJ) < 1; return }
-  c.grounded = castRay(c.x, c.y - c.h - c.r + 0.08, c.z, 0, -1, 0, 0.22, RAY_GROUP | G_OBJ) < 1 || !!LV.faust && c.y < 24 && !c.subUp && !!subwayStairAt(c) && castRay(c.x, c.y - c.h - c.r + 0.08, c.z, 0, -1, 0, 0.45, RAY_GROUP | G_OBJ) < 1
+  c.grounded = castRay(c.x, c.y - c.h - c.r + 0.08, c.z, 0, -1, 0, 0.22, RAY_GROUP | G_OBJ) < 1 || !!LV.faust && c.y < 24 && !c.subUp && !!subwayStairAt(c) && castRay(c.x, c.y - c.h - c.r + 0.08, c.z, 0, -1, 0, 0.45, RAY_GROUP | G_OBJ) < 1 || !!faustIn.ramps.length && !c.inStairUp && !c.zip && !(c.knT > 0) && !(c.kdT > 0) && !!faustInRampAt(c) && castRay(c.x, c.y - c.h - c.r + 0.08, c.z, 0, -1, 0, 0.45, RAY_GROUP | G_OBJ) < 1
 }
 
 const wallHit = []
@@ -43332,7 +43400,7 @@ function* realExtraWarm(R, hdrTarget) {
   if (typeof FAUST_POSTER_MATS !== 'undefined') for (const pm of FAUST_POSTER_MATS.values()) { addMesh(tri, pm, false, false); break }
   if (typeof faustPrisonLampMat !== 'undefined' && faustPrisonLampMat) addMesh(tri, faustPrisonLampMat, false, false)
   if (typeof faustPrisonLensMat !== 'undefined' && faustPrisonLensMat) addMesh(tri, faustPrisonLensMat, false, false)
-  if (typeof airKits !== 'undefined') for (const K of Object.values(airKits)) if (K.scene) K.scene.traverse(n => { if (n.isMesh && n.material) addMesh(tri, n.material, false, false) })
+  if (typeof airKits !== 'undefined') for (const K of Object.values(airKits)) (K.scene || K.raw)?.traverse(n => { if (n.isMesh && n.material) addMesh(tri, n.material, false, false) })
   const pStd = new THREE.MeshStandardMaterial({ color: 0x808080 }), pVc = new THREE.MeshStandardMaterial({ vertexColors: true }), pHero = new THREE.MeshLambertMaterial({ color: 0x808080, side: THREE.DoubleSide })
   ghostMaterial(pHero)
   mats.push(pStd, pVc, pHero)
@@ -43373,7 +43441,7 @@ function* realOriginalsWarm(R) {
     for (const im of periodFleet.inst?.meshes?.values() || []) keep(im)
     for (const w of Object.values(periodFleet.wheels || {})) keep(w)
   }
-  if (typeof airKits !== 'undefined') for (const K of Object.values(airKits)) K.scene?.traverse(n => { if (n.isMesh && !n.isSkinnedMesh) keep(n) })
+  if (typeof airKits !== 'undefined') for (const K of Object.values(airKits)) (K.scene || K.raw)?.traverse(n => { if (n.isMesh && !n.isSkinnedMesh) keep(n) })
   try {
     if (grp.children.length) yield* warmSceneSteps('realistic', [grp])
   } finally {
@@ -47255,7 +47323,7 @@ function periodLoad() {
   if (periodFleet || renderHeadless || NET.serving || !scene) return
   periodFleet = { ready: false, failed: false }
   rigLoader()
-  rigFetch(VEHICLE_FILE).then(periodSetup).catch(e => { periodFleet.failed = true; modelFail('cars', e) })
+  periodFleet.loading = rigFetch(VEHICLE_FILE).then(periodSetup).catch(e => { periodFleet.failed = true; modelFail('cars', e) })
 }
 function periodBake(mesh) {
   const g = mesh.geometry, P = g.attributes.position, N = g.attributes.normal, U = g.attributes.uv, n = P.count
@@ -57114,6 +57182,7 @@ function startHost() {
   if (lookPending?.name === 'plain' && settings.look === 'plain') { background.cancel('look'); lookPending = null }
   if (RENDER && RENDER.worldPreparing && WORLD.landingSeed !== citySeed) { background.cancel('world'); RENDER.worldPreparing = false; RENDER.landingReady = ''; RENDER.worldPreparation = Promise.resolve(false) }
   background.run('host-start', function* () {
+    periodLoad()
     if (RENDER) yield RENDER.worldPreparation
     const ready = RENDER ? RENDER.landingReady === citySeed + '/' + landingSize() : false
     if (RENDER) RENDER.landingReady = ''
@@ -57145,6 +57214,8 @@ function startHost() {
       loadingText(TEXT.loading.view)
       background.mark('effects'); warmEffects()
       if (ready) { const m0 = avatars.get(0)?.mesh; if (m0) yield* warmSceneSteps(activeLook || 'plain', [m0]) } else yield* compileStep()
+      if (periodFleet?.loading && !periodFleet.ready && !periodFleet.failed) yield Promise.race([periodFleet.loading, new Promise(r => setTimeout(r, 6000))])
+      if (background.pending.includes('period warm') && (activeLook || 'plain') === settings.look) yield Promise.race([background.run('period warm').catch(() => {}), new Promise(r => setTimeout(r, 6000))])
     }
     if (RENDER) RENDER.worldPreparing = false
     if (!NET.serving && ENV.isPage) {
@@ -57418,6 +57489,7 @@ async function startSimHost() {
   if (!world) ensurePhysics().catch(e => reportError('physics', 'earlyEnsure', e, 'warn'))
   let seed, w = null, t = 0, tick = 0
   simBusy = true
+  periodLoad()
   try { seed = faustParseSeed(el('#host-seed')?.value ?? faustRequestedSeed) ?? WORLD.landingSeed ?? crypto.getRandomValues(new Uint32Array(1))[0] }
   catch (e) { simBusy = false; return startHost() }
   const back = () => {
@@ -57462,6 +57534,10 @@ async function startSimHost() {
         ;(async () => {
           if (RENDER.worldPreparing && WORLD.landingSeed === seed) { startingGame = true; await RENDER.worldPreparation }
           if (NET.simWorker !== w) return
+          if (ENV.isPage) { startingGame = true; const cap = () => new Promise(r => setTimeout(r, 6000))
+            if (periodFleet?.loading && !periodFleet.ready && !periodFleet.failed) await Promise.race([periodFleet.loading, cap()])
+            if (background.pending.includes('period warm') && (activeLook || 'plain') === settings.look) await Promise.race([background.run('period warm').catch(() => {}), cap()])
+            if (NET.simWorker !== w) { if (!NET.simWorker && !simBusy) startingGame = false; return } }
           startingGame = false
           if (RENDER.landingReady !== seed + '/' + landingSize()) { background.cancel('world'); RENDER.worldPreparing = false; RENDER.landingReady = ''; WORLD.levelGen = null }
           startJoin('LOCAL')
@@ -77171,7 +77247,7 @@ function festKitLoad(kit) {
   festFarLoad()
   if (festKitJob || !FEST_BODY_FILES.length || !kit?.clips) return
   festKitJob = Promise.all(FEST_BODY_FILES.map(([, f]) => rigFetch(f))).then(gs => background.run('fest-kit', (function* () {
-    for (let i = 0; i < gs.length; i++) { const b = {}; yield* slSkinnedSteps(gs[i], kit.clips, SL_CLIPS.civ, 300, FEST_BODY_FILES[i][0], b); kit.bodies[FEST_B0 + i] = b; for (const im of b.ims) { im.userData.fest = true; kit.root.add(im) } if (b.tex) yield* initTexturePaced(b.tex) }
+    for (let i = 0; i < gs.length; i++) { const b = {}; yield* slSkinnedSteps(gs[i], kit.clips, SL_CLIPS.civ, 300, FEST_BODY_FILES[i][0], b); for (const im of b.ims) yield* uploadTextures(im); if (b.tex) yield* initTexturePaced(b.tex); for (const im of b.ims) { im.userData.fest = true; kit.root.add(im) } kit.bodies[FEST_B0 + i] = b }
     yield
     if (FB.on && festFbInit(kit)) {
       const lk = activeLook || 'plain', root = { children: FB.meshes.slice(), name: 'fest block', userData: {} }
@@ -81159,6 +81235,14 @@ function airKeelGrey(geo) {
   if (k) for (const A of [U, N]) if (A) { if (A.isInterleavedBufferAttribute) A.data.needsUpdate = true; else A.needsUpdate = true }
   return geo.userData.keelGrey = k
 }
+function airWarmPriority(kind) {
+  if (camera) {
+    const cp = camera.position, lim = kind === 'zep' ? AIR.lod[0] : PLANE_LOOK.lods[0]
+    if (airView && !Number.isNaN(airView.t)) for (const s of airView.ships) if (s.kind === kind && s.root.visible && cp.distanceTo(s.root.position) < lim) return 2.3
+    if (kind === 'plane') for (const v of planeViews.values()) if (v.root.visible && Number.isFinite(v.lx) && Math.hypot(v.lx - cp.x, v.ly - cp.y, v.lz - cp.z) < lim) return 2.3
+  }
+  return loadRush() ? -0.2 : 0.46
+}
 function airKitLoad(kind = 'zep') {
   const K = airKits[kind]
   if (!K || K.scene || K.ask || renderHeadless) return
@@ -81182,12 +81266,13 @@ function airKitLoad(kind = 'zep') {
       n.geometry.userData.shared = true; n.receiveShadow = true
       n.material = mats.get(n.material) || (mats.set(n.material, airMaterial(n.material)), n.material) })
     if (kind === 'zep') { airFarTrim(g.scene); airCabinGlass(g.scene) }
-    K.scene = g.scene
+    K.raw = g.scene
     return background.run('air:' + kind, function* () {
-      yield* airWarmSteps(g.scene)
+      yield* airWarmSteps(g.scene, kind)
+      K.scene = g.scene
       background.mark('fleet'); if (airView) airViewBuild()
-    }, { gpu: true })
-  }).catch(e => { K.ask = false; reportError('standin', 'air', e); console.warn(kind + ' model failed, drawing its stand-in:', e?.message || e) })
+    }, { gpu: true, priority: () => airWarmPriority(kind) })
+  }).catch(e => { K.ask = false; K.raw = null; reportError('standin', 'air', e); console.warn(kind + ' model failed, drawing its stand-in:', e?.message || e) })
 }
 let airCabinSkyMat = null
 function airCabinSky() {
@@ -81263,17 +81348,28 @@ function airFarTrim(kit) {
     for (const w of wheels) { const top = under(w, /^wheel_/); (top || w).removeFromParent() }
   }
 }
-function* airWarmSteps(kit) {
-  if (!renderer?.compileAsync || !scene || !camera) return
+function* airWarmSteps(kit, kind = 'zep') {
+  if (!renderer) return
   yield* uploadTextures(kit)
-  const name = activeLook || 'plain', R = realState, out = name === 'realistic' ? R?.t?.hdr || null : name === 'ink' ? inkPost?.target || null : null
-  for (const [target, cam] of [[scene, camera], [faustState?.skyScene, faustState?.skyCamera || camera]]) {
-    if (!target) continue
-    const probe = new THREE.Group(); probe.add(kit.clone(), airLights())
-    probe.traverse(n => { n.visible = true; n.frustumCulled = false })
-    const isSky = target === faustState?.skyScene
-    inkPrepare(probe, isSky)
-    yield* compileObjects(probe, cam, target, warmSetup(name, out, R, false, isSky))
+  if (!renderer.compileAsync || !scene || !camera) return
+  const seen = new Set()
+  for (let pass = 0; pass < 3; pass++) {
+    const looks = [activeLook || 'plain']
+    if (lookPending?.name && !looks.includes(lookPending.name)) looks.push(lookPending.name)
+    const name = looks.find(l => !seen.has(l))
+    if (!name) break
+    seen.add(name)
+    const R = realState, out = name === 'realistic' ? R?.t?.hdr || null : name === 'ink' ? inkPost?.target || null : null
+    for (const [target, cam] of [[scene, camera], [faustState?.skyScene, faustState?.skyCamera || camera]]) {
+      if (!target) continue
+      const probe = new THREE.Group(), clone = kit.clone(), lod0 = airKits[kind]?.lods?.[0]
+      if (lod0) clone.getObjectByName(lod0)?.traverse(m => { if (m.isMesh) m.castShadow = true })
+      probe.add(clone, airLights(kind))
+      probe.traverse(n => { n.visible = true; n.frustumCulled = false })
+      const isSky = target === faustState?.skyScene
+      inkPrepare(probe, isSky)
+      yield* compileObjects(probe, cam, target, warmSetup(name, out, R, false, isSky))
+    }
   }
 }
 const airStands = {}
