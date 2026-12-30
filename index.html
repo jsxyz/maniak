@@ -3519,7 +3519,7 @@ function rigHelmPose(a, R, down, dt) {
   R.helmK = clamp((R.helmK || 0) + (want ? 1 : -1) * Math.max(dt || 0, 1e-3) / HELM_POSE.ease, 0, 1)
   const k = R.helmShip && carriers.get(R.helmShip), w = R.helmK * R.helmK * (3 - 2 * R.helmK)
   if (w <= 0.001 || !k) return
-  const K = HELM_POSE, p = k.pose(isHost ? drawnT() : NET.renderT), save = [], keep = bn => { if (bn && !save.some(e => e[0] === bn)) save.push([bn, bn.quaternion.clone()]) }
+  const K = HELM_POSE, p = k.pose(carrierStateT(k)), save = [], keep = bn => { if (bn && !save.some(e => e[0] === bn)) save.push([bn, bn.quaternion.clone()]) }
   const [fwd, up, right] = rageAx, [hub, goal, pole, p0, p1, p2, fd, side, rad, axis, pn, , sq] = rageV
   fwd.set(-Math.sin(p.yaw), 0, -Math.cos(p.yaw)); up.set(0, 1, 0); right.crossVectors(fwd, up).normalize()
   a.mesh.updateMatrixWorld(true)
@@ -23212,7 +23212,8 @@ function inLiftGeom(B) {
 const faustLifts = new Map(), faustLiftVis = new Map(), faustLiftFresh = new Set()
 let faustLiftSeq = 0, faustLiftSyncAt = -1e9
 const faustLiftHostClock = () => tickAt || now()
-const faustLiftDrawClock = () => isHost ? drawnT() : NET.haveT ? NET.renderT : carrierT || now()
+const faustLiftStamp = () => isHost ? drawnT() : NET.haveT ? NET.renderT : carrierT || now()
+const faustLiftDrawClock = () => carrierStateT(null, faustLiftStamp())
 function faustLiftMotion(fromY, toY, v0, vp, a, tau) {
   if (Math.abs(v0) < 0.02) {
     const D = Math.abs(toY - fromY)
@@ -25901,11 +25902,11 @@ function faustLiftGuestAlign(me, meD) {
     if (meD.x < G.lx0 - 0.12 || meD.x > G.lx1 + 0.12 || meD.z < G.cz0 - 0.12 || meD.z > G.cz1 + 0.12) continue
     const st = faustLiftEval(rec, T)
     if (!st.moving && st.open >= 0.45) continue
-    const simT = Number.isFinite(carrierPredT) ? carrierPredT : carrierT || T
+    const simT = carrierStateT(null, Number.isFinite(carrierPredT) ? carrierPredT : carrierT || faustLiftStamp())
     const cabFloor = G.baseY + st.y, feetD = meD.y - hr, cabSim = G.baseY + faustLiftEval(rec, simT).y, feetSim = me.y - hr
     if (Math.abs(feetD - cabFloor) > 18 && Math.abs(feetSim - cabSim) > 2.6) continue
     const jumpOff = me.jump > 0 ? clamp(feetSim - cabSim, 0, Math.max(0.2, G.cabH - 2 * hr - 0.08)) : 0
-    me.carryShiftT = T
+    me.carryShiftT = faustLiftStamp()
     const wantY = cabFloor + hr + jumpOff
     return Math.abs(meD.y - wantY) > 1e-3 ? { ...meD, y: wantY } : meD
   }
@@ -26986,7 +26987,7 @@ function subTrainsFrame(Z, cam, root) {
   const K = FAUST_SUBWAY, C = K.car, p = cam.position, t = isHost ? drawnT() : NET.renderT
   let used = 0, V = Z.view
   if (p.y < 2) for (const car of Z.cars) {
-    const P = Number.isFinite(t) ? carrierPose(car.carrier, t) : carrierPose(car.carrier)
+    const P = Number.isFinite(t) ? carrierPose(car.carrier, carrierStateT(car.carrier, t)) : carrierPose(car.carrier)
     if (Math.abs(P.x - p.x) > K.trains || Math.abs(P.z - p.z) > K.trains) continue
     V ||= subTrainView(Z, root)
     let item = V.pool[used]
@@ -31443,7 +31444,7 @@ function chainView(id) {
 }
 const chainFist = new THREE.Vector3()
 const chainOnCar = p => { for (const k of carriers.values()) { if (!k.rail || !k.chunks) continue;
-  const P = carrierPose(k, isHost ? drawnT() : NET.renderT), b = winBox(P, ...p);
+  const P = carrierPose(k, carrierStateT(k)), b = winBox(P, ...p);
   if (Math.abs(b[2]) < RAIL.car.width + 0.6 && Math.abs(b[0]) < RAIL.car.nose + 0.6 && b[1] > -1.6 && b[1] < RAIL.car.roof + 0.6) return true }
   return false }
 const chainSeen = (a, b, skin) => chainLine(a, b, skin) && !carrierBodies.has(A.getPointer(rayCb.get_m_collisionObject()))
@@ -31995,7 +31996,7 @@ function deadIntent(c, dt) {
   if (c.deadSettled) {
     if (c.deadCk) {
       const k = carriers.get(c.deadCk[0])
-      if (k?.chunks) { const w = carrierWorld(carrierPose(k, carrierT), c.deadCk[1], c.deadCk[2], c.deadCk[3]); c.x = w[0]; c.y = w[1]; c.z = w[2] }
+      if (k?.chunks) { const w = carrierWorld(carrierPose(k, carrierStateT(k, carrierT)), c.deadCk[1], c.deadCk[2], c.deadCk[3]); c.x = w[0]; c.y = w[1]; c.z = w[2] }
       else { wakeDeadBody(c); c.deadInit = true }
     }
     if (c.deadSettled) {
@@ -32045,6 +32046,7 @@ function deadIntent(c, dt) {
       if (c.grabBy === undefined && !seatOf(c) && (c.y <= VOID_Y || castRay(c.x, c.y - c.h - c.r + 0.08, c.z, 0, -1, 0, 0.22, RAY_GROUP) < 1) && ++c.deadGroundN >= 2) {
         const hit = carriers.size && c.y > VOID_Y ? carrierAt(c.x, c.y, c.z) : null
         c.deadCk = hit ? [hit.c.id, ...carrierLocal(hit.p, c.x, c.y, c.z)] : null
+        if (hit) { const w = carrierWorld(carrierPose(hit.c, carrierStateT(hit.c, carrierT)), c.deadCk[1], c.deadCk[2], c.deadCk[3]); c.x = w[0]; c.y = w[1]; c.z = w[2] }
         sleepDeadBody(c); c.deadSettled = true
       }
     }
@@ -32857,7 +32859,7 @@ function botCorpseWorld(e) {
   }
   const C = ck && carriers.get(ck[0])
   if (!C) return [e.x, e.y, e.z, e.ry]
-  const P = carrierPose(C), w = carrierWorld(P, ck[1], ck[2], ck[3])
+  const P = carrierPose(C, carrierStateT(C)), w = carrierWorld(P, ck[1], ck[2], ck[3])
   return [w[0], w[1], w[2], P.yaw + ck[4]]
 }
 function botCorpseSeen(e) {
@@ -32931,7 +32933,7 @@ function botCorpseAdd(c) {
   const gm = (c?.gm ?? c?.goreMask) | 0
   if (!isHost || !LV.faust || !c || (gm & 12) === 12 || ![c.x, c.y, c.z].every(Number.isFinite) || c.y < -50) return null
   let ry = avatars.get(c.id)?.mesh?.rotation.y ?? c.face ?? c.yaw ?? c.ai?.yaw ?? 0, cx = c.x, cz = c.z, cyOut = c.y
-  const hit = carrierAt(c.x, c.y, c.z), ck = hit ? [hit.c.id, ...carrierLocal(hit.p, c.x, c.y, c.z).map(r2), +(ry - hit.p.yaw).toFixed(3)] : c.deadCk ? [c.deadCk[0], r2(c.deadCk[1]), r2(c.deadCk[2]), r2(c.deadCk[3]), +(ry - (carriers.get(c.deadCk[0]) ? carrierPose(carriers.get(c.deadCk[0])).yaw : 0)).toFixed(3)] : null
+  const hit = carrierAt(c.x, c.y, c.z), hp = hit && carrierPose(hit.c, carrierStateT(hit.c, carrierT)), ck = hit ? [hit.c.id, ...carrierLocal(hp, c.x, c.y, c.z).map(r2), +(ry - hp.yaw).toFixed(3)] : c.deadCk ? [c.deadCk[0], r2(c.deadCk[1]), r2(c.deadCk[2]), r2(c.deadCk[3]), +(ry - (carriers.get(c.deadCk[0]) ? carrierPose(carriers.get(c.deadCk[0])).yaw : 0)).toFixed(3)] : null
   const ps = !ck ? faustPrisonCorpseSafe(cx, cyOut, cz, ry, c.h || 0.54, c.r || 0.38) : null
   if (ps) { cx = ps.x; cyOut = ps.y; cz = ps.z; ry = ps.ry }
   else if (!ck) {
@@ -48835,7 +48837,7 @@ function drawPickups(list, t) {
       m.add(wrap)
       m.userData.model = key; m.userData.half = size.y * k / 2; m.userData.tag = null
     }
-    const k = p.length > 6 ? carrierNumbered(p[6]) : null, w = k ? carrierWorld(k.pose(drawNow()), p[7], p[8], p[9]) : p
+    const k = p.length > 6 ? carrierNumbered(p[6]) : null, w = k ? carrierWorld(k.pose(carrierStateT(k, drawNow())), p[7], p[8], p[9]) : p
     let tg = m.userData.tag
     if (rest) {
       m.scale.setScalar(1)
@@ -49568,7 +49570,7 @@ function goreFrame(t) {
       const e = g.ent[i]
       if (!e || !e.lq && !e.car) { g.att.delete(i); continue }
       if (e.car) {
-        let P = cps.get(e.car.c); if (!P) cps.set(e.car.c, P = e.car.c.pose(ct))
+        let P = cps.get(e.car.c); if (!P) cps.set(e.car.c, P = e.car.c.pose(carrierStateT(e.car.c, ct)))
         const w = carrierWorld(P, ...e.car.p)
         if (P.q || !e.lq) { const u = carrierTurn(P, ...e.car.n); goreQ.setFromUnitVectors(goreZ, goreN.set(u[0], u[1], u[2])).multiply(goreQ2.setFromAxisAngle(goreZ, e.rot)) }
         else goreQ.setFromAxisAngle(goreY, P.yaw).multiply(goreQ2.fromArray(e.lq))
@@ -49603,7 +49605,7 @@ function goreFrame(t) {
     const grown = e.grow ? goreEase(age / e.grow) : age < 0 ? 0 : 1, fade = age > C.life - C.fade ? (C.life - age) / C.fade : 1
     const k = Math.round(grown * fade * 48) / 48
     if (e.car) {
-      let P = cps.get(e.car.c); if (!P) cps.set(e.car.c, P = e.car.c.pose(ct))
+      let P = cps.get(e.car.c); if (!P) cps.set(e.car.c, P = e.car.c.pose(carrierStateT(e.car.c, ct)))
       const w = carrierWorld(P, ...e.car.p), u = carrierTurn(P, ...e.car.n)
       e.p[0] = w[0]; e.p[1] = w[1]; e.p[2] = w[2]; e.n[0] = u[0]; e.n[1] = u[1]; e.n[2] = u[2]
     }
@@ -49687,7 +49689,7 @@ function goreStreetDeath(r, ag) {
   if (ram && headless) return
   let x0 = a[3], z0 = a[4], x1 = a[5], z1 = a[6], y = (ag ? ag.y || 0 : ram ? faustStreetY(x0, z0) + faustGroundAt(x0, z0) : 0) + 2
   if (ag?.carrier) {
-    const k = carriers.get(ag.carrier), P0 = k?.pose(r?.t ?? drawNow()), P = k?.pose(drawNow())
+    const k = carriers.get(ag.carrier), P0 = k?.pose(carrierStateT(k, r?.t ?? drawNow())), P = k?.pose(carrierStateT(k, drawNow()))
     if (P0 && P) {
       const l0 = carrierLocal(P0, x0, 0, z0), q1 = carrierLocal(P0, x1, 0, z1), l1 = ag.lbox ? slClampRects([ag.lbox], l0[0], l0[2], q1[0], q1[2]) : [q1[0], q1[2]]
       const u = carrierWorld(P, l0[0], ag.ly, l0[2]), v = carrierWorld(P, l1[0], ag.ly, l1[1])
@@ -56947,10 +56949,18 @@ function objectsAt(t) {
 const hostDrawnList = []
 function hostObjectsDrawn() {
   hostDrawnList.length = SIM.objs.length
-  for (let i = 0; i < SIM.objs.length; i++) hostDrawnList[i] = drawnObj(SIM.objs[i])
+  for (let i = 0; i < SIM.objs.length; i++) {
+    const o = SIM.objs[i], k = o.carryId !== undefined && o.heldBy === undefined ? carriers.get(o.carryId) : null
+    let d = drawnObj(o)
+    if (k && !k.lair && k.boat === undefined) {
+      const t = drawnT(), a = k.pose(t), b = k.pose(carrierStateT(k, t))
+      if (a && b && (a.x !== b.x || a.y !== b.y || a.z !== b.z || a.yaw !== b.yaw)) { if (d === o) d = { ...o }; objDrawn.set(o, carrierObjLead(d, a, b)) }
+    }
+    hostDrawnList[i] = d
+  }
   return hostDrawnList
 }
-const objectsDrawn = (others = []) => (objDrawn.clear(), isHost ? hostObjectsDrawn() : objectsAt(NET.renderT).map(o => {
+const objectsDrawn = (others = []) => (objDrawn.clear(), isHost ? hostObjectsDrawn() : carrierObjsView(objectsAt(NET.renderT)).map(o => {
   const by = NET.objHeld.get(o.id), c = by !== undefined && others.find(p => p.id === by), C = c && GAME.rows.of(c.cid), e = NET.objEase.get(o.id)
   const hp = C?.grab && partsHeldPose(c.id, o, c.x, c.y, c.z, c.yaw, C, c, true)
   if (hp) { NET.objEase.set(o.id, { at: hp.p.slice() }); return { ...o, held: true, x: hp.p[0], y: hp.p[1], z: hp.p[2], q: hp.q.slice() } }
@@ -65725,11 +65735,11 @@ function slCarrierRec(ag, ck, r) {
   if (r.kind === 2) {
     let m = r._byCar; if (!m) r._byCar = m = new Map()
     let c = m.get(ag.carrier); if (c) return c
-    const P0 = ck.pose(r.t), l = carrierLocal(P0, r.x, 0, r.z)
+    const P0 = ck.pose(carrierStateT(ck, r.t)), l = carrierLocal(P0, r.x, 0, r.z)
     c = { ...r, x: l[0], z: l[2] }; m.set(ag.carrier, c); return c
   }
   if (r._loc) return r._loc
-  const P0 = ck.pose(r.t), B = [ag.lbox], l0 = carrierLocal(P0, r.x, 0, r.z), [x0, z0] = slClampRects(B, l0[0], l0[2], l0[0], l0[2])
+  const P0 = ck.pose(carrierStateT(ck, r.t)), B = [ag.lbox], l0 = carrierLocal(P0, r.x, 0, r.z), [x0, z0] = slClampRects(B, l0[0], l0[2], l0[0], l0[2])
   const out = { ...r, x: x0, z: z0, wl: null, noWater: true, k: null }
   if (Number.isFinite(r.x1) && Number.isFinite(r.z1)) { const q1 = carrierLocal(P0, r.x1, 0, r.z1), [x1, z1] = slClampRects(B, x0, z0, q1[0], q1[2]); out.x1 = x1; out.z1 = z1 }
   if (Number.isFinite(r.x2) && Number.isFinite(r.z2)) { const q2 = carrierLocal(P0, r.x2, 0, r.z2), [x2, z2] = slClampRects(B, out.x1, out.z1, q2[0], q2[2]); out.x2 = x2; out.z2 = z2 }
@@ -66325,7 +66335,7 @@ function slAmbPose(ag, T, o) {
   slAmbient(ag, T, o); o.y = ag.y || 0
   if (ag.carrier) {
     const ck = carriers.get(ag.carrier); if (!ck) return null
-    const P = ck.pose(T), w = carrierWorld(P, o.x, ag.ly, o.z)
+    const P = ck.pose(carrierStateT(ck, T)), w = carrierWorld(P, o.x, ag.ly, o.z)
     o.x = w[0]; o.y = w[1]; o.z = w[2]; o.yaw = slWrap(P.yaw + o.yaw)
   }
   return o
@@ -66732,7 +66742,7 @@ function slCaughtSingle(ag, p, own, back, busyUntil) {
   if (!busy && !(ag.born > p.t) && slPanicTouchesBox(ag, p)) {
     const q = slAmbient(ag, p.t, slTmp), py = p.y || 0
     if (ag.carrier) {
-      const ck = carriers.get(ag.carrier), P = ck?.pose(p.t), w = P && carrierWorld(P, q.x, ag.ly, q.z)
+      const ck = carriers.get(ag.carrier), P = ck?.pose(carrierStateT(ck, p.t)), w = P && carrierWorld(P, q.x, ag.ly, q.z)
       hit = !!w && Math.abs(w[1] - py) < 5.5 && Math.hypot(w[0] - p.x, w[2] - p.z) < Math.min(p.r, ag.carrier.startsWith('air:') ? 36 : 12)
     } else hit = Math.abs((ag.y || 0) - py) < 7.5 && Math.hypot(q.x - p.x, q.z - p.z) < p.r
   }
@@ -66887,7 +66897,7 @@ function slPose(ag, t, o) {
       o.x = clamp(o.x, ag.lbox[0], ag.lbox[2]); o.z = clamp(o.z, ag.lbox[1], ag.lbox[3])
       if (o.down && ck.rail) { const dz = (r?.z1 ?? 0) - (r?.z ?? 0); o.yaw = (Math.abs(dz) > 0.05 ? dz >= 0 : slRnd(ag.id, 89) < 0.5 ? true : false) ? Math.PI + (slRnd(ag.id, 91) - 0.5) * 0.2 : (slRnd(ag.id, 91) - 0.5) * 0.2 }
     }
-    const P = ck.pose(t), w = carrierWorld(P, o.x, ag.ly + o.y, o.z)
+    const P = ck.pose(carrierStateT(ck, t)), w = carrierWorld(P, o.x, ag.ly + o.y, o.z)
     o.x = w[0]; o.y = w[1]; o.z = w[2]; o.yaw = slWrap(P.yaw + o.yaw); o.cv = carrierPointV(P, w[0], w[2])
   }
   if (!ck && !ag.elev && !o.hidden) o.y += faustGroundAt(o.x, o.z)
@@ -81464,7 +81474,7 @@ function airDraw() {
   airSkyColor.value.copy(bg?.isColor ? bg : airHazeColor.value)
   let z0 = null, d0 = 190, z1 = null, d1 = 190
   for (const s of V.ships) {
-    const p = s.pose(t), d = Math.hypot(p.x - cp.x, p.y - cp.y, p.z - cp.z), zep = s.kind === 'zep', R = zep ? AIR.lod : PLANE_LOOK.lods
+    const zep = s.kind === 'zep', p = s.pose(zep ? carrierStateT(carriers.get(s.id), t) : t), d = Math.hypot(p.x - cp.x, p.y - cp.y, p.z - cp.z), R = zep ? AIR.lod : PLANE_LOOK.lods
     if (zep && p.stage !== 'wreck' && d < d1) { if (d < d0) { d1 = d0; z1 = z0; d0 = d; z0 = p } else { d1 = d; z1 = p } }
     s.root.visible = d < AIR.fade[1]
     if (!s.root.visible) continue
@@ -81529,7 +81539,7 @@ function airProxyOf(me) {
   for (const P of airPilots.values()) if (P.pid === id) {
     const k = carriers.get(P.id)
     if (!k) return null
-    const p = k.pose(isHost ? drawnT() : NET.renderT), h = p.yaw / 2
+    const p = k.pose(carrierStateT(k)), h = p.yaw / 2
     airProxy.x = p.x; airProxy.y = p.y; airProxy.z = p.z; airProxy.q[1] = Math.sin(h); airProxy.q[3] = Math.cos(h)
     return airProxy
   }
@@ -82560,7 +82570,7 @@ function airFireDraw() {
   for (const [id, h] of airHarm) {
     const k = carriers.get(id), F = h.fall, pct = h.hp / AIRH.hp
     if (!k || !F && pct >= AIRH.burn) continue
-    const p = k.pose(t)
+    const p = k.pose(carrierStateT(k, t))
     const dc = Math.hypot(p.x - cp.x, p.y - cp.y, p.z - cp.z), bg = F ? S.fallBig : 1
     if (dc > AIRH.view || !airFr.v.intersectsSphere(airFr.s.set(airFr.c.set(p.x, p.y + S.rise * 0.5 * bg, p.z), 66 + (S.rise * 0.5 + 12.5 + S.drift) * bg))) continue
     const age = F && F.tl >= 0 ? (t - F.tl) / 1000 : -1
@@ -82672,6 +82682,8 @@ function carrierAdd(spec) {
 }
 function carrierDel(id) { const c = carriers.get(id); if (c) { carrierUnload(c); carriers.delete(id); carrierKeys = null } }
 function carrierPose(c, t = carrierT) { if (c.memoT !== t) { c.memoT = t; c.memo = c.pose(t) } return c.memo }
+// A tick carries the riders of a path-driven carrier to its pose one TICK after the tick's stamp.
+function carrierStateT(c, t = isHost ? drawnT() : NET.renderT) { return c?.lair || c?.boat !== undefined ? t : t + TICK * 1000 }
 const carrierLocal = (p, x, y, z) => { if (p.q) return skyLairRot([-p.q[0], -p.q[1], -p.q[2], p.q[3]], x - p.x, y - p.y, z - p.z); const s = Math.sin(p.yaw), k = Math.cos(p.yaw), dx = x - p.x, dz = z - p.z; return [k * dx - s * dz, y - p.y, s * dx + k * dz] }
 const carrierWorld = (p, x, y, z) => { if (p.q) { const r = skyLairRot(p.q, x, y, z); return [p.x + r[0], p.y + r[1], p.z + r[2]] } const s = Math.sin(p.yaw), k = Math.cos(p.yaw); return [p.x + k * x + s * z, p.y + y, p.z - s * x + k * z] }
 const carrierTurn = (p, x, y, z) => { if (p.q) return skyLairRot(p.q, x, y, z); const s = Math.sin(p.yaw), k = Math.cos(p.yaw); return [k * x + s * z, y, -s * x + k * z] }
@@ -82685,7 +82697,7 @@ function boatDrawnPose(id) {
 }
 function carrierPoseDraw(c, t = isHost ? drawnT() : NET.renderT) {
   if (c.boat !== undefined && isHost) return boatDrawnPose(c.boat) || carrierPose(c)
-  return Number.isFinite(t) ? c.pose(t) : carrierPose(c)
+  return Number.isFinite(t) ? c.pose(carrierStateT(c, t)) : carrierPose(c)
 }
 function carrierHitAt(x, y, z, t = isHost ? drawnT() : NET.renderT) {
   if (!carriers.size) return null
@@ -82741,21 +82753,22 @@ function carrierNear() {
     if (d < CARRIER.near) carrierLoad(c); else if (d > CARRIER.near + 150) carrierUnload(c)
   }
 }
-function carrierPlace(t = carrierT, quiet = false) {
+function carrierPlace(t = carrierT, quiet = false, lead = false) {
   carrierT = t
   if (!carriers.size || !world) return
   if (!quiet && ++carrierTick % CARRIER.every === 1) { carrierNear(); if (isHost) railGlassHeal() }
   for (const c of carriers.values()) {
     if (!c.chunks) continue
     if (!c.chunks.every(k => !k.dropped && WORLD.statics.includes(k))) { carrierUnload(c); continue }
-    if (c.placed === t && (quiet || c.placedAtSim)) continue
+    const tc = lead ? carrierStateT(c, t) : t
+    if (c.placed === tc && (quiet || c.placedAtSim)) continue
     const syncOn = !quiet || !c.placedSim || !!c.lift
-    c.placed = t; c.placedAtSim = !quiet; if (!quiet) c.placedSim = true
-    const p = carrierPose(c, t), h = p.yaw / 2, q = p.q || [0, Math.sin(h), 0, Math.cos(h)]
+    c.placed = tc; c.placedAtSim = !quiet; if (!quiet) c.placedSim = true
+    const p = carrierPose(c, tc), h = p.yaw / 2, q = p.q || [0, Math.sin(h), 0, Math.cos(h)]
     c.chunks.forEach((k, i) => {
       const b = k.ray.body
       if (syncOn) {
-        const on = c.parts[i].enabled ? !!c.parts[i].enabled(t) : true
+        const on = c.parts[i].enabled ? !!c.parts[i].enabled(tc) : true
         if (on !== k.on) carrierPartOn(k, on, p)
       }
       if (k.on && A.getPointer(b.getBroadphaseHandle())) { teleportBody(b, p.x, p.y, p.z, q); world.updateSingleAabb(b) }
@@ -82861,13 +82874,13 @@ function carrierShift(me, d, subT = 0) {
   carrierShiftAt = t
   const s = me.drawShift ||= [0, 0, 0], k = 1 - Math.exp(-dt * CARRIER.ease)
   if (c && Number.isFinite(carrierPredT) && Number.isFinite(NET.renderT)) {
-    const td = carrierPredT - subT, a = c.pose(td), b = c.pose(NET.renderT), w = carrierWorld(b, ...carrierLocal(a, d.x, d.y, d.z))
+    const td = carrierPredT - subT, a = c.pose(carrierStateT(c, td)), b = c.pose(carrierStateT(c, NET.renderT)), w = carrierWorld(b, ...carrierLocal(a, d.x, d.y, d.z))
     for (let i = 0; i < 3; i++) want[i] = w[i] - [d.x, d.y, d.z][i]
     me.drawShiftK = me.drawShiftW === me.warp && Number.isFinite(me.drawShiftK) ? (1 - me.drawShiftK < 1e-3 ? 1 : me.drawShiftK + (1 - me.drawShiftK) * k) : 1
     me.drawShiftW = me.warp
     for (let i = 0; i < 3; i++) s[i] = want[i] * me.drawShiftK
     me.carryShiftT = td + (NET.renderT - td) * me.drawShiftK
-    me.drawCId = c.id; me.drawCPose = me.drawShiftK >= 0.999 ? b : c.pose(me.carryShiftT)
+    me.drawCId = c.id; me.drawCPose = me.drawShiftK >= 0.999 ? b : c.pose(carrierStateT(c, me.carryShiftT))
   } else {
     me.drawShiftK = 0; me.drawShiftW = me.warp; me.carryShiftT = NET.renderT; me.drawCId = null; me.drawCPose = null
     for (let i = 0; i < 3; i++) s[i] *= 1 - k
@@ -83155,11 +83168,44 @@ function carrierRideObjsAfter(dt) {
     }
   }
 }
+// Objects ride by velocity and end a tick at their carrier's pose for the tick's stamp, a TICK behind riders, so an object
+// on a path-driven carrier is drawn carried forward to the carrier's drawn pose.
+function carrierObjLead(e, a, b) {
+  const w = carrierWorld(b, ...carrierLocal(a, e.x, e.y, e.z)), dy = wrapPi(b.yaw - a.yaw)
+  e.x = w[0]; e.y = w[1]; e.z = w[2]
+  if (Math.abs(dy) > 1e-6) e.q = qmulTo([0, 0, 0, 1], [0, Math.sin(dy / 2), 0, Math.cos(dy / 2)], e.q)
+  return e
+}
+const carrierObjScan = { list: [], i: 0 }
+function carrierObjsView(list, t = NET.renderT) {
+  const S = carrierObjScan, cam = camera?.position
+  if (!carriers.size || !cam || !Number.isFinite(t) || !list.length) return list
+  for (let j = 0; j < 12; j++) {
+    if (S.i >= S.list.length) { S.list = [...carriers.values()].filter(c => !c.lair && c.boat === undefined); S.i = 0; if (!S.list.length) break }
+    const c = S.list[S.i++], p = c.pose(t)
+    c.objNear = !!p && Math.abs(p.x - cam.x) < c.radius + 200 && Math.abs(p.z - cam.z) < c.radius + 200
+  }
+  const near = []
+  for (const c of S.list) if (c.objNear && carriers.get(c.id) === c) {
+    const a = c.pose(t), b = c.pose(carrierStateT(c, t))
+    if (a && b && (a.x !== b.x || a.y !== b.y || a.z !== b.z || a.yaw !== b.yaw)) near.push([c, a, b])
+  }
+  if (!near.length) return list
+  return list.map(o => {
+    if (o.held) return o
+    for (const [c, a, b] of near) {
+      if (c.minY !== undefined && o.y < c.minY) continue
+      const [lx, ly, lz] = carrierLocal(a, o.x, o.y, o.z)
+      if (c.volume.some(v => Math.abs(lx - v[0]) <= v[3] && Math.abs(ly - v[1]) <= v[4] && Math.abs(lz - v[2]) <= v[5])) return carrierObjLead({ ...o }, a, b)
+    }
+    return o
+  })
+}
 function carrierShiftObj(o, e) {
   if (isHost || o.V || o.K.boat || o.heldBy !== undefined || o.carryId === undefined || !Number.isFinite(carrierPredT)) return
   const k = carriers.get(o.carryId)
   if (!k || k.lair) return
-  const a = k.pose(carrierPredT), b = k.pose(NET.renderT)
+  const a = k.pose(carrierPredT), b = k.pose(carrierStateT(k, NET.renderT))
   if (!a || !b) return
   const w = carrierWorld(b, ...carrierLocal(a, e.x, e.y, e.z))
   const dy = wrapPi(b.yaw - a.yaw)
@@ -85047,7 +85093,7 @@ function railGlassHeal() {
 }
 function railGlassFx(car, i, v) {
   if (renderHeadless) return
-  const G = RAIL_GLASS, s = i < 3 ? -1 : 1, [x0, x1] = G.panes[i % 3], P = carrierPose(car.carrier, isHost ? drawnT() : NET.renderT)
+  const G = RAIL_GLASS, s = i < 3 ? -1 : 1, [x0, x1] = G.panes[i % 3], P = carrierPose(car.carrier, carrierStateT(car.carrier))
   const at = winWorld(P, [(x0 + x1) / 2, (G.y[0] + G.y[1]) / 2, s * (RAIL.car.width + 0.1)]), out = carrierTurn(P, 0, 0, s)
   const cv = carrierPointV(P, at[0], at[2]), u = v ? Math.hypot(...v) || 1 : 1, k = v ? Math.min(6, u * 0.25) : 2
   const fall = staticRay(at[0], at[1], at[2], 0, -1, 0, 60)
@@ -85876,7 +85922,7 @@ function railFrame() {
   const t = isHost ? drawnT() : NET.renderT, K = RAIL.car, counts = { end: [0, 0, 0], mid: [0, 0, 0], door: [0, 0, 0], plate: [0, 0, 0] }, p = railCarP, hasBroken = S.glass.size > 0
   for (const kind of ['end', 'mid']) for (const lod of T[kind] || []) for (const m of lod) if (m?.userData.n !== undefined) m.userData.n = 0
   for (const c of S.cars) {
-    railCar(c.route, c.k, c.j, t, p)
+    railCar(c.route, c.k, c.j, carrierStateT(c.carrier, t), p)
     const e = d2(p.x, p.z), lod = railTier(V.tiers.car, e); if (lod < 0) continue
     const kind = p.end ? 'end' : 'mid', s = p.end < 0 ? -1 : 1, M = railM(p.x, p.y, p.z, p.dx * s, p.dz * s), broken = hasBroken && S.glass.has(c.key)
     for (const m of T[kind]?.[lod] || []) if (m) {
@@ -87597,7 +87643,7 @@ function draw(dt, t) {
     if (NET.buf.length) NET.renderT += ((t - NET.offBase - NET.interpD) - NET.renderT) * (1 - Math.exp(-dt * SYNC_RATE))
     }
     drawCarrierPrev = carrierT
-    if (carriers.size && Number.isFinite(NET.renderT)) carrierPlace(NET.renderT, true)
+    if (carriers.size && Number.isFinite(NET.renderT)) carrierPlace(NET.renderT, true, true)
     if (NET.fxWait.length) {
       let n = 0
       while (n < NET.fxWait.length && NET.fxWait[n].t <= NET.renderT) n++
@@ -87636,7 +87682,7 @@ function draw(dt, t) {
   const ob = !isHost && ownBlendAt(realNow())
   if (ob) meD = { ...meD, x: meD.x + ob[0], y: meD.y + ob[1], z: meD.z + ob[2] }
   if (!isHost && faustLifts.size) meD = faustLiftGuestAlign(me, meD)
-  if (!isHost && carriers.size && Number.isFinite(me.carryShiftT) && Math.abs(me.carryShiftT - carrierT) > 1) carrierPlace(me.carryShiftT, true)
+  if (!isHost && carriers.size && Number.isFinite(me.carryShiftT) && Math.abs(me.carryShiftT - carrierT) > 1) carrierPlace(me.carryShiftT, true, true)
   avatars.get(NET.myId).netOx = avatars.get(NET.myId).netOy = avatars.get(NET.myId).netOz = 0
   meMesh.position.set(meD.x, meD.y, meD.z)
   const myHold = holdOf(NET.myId, me) || me.ceil && 'ceiling'
@@ -89887,7 +89933,7 @@ function mapOtherYaw(o) {
   if (vo?.q) return mapHeadingYaw(vo.q, o.yaw || 0)
   if (airPilots.size) for (const P of airPilots.values()) if (P.pid === o.id) {
     const k = carriers.get(P.id)
-    if (k) return k.pose(isHost ? drawnT() : NET.renderT).yaw || o.yaw || 0
+    if (k) return k.pose(carrierStateT(k)).yaw || o.yaw || 0
   }
   return o.yaw || 0
 }
