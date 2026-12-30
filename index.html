@@ -2875,7 +2875,7 @@ const MANIAK_BASE = {
   role: TEXT.roles['The Maniak'],
   sprintSpd: 11.5, runSpd: 6, grip: { acc: 55, stop: 38, whip: 3, turn: 30 }, gaitGap: { lo: 1.5, hi: 4.79, up: 3.47, down: 3.15 },
   spring: { full: 1.15, k: 3.4, hop: 6.6 }, leapSmash: true, mantle: true, smash: { speed: 18, r: 2.4, depth: 0.35 },
-  poise: { at: 20, down: 24, armour: 2, push: 3.2, stagger: 0.35, fade: 0.6, window: 2, chain: 3, immune: 1.5 },
+  poise: { at: 12, down: 24, armour: 2, push: 3.2, stagger: 0.35, fade: 0.6, window: 2, chain: 3, immune: 1.5, nudge: [0.032, 0.06, 0.5, 0.18, 0.35] },
   swing: { range: 60, pace: 24 }, hurl: { speed: 20, dmg: 0, reach: 1.5 },
   lift: 12, grab: true,
   chain: { full: 1.1, speed: 20, boost: 38, range: 16, extra: 44, reel: 12 },
@@ -4027,7 +4027,7 @@ function rigAnimate(a, want, dt, t) {
   if (!down && !(stag && K.recover) && a.struckAt !== undefined && a.struckAt !== R.struckSeen && t - a.struckAt < 200 && K.hits && !(R.over && !R.over.hit && !R.over.settle)) {
     R.struckSeen = a.struckAt
     const pick = stag ? K.hits[0] : K.hits[(R.hitN = (R.hitN || 0) + 1) % K.hits.length], clip = rigClip(M, pick), st = clip?.name === 'stagger'
-    if (clip) R.over = { clip, t0: st ? 0.05 : 0.04, at: t, until: st ? t + 360 : undefined, hit: true, snap: true, w: a.spec.poise ? 0.42 : 0.9, speed: a.spec.poise ? 1.6 : 1.25 }
+    if (clip) R.over = { clip, t0: st ? 0.05 : 0.04, at: t, until: st ? t + 360 : undefined, hit: true, snap: true, w: a.spec.poise ? (stag || a.struckDmg >= 15 ? 0.85 : 0.7) : 0.9, speed: a.spec.poise ? 1.3 : 1.25 }
   }
   if (a.whistleAt !== undefined && a.whistleAt !== R.whistleSeen && t - a.whistleAt < 600 && !(a.dying >= 0)) {
     R.whistleSeen = a.whistleAt; const clip = rigClip(M, MANIAK_CAR.whistle.clip); if (clip) R.over = { clip, t0: Math.max(0, (t - a.whistleAt) / 1000), at: t }
@@ -4092,7 +4092,8 @@ function rigAnimate(a, want, dt, t) {
   }
   if (a.knock && a.dying < 0 && !down) {
     const K = a.knock, e = knockEnv(K, t) * K.k
-    if (e > 0.001) { a.mesh.getWorldDirection(knockDir); const fwd = K.x || K.z ? -(knockDir.x * K.x + knockDir.z * K.z) : -1; rigSwingFx(R, 'knock', fwd, e) }
+    if (e > 0.001) { a.mesh.getWorldDirection(knockDir); const fwd = K.x || K.z ? -(knockDir.x * K.x + knockDir.z * K.z) : -1; rigSwingFx(R, 'knock', fwd, e)
+      const side = a.spec.poise && (K.x || K.z) ? knockDir.z * K.x - knockDir.x * K.z : 0; if (Math.abs(side) > 0.05) rigSwingFx(R, 'knockSide', side, e) }
   }
   const dropWant = hold === 'sit' || airborne || a.swimming ? 0 : boatWellDrop(P.x, P.y, P.z, a.spec.h + a.spec.r)
   R.boatDrop = Math.abs(dropWant - (R.boatDrop || 0)) < 1e-4 ? dropWant : (R.boatDrop || 0) + (dropWant - (R.boatDrop || 0)) * Math.min(1, (dt || 0.016) * 16)
@@ -37501,10 +37502,17 @@ function staggerOf(h, by, mag) {
   if (h.stagN >= P.chain) { h.steadyT = P.immune; h.stagN = 0 }
   return P.stagger * P.fade ** n
 }
+function nudgeChar(h, ux, uz, mag, G) {
+  const N = rowOf(h)?.poise?.nudge, f = Math.hypot(ux, uz), T = tickAt || now()
+  if (h.hp <= 0) { if (h.knT > 0 && h.knx === h.nudgeX && h.knz === h.nudgeZ) h.knT = 0; return }
+  if (!N || !(G?.melee || G?.kind === 'radius') || !(mag > 0) || !(f > 1e-6) || h.kdT > 0 || h.knT > 0 || h.mstep || seatOf(h) || T - (h.nudgeAt ?? -1e9) < N[4] * 1000) return
+  const d = clamp(N[0] * mag, N[1], N[2]) * (braced(h) ? 0.5 : 1), v = 2 * d / N[3] * KNOCK_S / N[3]
+  h.knx = h.nudgeX = ux / f * v; h.knz = h.nudgeZ = uz / f * v; h.knT = N[3]; h.knUp = 0; h.knHold = 0; h.knRam = null; h.nudgeAt = T
+}
 function flinch(h, c, G, ux, uy, uz, mag) {
   const dur = staggerOf(h, c, mag)
   if (dur === Infinity) return knockChar(h, ux, uy, uz, mag, mag >= KNOCKDOWN.at || G?.kind === 'radius' && mag >= 10 ? 2 : 1)
-  if (!dur) return
+  if (!dur) return nudgeChar(h, ux, uz, mag, G)
   const P = rowOf(h).poise
   if (mag >= (P.down ?? KNOCKDOWN.maniakAt)) return knockChar(h, ux, uy, uz, mag, 2)
   const push = Math.max(Math.min(mag * 0.35, 5), P.push), f = Math.hypot(ux, uz) || 1
@@ -46237,7 +46245,7 @@ function overCt(o, t, a) {
 const KNOCK = { ms: 700, rise: 50, fall: 200, near: 15 }
 function knockSet(a, from, dmg, t) {
   const p = a.mesh.position, dx = from ? p.x - from.x : 0, dz = from ? p.z - from.z : 0, d = Math.hypot(dx, dz)
-  a.knock = { at: t, x: d > 0.01 ? dx / d : 0, z: d > 0.01 ? dz / d : 0, k: clamp(dmg / 30, 0.5, 1) }
+  a.knock = { at: t, x: d > 0.01 ? dx / d : 0, z: d > 0.01 ? dz / d : 0, k: a.spec?.poise ? clamp(dmg / 20, 0.6, 1) * 1.25 : clamp(dmg / 30, 0.5, 1) }
 }
 const knockEnv = (K, t) => { const e = t - K.at; return e < 0 || e > KNOCK.ms ? 0 : e < KNOCK.rise ? 0.6 + 0.4 * e / KNOCK.rise : Math.exp(-(e - KNOCK.rise) / KNOCK.fall) }
 const knockDir = new THREE.Vector3()
@@ -46249,6 +46257,7 @@ const SWING_FX = {
   maniak_hook: { at: t => { const k = swHit(t, 0, 0.045, 0.05, 0.085), d = swHit(t, 0.06, 0.1, 0.16, 0.26); return torso(0.36 * k - 0.34 * d, -0.08 * k + 0.14 * d, [['clavicle_l', 1, -0.22 * d]]) } },
   maniak_haymaker: { at: t => { const k = swHit(t, 0.1, 0.3, 0.34, 0.42), d = swHit(t, 0.38, 0.434, 0.52, 0.72); return torso(-0.24 * k + 0.3 * d, -0.12 * k + 0.2 * d, [['clavicle_r', 1, 0.2 * d]]) } },
   knock: { at: s => [['spine_02', 0, 0.28 * s], ['spine_03', 0, 0.28 * s], ['Head', 0, 0.35 * s], ['clavicle_l', 0, 0.15 * s], ['clavicle_r', 0, 0.15 * s]] },
+  knockSide: { at: s => [['spine_02', 2, 0.2 * s], ['spine_03', 2, 0.2 * s], ['Head', 2, 0.22 * s], ['Head', 1, -0.25 * s]] },
   bat_swing: { planted: true, at: t => {
     const y = -0.349 * swRamp(t, 0.02, 0.27) + 0.698 * swRamp(t, 0.27, 0.42) - 0.349 * swRamp(t, 0.5, 0.78)
     const hold = swRamp(t, 0.04, 0.2) * (1 - swRamp(t, 0.45, 0.78)), s = -0.3 * hold, k = 0.1 * hold + 0.244 * swBump(t, 0.5, 0.78)
@@ -50880,12 +50889,12 @@ function strikeWeight(arc, t) {
   if (hit) { hit.holdTo = hold;
     hit.holdFrom = hs;
     hit.holdN = 2;
-    hit.pull = gun?.punch === 'jab' ? LUNGE.pull : 0;
+    hit.pull = gun?.punch === 'jab' && !hit.spec?.poise?.nudge ? LUNGE.pull : 0;
     hit.snapPend = true;
     if (!(hs - hit.struckAt <= STRUCK_MS)) hit.struckAt = hs;
     hit.struckFrom = [f[0], f[2]];
     hit.struckKnock = gun?.knock || 0;
-    hit.holdPos = [hit.mesh.position.x, hit.mesh.position.z] }
+    hit.holdPos = hit.spec?.poise?.nudge ? null : [hit.mesh.position.x, hit.mesh.position.z] }
   if (a && (hit || pt && ours) && gun?.melee && !gun.grip && (gun.punch === 'jab' || gun.punch === 'rise')) a.reach = { to: hit || { mesh: { position: new THREE.Vector3(pt[0], pt[1] - 0.36, pt[2]) }, spec: { r: 0, h: 0.9 } }, at: hs, until: hold, still: ours }
   return hit
 }
@@ -58159,7 +58168,8 @@ function reconcile(a) {
   }
   if (now() - last <= (gapUsual + 2 * TICK) * 1000) pendLast = NET.pending.length
   carrierLearn(carrierSnapT, predAt)
-  if (predAt && Number.isFinite(a[F.face]) && Number.isFinite(predAt.face)) NET.predicted.faceFix = wrapPi(a[F.face] - predAt.face)
+  const faceIn = a.length <= F.face ? 0 : a[F.face]
+  if (predAt && Number.isFinite(faceIn) && Number.isFinite(predAt.face)) NET.predicted.faceFix = wrapPi(faceIn - predAt.face)
 
   let objErr = 0
   const lead = NET.pending.length * TICK, auth = NET.predObjs.map(o => {
@@ -58427,6 +58437,7 @@ function beginPlay() {
   if (softGL() && !softTold) { softTold = true; sysMsg('§eThis browser draws without graphics acceleration, so the game may not keep up here.', 'b') }
 }
 
+function rowFace(r, F) { return r.length <= F.face ? 0 : Number.isFinite(r[F.face]) ? r[F.face] : r[F.yaw] }
 function remoteAt(t) {
   if (!NET.buf.length) return []
   const F = GAME.schema.col
@@ -58439,7 +58450,7 @@ function remoteAt(t) {
     tr.offT = t
     tr.ox = (tr.ox || 0) * fade; tr.oy = (tr.oy || 0) * fade; tr.oz = (tr.oz || 0) * fade
     const dy = Math.atan2(Math.sin(p[F.yaw] - q[F.yaw]), Math.cos(p[F.yaw] - q[F.yaw])) || 0
-    const pf = Number.isFinite(p[F.face]) ? p[F.face] : p[F.yaw], qf = Number.isFinite(q[F.face]) ? q[F.face] : q[F.yaw]
+    const pf = rowFace(p, F), qf = rowFace(q, F)
     out.push({ id, x: s.x + tr.ox, y: s.y + tr.oy, z: s.z + tr.oz, ox: tr.ox, oy: tr.oy, oz: tr.oz,
                yaw: q[F.yaw] + dy * k, face: qf + (wrapPi(pf - qf) || 0) * k, vx: p[F.vx], vz: p[F.vz], hp: p[F.hp], dead: p[F.dead], cid: looksCidOf(p[F.cid], p[F.disg]), disg: p[F.disg] || 0, post: p[F.post] || 0, smk: p[F.smk] >= q[F.smk] ? lerp(q[F.smk] || 0, p[F.smk] || 0, k) : p[F.smk] || 0, kills: p[F.kills] | 0,
                prot: p[F.prot] || 0, anim: p[F.anim] >= 0 && p[F.anim] < 7 ? p[F.anim] | 0 : 0, pow: p[F.pow] || 0, markT: p[F.markT] || 0, web: p[F.web] || 0, jl: p[F.jLock] || 0, swim: p[F.swim] | 0,
@@ -86223,6 +86234,7 @@ function takeInput(id) {
   if (q.length > MAX_INQ) { SIM.holdN.set(id, (SIM.holdN.get(id) || 0) + 1); skipInputs(id, q, INQ_FLOOR + 1) }
   const got = q.shift()
   if (!got) return claimInput(id)
+  if (!SIM.inSeenAt.has(id)) { const c = SIM.players.get(id); if (c && !(c.dead > 0) && Number.isFinite(got.yaw)) c.face = got.yaw }
   SIM.inSeenAt.set(id, tickAt)
   SIM.inAck.set(id, got.s)
   SIM.inputs.set(id, got)
@@ -87708,7 +87720,7 @@ function drawCheckStruck(p, id, me, others, t) {
   const a = avatars.get(id), was = hpSeen.get(id)
   if (a?.mesh && was !== undefined && p.hp < was - 2.5 && !(p.dead > 0)) {
     const fresh = t - (a.struckAt ?? -Infinity) <= 80
-    a.struckAt = t
+    a.struckAt = t; a.struckDmg = was - p.hp
     let src = null, sd = KNOCK.near
     if (me !== p && !(me.dead > 0)) { const d = Math.hypot(me.x - p.x, me.z - p.z); if (d < sd) { sd = d; src = me } }
     for (let i = 0; i < others.length; i++) { const o = others[i]; if (o !== p && !(o.dead > 0)) { const d = Math.hypot(o.x - p.x, o.z - p.z); if (d < sd) { sd = d; src = o } } }
