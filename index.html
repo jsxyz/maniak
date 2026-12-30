@@ -3956,6 +3956,10 @@ function rigAnimate(a, want, dt, t) {
   const boxRun = M.boxGuard && !(a.dying >= 0) && (R.name === K.walk || R.name === K.run || R.name === K.sprint) ? rigClip(M, K.idle) : null
   R.boxArms = M.boxGuard ? clamp((R.boxArms || 0) + (boxRun ? dt : -dt) / 0.15, 0, 1) : 0
   if (boxRun) rigPose(R, boxRun, BOX_GUARD.at, R.boxArms, BOX_ARMS)
+  { const cs = a.chainState, at = cs && (cs[78] & 1 ? cs.slice(79, 82) : cs.slice(4, 7)), y = a.mesh.rotation.y
+    const lean = !airborne && hold !== 'swing' && ropeTaut(cs) && -(at[0] - a.mesh.position.x) * Math.sin(y) - (at[2] - a.mesh.position.z) * Math.cos(y) > 0
+    R.ropeLean = clamp((R.ropeLean || 0) + (lean ? dt : -dt) / 0.2, 0, 1)
+    const rc = R.ropeLean > 0 && K.reel && rigClip(M, K.reel); if (rc) rigPose(R, rc, rc.duration * 0.25, R.ropeLean, RIG_UPPER) }
   if (airborne && a.chainState?.[0] === 2 && a.chainState[2] < 0.5) { const tc = rigClip(M, 'block_throw'); if (tc) rigPose(R, tc, Math.min(a.chainState[2] + BLOCK_THROW_LEAD, tc.duration), 1, RIG_UPPER) }
   if (M.dances && !(a.dying >= 0) && (R.name === K.run || R.name === K.sprint)) { const c = rigClip(M, perfDance(a)); if (c) rigPose(R, c, (t / 1000) % c.duration, 0.6, RIG_UPPER) }
   const wind = GUNS[a.chargeGun], HAY = M.hay || { clip: 'haymaker', rate: 1.4, end: 1.3 }
@@ -30235,7 +30239,7 @@ const chainGap = (a, b) => Math.hypot(...a.map((v, i) => v - b[i]))
 function chainClear(c) {
   if (isHost && c.chain?.phase === 3) chainImpact(c,c.chain.surface,c.chain.normal,c.chain.impactSpeed,1,c.chain.lodgeId)
   if (c.chain?.body) dropBody(c.chain)
-  c.chain = null; c.chainNet = null; untie(c); c.rappel = null; c.rpT = 0
+  c.chain = null; c.chainNet = null; untie(c); c.rappel = null; c.rpT = 0; c.ropeTaut = false
   const view = chainViews.get(c.id); if (view) view.root.visible = false
 }
 function chainLine(a, b, skin = CHAIN_SKIN) {
@@ -30333,13 +30337,64 @@ function chainSweep(g, from, to) {
   const ptr = A.getPointer(bodies.at(k)), d = to.map((v, i) => v - from[i]), n = Math.hypot(...d) || 1
   return { p: from.map((v, i) => v + d[i] * Math.max(0, f - 0.025 / n)), ptr }
 }
+const ROPE = { max: 8, out: 0.12, cuts: 7, passes: 3, hold: 3 }
+const ropeHitA = [], ropeHitB = []
+function ropeRay(a, b, hit) {
+  const d = b.map((v, i) => v - a[i]), n = Math.hypot(...d)
+  return n < 0.01 ? -1 : staticRay(...a, ...d.map(v => v / n), n, hit, RAY_GROUP) < n - 0.001 ? n : -1
+}
+const ropeClear = (a, b) => ropeRay(a, b, ropeHitA) < 0
+const ropeBend = (q, w, h) => { const u = w.map((v, i) => v - q[i]), d = h.map((v, i) => v - w[i]); return [u[1] * d[2] - u[2] * d[1], u[2] * d[0] - u[0] * d[2], u[0] * d[1] - u[1] * d[0]] }
+const ropePivot = g => g.wraps?.length ? g.wraps.at(-1).p : g.p
+const ropeIndoors = (c, g) => !!inAt(c.x, c.y, c.z)?.inside && !inAt(g.p[0], g.p[1], g.p[2])?.inside
+function ropeCorner(P, from, to) {
+  let lo = 0, hi = 1, m = to
+  if (ropeClear(P, from)) for (let k = 0; k < ROPE.cuts; k++) { const u = (lo + hi) / 2, q = from.map((v, i) => v + (to[i] - v) * u); if (ropeClear(P, q)) lo = u; else { hi = u; m = q } }
+  if (ropeRay(P, m, ropeHitA) < 0 || ropeRay(m, P, ropeHitB) < 0) return null
+  const a = ropeHitA.slice(0, 3), b = ropeHitB.slice(0, 3), na = ropeHitA.slice(3, 6), nb = ropeHitB.slice(3, 6), n = na.map((v, i) => v + nb[i]), l = Math.hypot(...n)
+  const tries = [l > 0.2 ? a.map((v, i) => (v + b[i]) / 2 + n[i] / l * ROPE.out) : null, a.map((v, i) => v + na[i] * ROPE.out), b.map((v, i) => v + nb[i] * ROPE.out)]
+  return tries.find(w => w && ropeClear(P, w) && ropeClear(w, to)) || null
+}
+function ropePin(c, g) {
+  const P = ropePivot(g)
+  g.over = g.wraps.reduce((s, w, i) => s + chainGap(i ? g.wraps[i - 1].p : g.p, w.p), 0)
+  tie(c, webPack(...P), P); if (c.tie) c.tie.want = c.tie.len
+}
+function chainRope(c, g) {
+  if (g.phase !== 3 || g.carrier || g.object !== undefined || !c.tie) return
+  const W = g.wraps ||= [], fist = chainHand(c), core = [c.x, fist[1], c.z], hand = ropeClear(core, fist) ? fist : core, was = g.ropeHand || hand
+  let moved = false
+  if (W.length) W.at(-1).k++
+  if (ropeIndoors(c, g)) { chainRelease(c); c.chainLock = true; return }
+  for (let k = 0; k < ROPE.passes; k++) {
+    if (W.length && W.at(-1).k >= ROPE.hold) {
+      const Q = W.length > 1 ? W.at(-2).p : g.p, w = W.at(-1), b = ropeBend(Q, w.p, hand)
+      if (b[0] * w.n[0] + b[1] * w.n[1] + b[2] * w.n[2] <= 0 && ropeClear(Q, hand)) { W.pop(); moved = true; continue }
+    }
+    const P = ropePivot(g)
+    if (W.length >= ROPE.max || ropeClear(P, hand)) break
+    const p = ropeCorner(P, was, hand)
+    if (!p) break
+    W.push({ p, n: ropeBend(P, p, hand), k: 0 }); moved = true
+  }
+  g.ropeHand = hand
+  if (moved) ropePin(c, g)
+}
+function ropeNodes(path) {
+  const n = CHAIN_N - 1, cum = [0]
+  for (let i = 1; i < path.length; i++) cum[i] = cum[i - 1] + chainGap(path[i - 1], path[i])
+  const L = cum.at(-1) || 1, at = path.map((_, i) => i === 0 ? 0 : i === path.length - 1 ? n : Math.round(cum[i] / L * n))
+  for (let i = 1; i < at.length - 1; i++) at[i] = clamp(at[i], at[i - 1] + 1, n - (at.length - 1 - i))
+  const out = []
+  for (let i = 0; i < path.length - 1; i++) for (let j = at[i]; j < at[i + 1]; j++) { const u = (j - at[i]) / (at[i + 1] - at[i]); out.push(path[i].map((v, k) => v + (path[i + 1][k] - v) * u)) }
+  out.push(path.at(-1).slice())
+  return out
+}
 function chainSolve(c, g, dt) {
   const a = chainHand(c), b = g.p, dist = chainGap(a, b), len = dist + (g.phase === 3 ? 0.035 : Math.min(0.45, dist * 0.04))
-  const E = !g.carrier && c.rappel?.edge
-  if (!g.carrier && !E && g.phase !== 6 && chainLine(a, b)) return false
-  if (E) {
-    const L1 = chainGap(a, E), L2 = chainGap(E, b), T = L1 + L2 || 1
-    g.nodes = Array.from({ length: CHAIN_N }, (_, j) => { const d = j / (CHAIN_N - 1) * T; return d <= L1 ? a.map((v, i) => v + (E[i] - v) * d / (L1 || 1)) : E.map((v, i) => v + (b[i] - v) * (d - L1) / (L2 || 1)) })
+  if (!g.carrier && g.phase !== 3 && g.phase !== 6 && chainLine(a, b)) return false
+  if (g.phase === 3 && g.wraps?.length) {
+    g.nodes = ropeNodes([a, ...g.wraps.map(w => w.p).reverse(), b.slice()])
     g.prev = g.nodes.map(p => p.slice())
     return true
   }
@@ -30439,11 +30494,15 @@ function chainIntent(c, inp, dt) {
       if (inp.descend && winEnter(c, g, k, P)) return
     }
     g.reeling = !!inp.descend
-    const wall = !g.carrier && g.object === undefined && (rappelEdge(c, g), !g.reeling && rappelTick(c, inp, dt, g))
+    const wall = !g.carrier && g.object === undefined && (chainRope(c, g), !g.reeling && rappelTick(c, inp, dt, g))
     if (!c.tie) return
     if (!wall) { ropeOn(c); c.tie.want = g.reeling ? 1.25 : c.tie.len }
     g.len = c.tie.len
-    if(g.reeling && g.len<=1.45 && !g.carrier?.sill){chainRelease(c);c.chainLock=true;return}
+    if (g.reeling && g.len <= 1.45 && !g.carrier?.sill) {
+      const W = g.wraps || []
+      if (!W.length) { chainRelease(c); c.chainLock = true; return }
+      if (ropeClear(W.length > 1 ? W.at(-2).p : g.p, chainHand(c))) { W.pop(); ropePin(c, g); g.len = c.tie?.len ?? g.len }
+    }
     const [fx, , fz] = aimDir(inp.yaw, 0)
     forceVec.setValue((fx * inp.f - fz * inp.r) * 18, 0, (fz * inp.f + fx * inp.r) * 18)
     if (!wall) c.body.applyCentralForce(forceVec)
@@ -30454,7 +30513,7 @@ function chainIntent(c, inp, dt) {
 function chainAfter(c) {
   const g = c.chain
   chainCorrect(c)
-  if (g?.phase === 3 && !g.carrier && g.object === undefined && c.tie) rappelEdge(c, g)
+  if (g) chainRope(c, g)
   if (g && !chainSolve(c, g, 0)) { chainClear(c); c.chainLock = true }
 }
 function chainPack(c) {
@@ -30553,7 +30612,7 @@ function chainLodge(c,g,safe,ptr) {
   const hit=chainSurface(safe,g.v), speed=Math.hypot(...g.v), normal=hit.normal, point=hit.point
   const anchor=point.map((v,i)=>v+normal[i]*0.18)
   if(chainGap(chainHand(c),anchor)<0.9||chainLine(chainHand(c),anchor)&&!(carrierBodies.has(ptr)&&chainRayCar()===carrierBodies.get(ptr).c.id)){chainClear(c);return}
-  g.incoming=g.v.map(v=>v/(speed||1));g.normal=normal;g.surface=point;g.impactSpeed=speed
+  g.incoming=g.v.map(v=>v/(speed||1));g.normal=normal;g.surface=point;g.impactSpeed=speed;g.wraps=[];g.over=0;g.ropeHand=null
   chainPlace(g,anchor);g.phase=3;g.age=0;g.v=[0,0,0];g.len=chainGap([c.x,c.y,c.z],anchor);g.nodes=[]
   const o=SIM.objs.find(o=>A.getPointer(o.body)===ptr), cr=!o&&carrierLodge(ptr,anchor)
   if(cr){const un=v=>carrierLocal({x:0,y:0,z:0,yaw:cr.p.yaw},...v);g.carrier={id:cr.id,local:cr.local,surface:carrierLocal(cr.p,...point),normal:un(normal),incoming:un(g.incoming),pane:g.through,sill:null}}
@@ -30569,7 +30628,7 @@ function chainLodge(c,g,safe,ptr) {
 function chainRelease(c) {
   const g=c.chain;if(!g)return
   if(g.phase===3)chainImpact(c,g.surface,g.normal,g.impactSpeed,1,g.lodgeId)
-  untie(c);g.phase=5;g.age=0;c.flung=true;c.rappel=null;c.rpT=0
+  untie(c);g.phase=5;g.age=0;g.wraps=[];c.flung=true;c.rappel=null;c.rpT=0
 }
 function chainLoose(c,g,inp,dt) {
   const hand=chainHand(c)
@@ -30923,7 +30982,7 @@ function reel(c, dt) {
 }
 const RAPPEL = { links: 3.5, face: 0.48, body: 0.98, lean: 0.5, reach: 0.45, keep: 9, run: 3.2, sprint: 5.6, acc: 12, press: 0.6, slide: 2.2, swing: 10, min: 1.6, hop: 4.5, leap: [6.5, 15], lift: [1.5, 3.5], smash: 3.5, more: 7, wide: 0.45, enter: 1.2, drop: 1.8, find: 3, near: 2 }
 const rpHit = []
-const rappelMax = c => { const S = chainSpec(c); return (S ? S.range + S.extra : 60) - (c.rappel?.over || 0) }
+const rappelMax = c => { const S = chainSpec(c); return (S ? S.range + S.extra : 60) - (c.chain?.over || 0) }
 function rappelWall(c, n, at) {
   let dx, dz
   if (n) { dx = -n[0]; dz = -n[1] } else { dx = at[0] - c.x; dz = at[2] - c.z; const h = Math.hypot(dx, dz); if (h < 0.1) return null; dx /= h; dz /= h }
@@ -30931,26 +30990,6 @@ function rappelWall(c, n, at) {
   if (t >= reach || rpHit.length < 6 || Math.abs(rpHit[4]) > 0.35) return null
   const m = Math.hypot(rpHit[3], rpHit[5]) || 1
   return { t, n: [rpHit[3] / m, rpHit[5] / m], p: rpHit.slice(0, 3), on: t < c.r + RAPPEL.reach }
-}
-function rappelEdge(c, g) {
-  const R = c.rappel, hand = chainHand(c)
-  if (R?.edge) {
-    if (c.grounded && !chainLine(hand, g.p)) { R.edge = null; R.over = 0; tie(c, webPack(...g.p), g.p); if (c.tie) c.tie.want = c.tie.len }
-    return
-  }
-  if (c.grounded || c.y > g.p[1] || !chainLine(hand, g.p)) return
-  const B = g.p, dx = hand[0] - B[0], dz = hand[2] - B[2], h = Math.hypot(dx, dz)
-  if (h < 0.2) return
-  let top = null, s = 0
-  for (let u = 0; u <= h + 1; u += 0.2) {
-    const t = staticRay(B[0] + dx / h * u, B[1] + 0.6, B[2] + dz / h * u, 0, -1, 0, 1.6)
-    if (t >= 1.6) break
-    top = B[1] + 0.6 - t; s = u
-  }
-  if (top === null) return
-  const P = [B[0] + dx / h * (s + 0.12), top + 0.08, B[2] + dz / h * (s + 0.12)], over = Math.hypot(s, B[1] - P[1])
-  c.rappel = { ...R, edge: P, over }
-  tie(c, webPack(...P), P); if (c.tie) c.tie.want = c.tie.len
 }
 function rappelOpen(c, n, s) {
   const P = [c.x - n[0] * s, c.y, c.z - n[1] * s], w = dsPaneAt(P[0], P[1], P[2], n[0], n[1])
@@ -30990,20 +31029,23 @@ function ropeGo(c, w, L, dt) {
 }
 function rappelTick(c, inp, dt, g) {
   const t = c.tie
+  c.ropeTaut = false
   if (!t) return false
   const at = t.at, sy = Math.sin(inp.yaw), cy = Math.cos(inp.yaw), wx = -sy * inp.f + cy * inp.r, wz = -cy * inp.f - sy * inp.r, v = c.body.getLinearVelocity()
   const max = rappelMax(c), sp = inp.sprint ? RAPPEL.sprint : RAPPEL.run, k = Math.min(1, RAPPEL.acc * dt)
   let vx = v.x(), vy = v.y(), vz = v.z()
   if (c.grounded) {
-    if (c.rappel) c.rappel = c.rappel.edge ? { edge: c.rappel.edge, over: c.rappel.over } : null
+    c.rappel = null
     c.rpT = 0
     const m = Math.max(1, Math.hypot(wx, wz))
     vx += (wx / m * sp - vx) * k; vz += (wz / m * sp - vz) * k
     ropeOff(c)
-    ropeGo(c, [vx, vy + GRAV * dt, vz], clamp(Math.hypot(c.x + vx * dt - at[0], c.y - at[1], c.z + vz * dt - at[2]), 0.9, max), dt)
+    const reach = Math.hypot(c.x + vx * dt - at[0], c.y - at[1], c.z + vz * dt - at[2])
+    c.ropeTaut = reach >= max - 0.1
+    ropeGo(c, [vx, vy + GRAV * dt, vz], clamp(reach, 0.9, max), dt)
     return true
   }
-  const B = c.chain?.p || (c.chainNet?.[0] === 3 ? c.chainNet.slice(4, 7) : at), R = c.rappel || {}, W = at[1] < c.y + 0.2 ? null : rappelWall(c, R.n, B)
+  const R = c.rappel || {}, W = at[1] < c.y + 0.2 ? null : rappelWall(c, R.n, at)
   ropeOff(c)
   if (!W && !R.n && c.y > at[1] - RAPPEL.drop) {
     const [fx, , fz] = aimDir(inp.yaw, 0)
@@ -31017,7 +31059,7 @@ function rappelTick(c, inp, dt, g) {
   R.away = Math.max(0, (R.away || 0) - dt); const h0 = R.hopT || 0; R.hopT = Math.max(0, h0 - dt); R.swingT = h0 > 0 && R.hopT === 0 ? 0.9 : Math.max(0, (R.swingT || 0) - dt)
   c.rappel = R
   let n = R.n
-  if (!n) { const ax = c.x - B[0], az = c.z - B[2], h = Math.hypot(ax, az); n = h > 0.1 ? [ax / h, az / h] : [Math.sin(inp.yaw), Math.cos(inp.yaw)] }
+  if (!n) { const ax = c.x - at[0], az = c.z - at[2], h = Math.hypot(ax, az); n = h > 0.1 ? [ax / h, az / h] : [Math.sin(inp.yaw), Math.cos(inp.yaw)] }
   const tx = -n[1], tz = n[0], m = Math.max(1, Math.hypot(wx, wz)), up = -(wx * n[0] + wz * n[1]) / m, side = (wx * tx + wz * tz) / m, vin = -(vx * n[0] + vz * n[1])
   R.mv = Math.abs(side) > 0.3 && Math.abs(side) >= Math.abs(up) ? (side < 0 ? 3 : 4) : up > 0.3 ? 2 : up < -0.3 ? 1 : 0
   if (isHost && g && R.n && rappelSmash(c, R, W, vin, dt)) return true
@@ -31042,9 +31084,10 @@ function rappelTick(c, inp, dt, g) {
   return true
 }
 const rappelYaw = v => Array.isArray(v) && v[0] === 3 && v[75] >= 2 ? Math.atan2(v[76], v[77]) : undefined
-const rappelMove = v => Array.isArray(v) && v[0] === 3 && v[75] >= 2 ? v[78] >> 1 : undefined
-const rappelPack = c => { const R = c.rappel, E = R?.edge;
-  return [R?.n ? (c.rpT > 0 ? 3 : R.on || R.near || R.hopT > 0 || R.swingT > 0 ? 2 : 1) : 0, r4(R?.n?.[0] || 0), r4(R?.n?.[1] || 0), (E ? 1 : 0) + 2 * (c.rpT > 0 ? 6 : R?.hopT > 0 ? 5 : R?.swingT > 0 ? 7 : R?.mv || 0), ...(E || [0, 0, 0]).map(r2)] }
+const rappelMove = v => Array.isArray(v) && v[0] === 3 && v[75] >= 2 ? v[78] >> 1 & 7 : undefined
+const ropeTaut = v => Array.isArray(v) && v[0] === 3 && !!(v[78] & 16)
+const rappelPack = c => { const R = c.rappel, E = c.chain?.phase === 3 && c.chain.wraps?.length ? ropePivot(c.chain) : null
+  return [R?.n ? (c.rpT > 0 ? 3 : R.on || R.near || R.hopT > 0 || R.swingT > 0 ? 2 : 1) : 0, r4(R?.n?.[0] || 0), r4(R?.n?.[1] || 0), (E ? 1 : 0) + 2 * (c.rpT > 0 ? 6 : R?.hopT > 0 ? 5 : R?.swingT > 0 ? 7 : R?.mv || 0) + (c.ropeTaut ? 16 : 0), ...(E || [0, 0, 0]).map(r2)] }
 function untie(c) {
   if (c.tie) { world.removeConstraint(c.tie.k); world.removeRigidBody(c.tie.hub); A.destroy(c.tie.k); A.destroy(c.tie.hub); A.destroy(c.tie.ms) }
   c.tie = null; c.web = 0
@@ -86712,7 +86755,7 @@ function draw(dt, t) {
   drawCheckStruck(me, NET.myId, me, others, t)
   for (let i = 0; i < others.length; i++) drawCheckStruck(others[i], others[i].id, me, others, t)
   background.sec('others')
-  const obl = easeHolds(objectsDrawn(others), t), holdOf = (id, p) => partsHoldOf(id, p) || (sits.has(id) ? 'sit' : lifts.has(id) ? 'lift' : p.web > 0 ? 'swing' : (diving(p) ? 'dive' : flightOf(p, avatars.get(id)?.hold)))
+  const obl = easeHolds(objectsDrawn(others), t), holdOf = (id, p) => partsHoldOf(id, p) || (sits.has(id) ? 'sit' : lifts.has(id) ? 'lift' : p.web > 0 && !((p.animNet ?? p.anim ?? animOf(p)) <= 1) ? 'swing' : (diving(p) ? 'dive' : flightOf(p, avatars.get(id)?.hold)))
   drawOblById.clear()
   for (let i = 0; i < obl.length; i++) drawOblById.set(obl[i].id, obl[i])
   VIEW_SYNC(me, others, obl)
