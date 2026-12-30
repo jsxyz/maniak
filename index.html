@@ -3021,7 +3021,9 @@ function rigFloatAttrs(g) {
     return f
   }
   const geos = new Set()
-  for (const sc of [g?.scene, ...(g?.scenes || [])]) sc?.traverse(o => { if (o.geometry) geos.add(o.geometry) })
+  const skinned = new Set()
+  for (const sc of [g?.scene, ...(g?.scenes || [])]) sc?.traverse(o => { if (o.geometry) (o.isSkinnedMesh ? skinned : geos).add(o.geometry) })
+  for (const sg of skinned) geos.delete(sg)
   for (const geo of geos) {
     for (const [k, a] of Object.entries(geo.attributes)) { const f = fl(a); if (f !== a) geo.setAttribute(k, f) }
     for (const list of Object.values(geo.morphAttributes || {})) for (let i = 0; i < list.length; i++) list[i] = fl(list[i])
@@ -16506,15 +16508,15 @@ function faustRingsFrame() {
         if (canBgWarm) {
           geoWarmScene ||= new THREE.Scene(); geoWarmCam ||= new THREE.PerspectiveCamera(); geoWarmTarget ||= new THREE.WebGLRenderTarget(1, 1)
           const gBytes = geometryBytes({ traverse: fn => fn({ geometry: mesh.geometry }) })
-          const capB = n => Math.min(n, 1048576)
+          const capB = n => Math.min(n, 1048576), ringA = new Set([M.array, Q.array, ...Object.values(mesh.geometry.attributes).map(x => x.array)])
           for (let t = 0; t < 180 && (!background.gate.open || !background.uploadSlot(capB(gBytes))); t++) yield 'frame'
-          if (graphics.state !== 'lost' && !renderer.getContext().isContextLost()) { const gp = new THREE.Mesh(mesh.geometry, ghost); gp.frustumCulled = false; let bd; glSliceHooks?.bufBegin(); try { geoWarmDraw(gp) } finally { bd = glSliceHooks?.bufEnd() } yield* bufferSlicesPaced(bd) }
+          if (graphics.state !== 'lost' && !renderer.getContext().isContextLost()) { const gp = new THREE.Mesh(mesh.geometry, ghost); gp.frustumCulled = false; let bd; glSliceHooks?.bufBegin(ringA); try { geoWarmDraw(gp) } finally { bd = glSliceHooks?.bufEnd() } yield* bufferSlicesPaced(bd) }
           yield 'frame'
           for (let t = 0; t < 180 && (!background.gate.open || !background.uploadSlot(capB(M.array.byteLength))); t++) yield 'frame'
-          if (graphics.state !== 'lost' && !renderer.getContext().isContextLost()) { let bd; mesh.instanceColor = null; mesh.visible = true; glSliceHooks?.bufBegin(); try { geoWarmDraw(mesh) } finally { bd = glSliceHooks?.bufEnd(); mesh.instanceColor = Q; mesh.visible = false } yield* bufferSlicesPaced(bd) }
+          if (graphics.state !== 'lost' && !renderer.getContext().isContextLost()) { let bd; mesh.instanceColor = null; mesh.visible = true; glSliceHooks?.bufBegin(ringA); try { geoWarmDraw(mesh) } finally { bd = glSliceHooks?.bufEnd(); mesh.instanceColor = Q; mesh.visible = false } yield* bufferSlicesPaced(bd) }
           yield 'frame'
           for (let t = 0; t < 180 && (!background.gate.open || !background.uploadSlot(capB(Q.array.byteLength))); t++) yield 'frame'
-          if (graphics.state !== 'lost' && !renderer.getContext().isContextLost()) { let bd; mesh.visible = true; glSliceHooks?.bufBegin(); try { geoWarmDraw(mesh) } finally { bd = glSliceHooks?.bufEnd(); mesh.visible = false } yield* bufferSlicesPaced(bd) }
+          if (graphics.state !== 'lost' && !renderer.getContext().isContextLost()) { let bd; mesh.visible = true; glSliceHooks?.bufBegin(ringA); try { geoWarmDraw(mesh) } finally { bd = glSliceHooks?.bufEnd(); mesh.visible = false } yield* bufferSlicesPaced(bd) }
           worldGroup.add(mesh); still(mesh)
           yield 'frame'
         } else {
@@ -38044,7 +38046,7 @@ function clothLimb(mesh, boxes, joint, lower, torso, pelvis, skin, key) {
 }
 
 function setSkin(g, indices, weights) {
-  g.setAttribute('skinIndex', new THREE.Float32BufferAttribute(indices, 4))
+  g.setAttribute('skinIndex', new THREE.Uint16BufferAttribute(indices, 4))
   g.setAttribute('skinWeight', new THREE.Float32BufferAttribute(weights, 4))
 }
 
@@ -43782,9 +43784,9 @@ function initGraphicsLifecycle() {
       const bytesOf = (v, off = 0, len = 0) => { const B = v.BYTES_PER_ELEMENT || 1, n = len || ((v.length ?? v.byteLength) - off); return new Uint8Array(v.buffer, v.byteOffset + off * B, n * B) }
       const wrap = (name, fn) => { if (!gl[name]) return; const f = gl[name].bind(gl); gl[name] = (...a) => fn(f, a) }
       if (gl.bindBuffer) { const f = gl.bindBuffer.bind(gl); gl.bindBuffer = (target, buf) => { if (target === gl.ARRAY_BUFFER) arrayBuf = buf; return f(target, buf) } }
-      let bufDefer = null
+      let bufDefer = null, bufAllow = null
       wrap('bufferData', (f, a) => { if (a[0] === gl.ARRAY_BUFFER && arrayBuf) ranges.delete(arrayBuf)
-        if (bufDefer && a.length === 3 && a[0] === gl.ARRAY_BUFFER && arrayBuf && ArrayBuffer.isView(a[1]) && a[1].byteLength >= 1048576) { bufDefer.push({ buf: arrayBuf, data: a[1] }); return f(a[0], a[1].byteLength, a[2]) }
+        if (bufDefer && bufAllow?.has(a[1]) && a.length === 3 && a[0] === gl.ARRAY_BUFFER && arrayBuf && ArrayBuffer.isView(a[1]) && a[1].byteLength >= 1048576) { bufDefer.push({ buf: arrayBuf, data: a[1] }); return f(a[0], a[1].byteLength, a[2]) }
         return f(...a) })
       if (rawBsd) {
         gl.bufferSubData = function (target, dstOff, src, srcOff, length) {
@@ -43810,7 +43812,7 @@ function initGraphicsLifecycle() {
       if (gl.pixelStorei) { const f = gl.pixelStorei.bind(gl); gl.pixelStorei = (p, v) => { unpack[p] = v; return f(p, v) } }
       let defer = null
       const tex = () => units[unit]
-      glSliceHooks = { bufBegin() { bufDefer = [] }, bufEnd() { const d = bufDefer || []; bufDefer = null; return d },
+      glSliceHooks = { bufBegin(allow) { bufDefer = []; bufAllow = allow || null }, bufEnd() { const d = bufDefer || []; bufDefer = null; bufAllow = null; return d },
         bindArray(b) { const prev = arrayBuf; gl.bindBuffer(gl.ARRAY_BUFFER, b); return () => gl.bindBuffer(gl.ARRAY_BUFFER, prev) },
         begin() { return defer = { mips: false, calls: [] } }, end() { const d = defer;
         defer = null;
