@@ -24962,7 +24962,7 @@ function* initTexturePaced(texture) {
   let cap = null
   try { renderer.initTexture(texture) } finally { cap = glSliceHooks.end() }
   for (const c of cap?.calls || []) {
-    const cw = c.src.width, ch = c.src.height, step = Math.max(1, Math.floor(2097152 / (cw * 4)))
+    const cw = c.src.width, ch = c.src.height, step = Math.max(1, Math.floor(Math.min(2097152, Math.max(1048576, background.uploadCapKB * 1024)) / (cw * 4)))
     for (let y = 0; y < ch; y += step) {
       const rows = Math.min(step, ch - y)
       for (let k = 0; k < 180 && (!background.gate.open || !background.uploadSlot(cw * rows * 4)); k++) yield 'frame'
@@ -29174,9 +29174,9 @@ const background = (() => {
   let gateFrame = 0, signaledFrame = 0, fenceOn = false, gateHeld = 0, gateAt = 0
   const paceOff = () => softGL()
   const livePlay = () => typeof NET.phase !== 'undefined' && NET.phase === 'playing' && !(typeof startingGame !== 'undefined' && startingGame) && !(landingBusy()) && !(loadRush())
-  const uploadCapKB = () => (peerPlaying() || !loadRush() && !ENV.focused()) ? UPLOAD_AWAY_KB : livePlay() ? 2048 : UPLOAD_KB
+  const uploadCapKB = () => (peerPlaying() || !loadRush() && !ENV.focused()) ? UPLOAD_AWAY_KB : livePlay() ? UPLOAD_LIVE_KB : UPLOAD_KB
   const gpuEvent = e => { gpuLog.push({ t: Math.round(performance.now()), i: frameNo + 1, ...e }); if (gpuLog.length > 3000) gpuLog.shift() }
-  const UPLOAD_KB = 4096, LOAD_AWAY_MS = 20, UPLOAD_AWAY_KB = 256, PEND_YIELD_MAX = 1, PEND_MAX = 8, LEASE_MS = 800, GPU_PHASE = /warm|upload|shadow|menu hold|^compile draw/, YIELD_DUTY = 10, YIELD_MIN_MS = 16, YIELD_SIB_DUTY = 2, YIELD_SIB_MAX_MS = 50, SIB_BATCH = 3, PLAY_BATCH = 4
+  const UPLOAD_KB = 4096, UPLOAD_LIVE_KB = 1024, LOAD_AWAY_MS = 20, UPLOAD_AWAY_KB = 256, PEND_YIELD_MAX = 1, PEND_MAX = 8, LEASE_MS = 800, GPU_PHASE = /warm|upload|shadow|menu hold|^compile draw/, YIELD_DUTY = 10, YIELD_MIN_MS = 16, YIELD_SIB_DUTY = 2, YIELD_SIB_MAX_MS = 50, SIB_BATCH = 3, PLAY_BATCH = 4
   let strict = false
   const leases = new Map()
   const leaseBusy = () => { const n = realNow(); for (const [k, u] of leases) if (u <= n) leases.delete(k); return leases.size > 0 }
@@ -29424,7 +29424,7 @@ const background = (() => {
         S.skip += gpuOpen.skip || 0; S.skipKB += Math.round(gpuOpen.skipKB || 0); S.skel += gpuOpen.skel || 0 }
       if (gpuOpen.skipKB) gpuOpen.skipKB = Math.round(gpuOpen.skipKB)
       if (gpuOpen.bgLinks || gpuOpen.bgKB >= 256 || gpuOpen.cells) { if (gateFrame <= signaledFrame) gateAt = realNow(); gateFrame = i }
-      gpuLast = gpuOpen; gpuOpen = { ...gpuNone }; frameNo = i; planKB = 0
+      gpuLast = gpuOpen; gpuOpen = { ...gpuNone }; frameNo = i; planKB = Math.max(0, planKB - uploadCapKB())
       if (frameLog.length > 900) frameLog.shift()
       if (open.parts.length) open.parts = []
       if (open.steps.length) open.steps = []
@@ -29444,7 +29444,7 @@ const background = (() => {
     get gate() { return { frame: gateFrame, signaled: signaledFrame, open: !fenceOn || signaledFrame >= gateFrame || realNow() - gateAt >= 100 } },
     uploadSlot(bytes) { if (gpuPause && !paceOff()) return false; const kb = bytes / 1024, cap = uploadCapKB(); if (planKB && planKB + kb > cap && !paceOff()) return false; planKB += kb; return true },
     gpu(kind, n = 1, what = '') {
-      if (kind === 'up') { gpuOpen.upKB += n / 1024; gpuOpen.uploads = (gpuOpen.uploads || 0) + 1; if (current) gpuOpen.bgKB = (gpuOpen.bgKB || 0) + n / 1024
+      if (kind === 'up') { gpuOpen.upKB += n / 1024; gpuOpen.uploads = (gpuOpen.uploads || 0) + 1; if (current) gpuOpen.bgKB = (gpuOpen.bgKB || 0) + n / 1024; else if (n >= 262144) planKB = Math.min(planKB + n / 1024, 8 * uploadCapKB())
         { const w = gpuView.who; let e = gpuObjs.get(w); if (!e) { e = gpuObjPool[gpuObjN] || (gpuObjPool[gpuObjN] = [0, 0]); gpuObjN++; e[0] = 0; e[1] = 0; gpuObjs.set(w, e) } e[0]++; e[1] += n / 1024 }
         if (n >= 262144) { const job = current ? current.key + (current.phase ? '/' + current.phase : '') : 'draw';
           gpuEvent({ kind: 'upload', KB: Math.round(n / 1024), what, job, who: gpuLabel(gpuView.who), stack: (new Error().stack || '').split('\n').slice(2, 9).map(s => s.trim().split(' ')[1] || s.trim()).join('<') }) }
@@ -29466,6 +29466,7 @@ const background = (() => {
     get gpuLast() { return gpuLast },
     get lastFrame() { return frameLog.at(-1) || null },
     get hasStream() { for (const j of jobs.values()) if (j.stream) return true; return false },
+    get uploadCapKB() { return uploadCapKB() },
     get yielding() { return yielding },
     get strict() { return strict },
     lease(d) { if (d.ms > 0) leases.set(d.id, realNow() + Math.min(d.ms, LEASE_MS)); else leases.delete(d.id) },
@@ -46637,7 +46638,7 @@ function periodSetup(gltf) {
     const standMesh = new THREE.Mesh(standGeo, standMat); standMesh.castShadow = false; standMesh.receiveShadow = true; standMesh.name = 'parked stand-ins'
     const instProbe = F.inst ? [...F.inst.meshes.values()].slice(0, 1) : []
     F.warmRoots = [probe, standMesh, ...instProbe, ...Object.values(F.wheels), carWarmProbe()]
-    background.run('period warm', function* () { yield* warmSceneSteps(activeLook || 'plain', F.warmRoots) }, { gpu: true, priority: () => loadRush() ? -0.2 : 0.45 })
+    background.run('period warm', function* () { for (const m of F.inst?.meshes.values() || []) yield* uploadTextures(m); yield* warmSceneSteps(activeLook || 'plain', F.warmRoots) }, { gpu: true, priority: () => loadRush() ? 1.2 : 0.45 })
       .catch(e => frameFailed('vehicle preparation', e))
   }
 }
@@ -67698,7 +67699,7 @@ function slLoadKit() {
   Promise.all([...files.map(f => rigFetch(f).catch(e => { if (f === STREET_FILES.stagger || f === RIG_FILES.dancer || f === RIG_FILES.strip_anims || f === RIG_FILES.enforcer || f === RIG_FILES.enforcer_heavy) return null;
     throw e })), slDancerMap(), vendFetch(), vendAnimFetch()]).then(gs => {
     slKitJob.steps = slKitSteps(gs)
-    return background.run('street-kit', slKitJob.steps, { gpu: true, priority: () => loadRush() ? -0.2 : 0.45 }).then(() => { slKitJob.steps = null; slKitJob.done = true })
+    return background.run('street-kit', slKitJob.steps, { gpu: true, priority: () => loadRush() ? 1.2 : 0.45 }).then(() => { slKitJob.steps = null; slKitJob.done = true })
   })
     .catch(e => { slKitJob.failed = true; modelFail('street life', e) })
 }
@@ -67870,7 +67871,7 @@ function slFrameOf(kitm, name, ct, out, i) {
   out.array[i * 4] = C.row + Math.min(a, C.n - 1); out.array[i * 4 + 1] = C.row + b; out.array[i * 4 + 2] = f - a; out.array[i * 4 + 3] = 0
 }
 function slDrawSkinned(kitm, p, d, tint, scale = 1, gone = 0, agLook = null) {
-  if (p.ragdoll || ((gone | 0) & 12) === 12) return
+  if (!kitm?.ims?.length || p.ragdoll || ((gone | 0) & 12) === 12) return
   const L = STREET.qualityLod[settings.quality] || STREET.lod, k = d < L[0] ? 0 : d < L[1] ? 1 : d < L[2] ? 2 : 3, im = kitm.ims[Math.min(k, kitm.ims.length - 1)]
   let bw = 1
   if (kitm.look && (agLook || tint)) { const c = slLookOf(tint, kitm, agLook); scale *= c[4]; bw = c[5] }
@@ -68813,7 +68814,7 @@ function slFrame(t, dt, obl) {
   pt = profLap('sl pose', pt)
   slAv.drawn.length = 0
   for (const { ag } of st.exits.values()) {
-    const p = slPose(ag, T, slPoseA); if (!p.hidden && near(p.x, p.z, D.ped)) slDrawSkinned(kit.bodies[ag.body], p, Math.hypot(p.x - cx, p.z - cz), ag.tint, 1, partsGoreWord(ag.id))
+    const p = slPose(ag, T, slPoseA); if (!p.hidden && near(p.x, p.z, D.ped)) slDrawSkinned(slBodyOf(kit, ag), p, Math.hypot(p.x - cx, p.z - cz), ag.tint, 1, partsGoreWord(ag.id))
   }
   for (const cell of cellsNear) {
     const ornOk = !!faustState.chunks.get(cell.key)?.visual?.parent
@@ -68862,8 +68863,8 @@ function slFrame(t, dt, obl) {
         if (!p.bikeDown) slBike(kit, lod, p)
         if (p.scale > 0.01) { slFadeSet(ag, T, p, d);
           const g0 = partsGoreWord(ag.id), gg = ag.hat && d < 75 && !p.down && !p.dead && !(Math.floor(g0) & 32) ? g0 + 32 : g0, lk = ag.look || slLookForAgent(ag);
-          slDrawSkinned(kit.bodies[ag.body], p, d, ag.tint, 1, gg, lk);
-          if (d < 75 && ag.hat) slAccDraw(kit, ag, kit.bodies[ag.body], p, lk, g0);
+          slDrawSkinned(slBodyOf(kit, ag), p, d, ag.tint, 1, gg, lk);
+          if (d < 75 && ag.hat) slAccDraw(kit, ag, slBodyOf(kit, ag), p, lk, g0);
           people++ }
         continue
       }
@@ -68926,8 +68927,8 @@ function slFrame(t, dt, obl) {
     if (!p.bikeDown) slBike(kit, lod, p)
     if (!p.hidden && p.scale > 0.01) { slFadeSet(ag, T, p, d);
       const g0 = partsGoreWord(ag.id), gg = ag.hat && d < 75 && !p.down && !p.dead && !(Math.floor(g0) & 32) ? g0 + 32 : g0, lk = ag.look || slLookForAgent(ag);
-      slDrawSkinned(kit.bodies[ag.body], p, d, ag.tint, 1, gg, lk);
-      if (d < 75 && ag.hat) slAccDraw(kit, ag, kit.bodies[ag.body], p, lk, g0);
+      slDrawSkinned(slBodyOf(kit, ag), p, d, ag.tint, 1, gg, lk);
+      if (d < 75 && ag.hat) slAccDraw(kit, ag, slBodyOf(kit, ag), p, lk, g0);
       people++ }
   }
   pt = profLap('sl draw', pt)
@@ -80242,7 +80243,7 @@ function airKitLoad(kind = 'zep') {
     return background.run('air:' + kind, function* () {
       yield* airWarmSteps(g.scene)
       background.mark('fleet'); if (airView) airViewBuild()
-    }, { gpu: true })
+    }, { gpu: true, priority: () => loadRush() ? 1.2 : 0 })
   }).catch(e => { K.ask = false; reportError('standin', 'air', e); console.warn(kind + ' model failed, drawing its stand-in:', e?.message || e) })
 }
 let airCabinSkyMat = null
@@ -80321,6 +80322,7 @@ function airFarTrim(kit) {
 }
 function* airWarmSteps(kit) {
   if (!renderer?.compileAsync || !scene || !camera) return
+  yield* uploadTextures(kit)
   const name = activeLook || 'plain', R = realState, out = name === 'realistic' ? R?.t?.hdr || null : name === 'ink' ? inkPost?.target || null : null
   for (const [target, cam] of [[scene, camera], [faustState?.skyScene, faustState?.skyCamera || camera]]) {
     if (!target) continue
