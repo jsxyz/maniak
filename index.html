@@ -3933,6 +3933,7 @@ function rigAnimate(a, want, dt, t) {
   if (R.wasWin && a.moveState !== 5) a.landAt = t
   R.wasWin = a.moveState === 5
   if (a.landAt !== undefined && a.landAt !== R.landSeen && t - a.landAt < 150) { R.landSeen = a.landAt; R.over = { clip: rigClip(M, K.land), t0: 0.08, at: t, full: true } }
+  if (R.over?.land) rigLandBrace(a, R, t, v, airborne)
   R.wasAir = airborne
   const fromDeath = R.name === K.death && !(a.dying >= 0), fromSit = hold !== 'sit' && (R.name === K.drive || R.name === K.sit)
   if (fromDeath || fromSit) fade = 0
@@ -40915,7 +40916,7 @@ function* lookWatchSteps() {
     background.mark('idle'); yield new Promise(r => setTimeout(r, 8000))
     if (lookPending || landingBusy() || startingGame) continue
     const lk = activeLook || 'plain'
-    const sig = [lk, worldGroup?.children.length || 0, objGroup?.children.length || 0, avatarGroup?.children.length || 0, !!slKit, !!railState?.view?.ready?.cars, graphics.lost].join(':')
+    const sig = [lk, worldGroup?.children.length || 0, objGroup?.children.length || 0, avatarGroup?.children.length || 0, slKit ? slKit.root.children.length : 0, !!railState?.view?.ready?.cars, graphics.lost].join(':')
     if (sig === lookWatchSig) continue
     lookWatchSig = sig
     yield* warmSceneSteps(lk, [scene])
@@ -45872,6 +45873,17 @@ function drawRunTrail(a, moving, t, id = 0, ticked) {
 const LAND_MS = 600
 const HARD_LAND = { from: 20, full: 45 }
 const LAND_CANCEL = { hold: 120, fade: 150, dv: -3 }
+const LAND_BRACE = { ct: 0.5, v: 0.6, max: 1400, late: 0.05 }
+function rigLandBrace(a, R, t, v, airborne) {
+  const o = R.over, ct = overCt(o, t, a)
+  if (!o.braceDone && a.halt && !airborne && v > LAND_BRACE.v && t - o.at < LAND_BRACE.max && !(o.until <= t)) {
+    if (o.stop === undefined && ct >= LAND_BRACE.ct && ct < o.clip.duration - 0.16) { o.stop = Math.min(ct, LAND_BRACE.ct + LAND_BRACE.late); o.braced = true }
+    return
+  }
+  if (!o.braced || a.holdFrom !== undefined && t < (a.holdTo || 0)) return
+  o.braced = false; o.braceDone = true; o.stop = undefined; o.at = t - (ct - o.t0) / (o.speed || 1) * 1000; o.ramp = 1
+  if (!a.halt || airborne) o.until = Math.min(o.until ?? Infinity, t + LAND_CANCEL.fade)
+}
 const HOLD_TILT = { dive: -Math.PI, hover: 0, ascend: 0, descend: 0, fly: FLY_TILT }
 const SKIN_DIRS = [[1, 0, 0], [-1, 0, 0], [0, 1, 0], [0, -1, 0], [0, 0, 1], [0, 0, -1], ...[1, -1].flatMap(x => [1, -1].flatMap(y => [1, -1].map(z => [x, y, z])))]
 const skinPicks = new WeakMap()
@@ -56618,7 +56630,7 @@ Object.defineProperty(globalThis, 'gameHooks', { value: Object.freeze({
   restart() { if (!isHost || !hookSend()) return false; GAME.match.restart(); return true },
   broadcast(url) { if (!isHost || !hookSend()) return false; return bcastSet(url ?? '') },
   players: () => SIM && isHost ? [...SIM.players.values()].map(c => ({ ...hookWho(c), kills: c.kills | 0, hp: Math.round(c.hp), dead: c.dead > 0, x: r2(c.x), y: r2(c.y), z: r2(c.z), yaw: Math.round((c.yaw ?? 0) * 1000) / 1000 })) : NET.simWorker && NET.simInfo ? NET.simInfo.players : [],
-  models: () => ({ ...modelDiag, files: Object.fromEntries(modelDiag.files), rigs: Object.fromEntries(modelDiag.rigs), cars: periodFleet && { ready: !!periodFleet.ready, failed: !!periodFleet.failed }, street: slKitJob && { done: !!slKitJob.done, failed: !!slKitJob.failed }, gpu: modelGpu() }),
+  models: () => ({ ...modelDiag, files: Object.fromEntries(modelDiag.files), rigs: Object.fromEntries(modelDiag.rigs), cars: periodFleet && { ready: !!periodFleet.ready, failed: !!periodFleet.failed }, street: slKitJob && { done: !!slKitJob.done, core: !!slKit, bodiesDone: !!slKit?.bodiesDone, failed: !!slKitJob.failed, timing: slKitJob.timing || null }, gpu: modelGpu() }),
   renderInfo: n => ({ frames: infoLog.slice(-(n || 60)), geometries: renderer?.info.memory.geometries, textures: renderer?.info.memory.textures, memory: memReport() }),
   sceneSplit: n => sceneSplit(n),
   pick(fx = 0.5, fy = 0.5) {
@@ -57187,6 +57199,7 @@ function startHost() {
   try { citySeed = faustParseSeed(el('#host-seed')?.value ?? faustRequestedSeed) ?? WORLD.landingSeed ?? crypto.getRandomValues(new Uint32Array(1))[0] }
   catch (e) { if (ENV.isPage) document.body.classList.remove('starting'); setStatus(e.message, 'err'); return }
   startingGame = true; if (ENV.isPage) { document.body.classList.add('starting'); loadingText(TEXT.loading.build) }
+  rigEnsure(RIG_BASES[0])
   isHost = true; NET.myId = 0; NET.phase = 'connecting'
   NET.roomCodeStr = NET.serveCode || roomCode(); NET.roomOpen = false; scarsLater = false; if (!scarMesh) prepareScars()
   if (lookPending?.name === 'plain' && settings.look === 'plain') { background.cancel('look'); lookPending = null }
@@ -57500,6 +57513,7 @@ async function startSimHost() {
   let seed, w = null, t = 0, tick = 0
   simBusy = true
   periodLoad()
+  rigEnsure(RIG_BASES[0])
   try { seed = faustParseSeed(el('#host-seed')?.value ?? faustRequestedSeed) ?? WORLD.landingSeed ?? crypto.getRandomValues(new Uint32Array(1))[0] }
   catch (e) { simBusy = false; return startHost() }
   const back = () => {
@@ -57691,6 +57705,7 @@ function startJoin(code, again) {
   background.cancel('world'); RENDER.worldPreparing = false; RENDER.landingReady = ''
   if (WORLD.physicsLV !== LV) WORLD.levelGen = null
   isHost = false; NET.phase = 'connecting'
+  rigEnsure(RIG_BASES[0])
   scarsLater = false; if (!scarMesh) prepareScars()
   NET.roomCodeStr = code.trim().toUpperCase()
   NET.predicted = newChar(NET.myCid, 6, 0); NET.admitted = false; NET.helloAt = 0; NET.helloDue = true; rttLog.length = 0; rtt = rttMax = -1
@@ -66354,7 +66369,7 @@ const slLiePool = []
 function slLieNote(ag, p, cx, cz, T) {
   if (p.hidden || p.scale <= 0.01 || !(p.down || p.dead) || !slFrus.intersectsSphere(slSph.set(slV.set(p.x, (p.y || 0) + 1, p.z), 2.2))) return
   const d = Math.hypot(p.x - cx, p.z - cz), L = STREET.qualityLod[settings.quality] || STREET.lod, kit = slKit
-  const km = kit && (ag.kind === SL_K.stray ? kit.dog : kit.bodies?.[ag.body] || kit.bodies?.[3]), C = km?.clips.get(p.clip)
+  const km = kit && (ag.kind === SL_K.stray ? kit.dog : slBodyOf(kit, ag)), C = km?.clips.get(p.clip)
   const lift = C?.abs || !km ? 0 : -(km.footY || 0) * p.scale * Math.cos(p.roll || 0)
   const n = slLie.length, e = slLiePool[n] || (slLiePool[n] = { id: 0, kind: 0, x: 0, y: 0, z: 0, yaw: 0, roll: 0, pitch: 0, base: [0, 0, 0], lift: 0, path: 'instanced', lod: 0, dist: 0, clip: '', ct: 0, fw: 0, rec: null, tau: null, dead: false, down: false, bike: null })
   e.id = ag.id; e.kind = ag.kind; e.x = p.x; e.y = p.y + lift; e.z = p.z; e.yaw = p.yaw; e.roll = p.roll || 0; e.pitch = p.pitch || 0; e.base[0] = p.x; e.base[1] = p.y; e.base[2] = p.z; e.lift = lift; e.lod = d < L[0] ? 0 : d < L[1] ? 1 : 2; e.dist = d
@@ -66924,7 +66939,7 @@ function slClip(ag, o, t) {
     o.clip = ['talk', 'arms_folded', 'idle'][ag.id % 3]; o.ct = t / 1000 + (ag.ph || 0) * 3; return
   }
   switch (ag.kind) {
-    case SL_K.idle: if (ag.dancer && slKit?.dancer?.clips.has('floor_work') && slDancerClip(ag, o, t)) break; if (ag.patron && slKit?.bodies?.[ag.body]?.clips.has('patron_cheer') && slPatronClip(ag, o, t)) break; o.clip = ag.clip; o.ct = t / 1000 + ag.ph * 3; break
+    case SL_K.idle: if (ag.dancer && slKit?.dancer?.clips.has('floor_work') && slDancerClip(ag, o, t)) break; if (ag.patron && (slKit && slBodyOf(slKit, ag))?.clips.has('patron_cheer') && slPatronClip(ag, o, t)) break; o.clip = ag.clip; o.ct = t / 1000 + ag.ph * 3; break
     case SL_K.cyclist: {
       const crank = o.s / (STREET.bike.wheelR * 2.6)
       o.crank = o.mode === 4 ? 1.5 * Math.PI + 0.5 : crank
@@ -67980,10 +67995,11 @@ function slWarmStep() {
         else if (typeof fc.key === 'string' && fc.key.startsWith('fest s ')) festFbStatic(fc, slKit)
         yield
       }
-      if (!st.warmQ?.size) { if (st.fbWarmQ?.size && typeof slKit === 'object' && slKit && FB.kit === slKit) continue; st.warmUrgent = false; break }
+      if (!st.warmQ?.size) { if (st.fbWarmQ?.size && typeof slKit === 'object' && slKit && FB.kit === slKit) continue; st.warmHere = st.warmUrgent = false; break }
       let k, i, j, best = Infinity
       for (const [kq, v] of st.warmQ) { const d = slVw.ok ? slCellGap((v[0] - st.S / 2) * 96 + 48, (v[1] - st.S / 2) * 96 + 48, slVw.x, slVw.z) : 0; if (k === undefined || d < best) { k = kq; i = v[0]; j = v[1]; best = d } }
       if (k === undefined) break
+      st.warmHere = best <= 48
       st.warmUrgent = best <= STREET.draw.ped + 64
       if (!st.warmUrgent && performance.now() - (st.warmAt || 0) < 3) { yield 'frame'; continue }
       st.warmQ.delete(k)
@@ -67993,9 +68009,9 @@ function slWarmStep() {
       yield* slCellSteps(i, j); st.warmAt = performance.now()
       yield st.warmUrgent ? undefined : 'frame'
     }
-    st.warmUrgent = false
-  }, { priority: () => st.warmUrgent ? 1.35 : 0.65, cap: () => st.warmUrgent ? 3.5 : 1.8, stream: true, valid: () => slState === st }).catch(e => reportError('shader', 'streetLifeWarm', e, 'warn')).finally(() => { if (st) { st.warmJob = false;
-    st.warmUrgent = false;
+    st.warmHere = st.warmUrgent = false
+  }, { priority: () => st.warmHere ? 2.12 : st.warmUrgent ? 1.35 : 0.65, cap: () => st.warmUrgent ? 3.5 : 1.8, stream: true, valid: () => slState === st }).catch(e => reportError('shader', 'streetLifeWarm', e, 'warn')).finally(() => { if (st) { st.warmJob = false;
+    st.warmHere = st.warmUrgent = false;
     if (st.warmQ?.size || st.fbWarmQ?.size) slWarmStep() } })
 }
 const SL_ROAD_CELL = 32
@@ -68720,15 +68736,48 @@ function slPart(g, name, cap, metal) {
   im.userData.at = node.getWorldPosition(new THREE.Vector3())
   return im
 }
+const slKitPrio = () => loadRush() ? -0.2 : !slKit && NET.phase === 'playing' && !startingGame && !landingBusy() ? 2.15 : 0.45
+function* slTimeGen(gen, box, key) {
+  let r, v, err = false
+  for (;;) {
+    const t = performance.now()
+    r = err ? gen.throw(v) : gen.next(v); box[key] = +((box[key] || 0) + performance.now() - t).toFixed(2)
+    if (r.done) return r.value
+    try { v = yield r.value; err = false } catch (e) { v = e; err = true }
+  }
+}
+function* slPrepStage(grp, texs) {
+  still(grp); skipStill(grp); inkPrepare(grp)
+  grp.traverse(o => { if (o.isInstancedMesh && !o.instanceColor) o.instanceColor = new THREE.InstancedBufferAttribute(new Float32Array(o.instanceMatrix.count * 3).fill(1), 3) })
+  yield* uploadTextures(grp)
+  for (const tx of texs) if (tx) yield* initTexturePaced(tx)
+  const lk = activeLook || 'plain'
+  yield* warmSceneSteps(lk, [grp])
+  const pend = lookPending?.name
+  if (pend && pend !== lk) yield* warmSceneSteps(pend, [grp])
+  const cur = activeLook || 'plain'
+  if (cur !== lk && cur !== pend) yield* warmSceneSteps(cur, [grp])
+}
 function slLoadKit() {
   if (slKitJob || renderHeadless || NET.serving || !scene) return
-  slKitJob = { steps: null, failed: false }
+  const t0 = performance.now(), tm = { startMs: Math.round(t0) }
+  slKitJob = { steps: null, failed: false, timing: tm }
   rigLoader()
-  const files = [RIG_FILES.anims, STREET_FILES.anims, ...STREET.bodies.map(b => RIG_FILES[b]), ...STREET.extra.map(b => RIG_FILES[b]), STREET_FILES.bike, STREET_FILES.pram, STREET_FILES.dog, STREET_FILES.pigeon, STREET_FILES.stagger, RIG_FILES.performer_anims, RIG_FILES.dancer, RIG_FILES.strip_anims, RIG_FILES.enforcer, RIG_FILES.enforcer_heavy]
-  Promise.all([...files.map(f => rigFetch(f).catch(e => { if (f === STREET_FILES.stagger || f === RIG_FILES.dancer || f === RIG_FILES.strip_anims || f === RIG_FILES.enforcer || f === RIG_FILES.enforcer_heavy) return null;
-    throw e })), slDancerMap(), vendFetch(), vendAnimFetch()]).then(gs => {
-    slKitJob.steps = slKitSteps(gs)
-    return background.run('street-kit', slKitJob.steps, { gpu: true, priority: () => loadRush() ? -0.2 : 0.45 }).then(() => { slKitJob.steps = null; slKitJob.done = true })
+  const opt = new Set([STREET_FILES.stagger, RIG_FILES.dancer, RIG_FILES.strip_anims, RIG_FILES.enforcer, RIG_FILES.enforcer_heavy])
+  const get = f => rigFetch(f).catch(e => { if (opt.has(f)) return null; throw e })
+  const coreP = Promise.all([get(RIG_FILES.anims), get(STREET_FILES.anims), get(STREET_FILES.stagger), get(RIG_FILES.performer_anims), get(RIG_FILES.strip_anims), vendAnimFetch(), get(RIG_FILES[STREET.bodies[0]]), get(RIG_FILES[STREET.bodies[3]]), get(STREET_FILES.bike), get(STREET_FILES.pram)])
+  const restPs = {
+    bodies: Promise.all([get(RIG_FILES[STREET.bodies[1]]), get(RIG_FILES[STREET.bodies[2]]), get(RIG_FILES[STREET.bodies[4]]), slDancerMap()]),
+    extras: Promise.all(STREET.extra.map(b => get(RIG_FILES[b]))),
+    animals: Promise.all([get(STREET_FILES.dog), get(STREET_FILES.pigeon)]),
+    venues: Promise.all([get(RIG_FILES.dancer), get(RIG_FILES.enforcer), get(RIG_FILES.enforcer_heavy)]),
+    vend: vendFetch(),
+  }
+  for (const p of Object.values(restPs)) p.catch(() => {})
+  coreP.then(coreGs => {
+    tm.coreFetchMs = Math.round(performance.now() - t0)
+    slKitJob.steps = slKitSteps(coreGs, restPs, tm, t0)
+    return background.run('street-kit', slKitJob.steps, { gpu: false, priority: slKitPrio }).then(() => { slKitJob.steps = null; slKitJob.done = true; tm.doneWallMs = Math.round(performance.now() - t0) })
   })
     .catch(e => { slKitJob.failed = true; modelFail('street life', e) })
 }
@@ -68742,55 +68791,115 @@ function slDancerMap() {
     }
     img.onerror = () => ok(null); img.src = RIG_BASE + SL_DANCER_MAP })
 }
-function* slKitSteps([anims, street, ...rest]) {
-  const nb = STREET.bodies.length, bodies = rest.slice(0, nb), extras = rest.slice(nb, nb + STREET.extra.length), [bike, pram, dog, pigeon, stag, perf, dancerG, stripA, enfG, enfHG, dmap, vendG, vendA] = rest.slice(nb + STREET.extra.length)
+function* slKitSteps([anims, street, stag, perf, stripA, vendA, body0G, body3G, bike, pram], restPs, tm = {}, t0 = performance.now()) {
   const root = new THREE.Group(); root.name = 'street life'
-  const kit = { root, bodies: [], parts: {} }
+  const kit = { root, bodies: [], parts: {}, vend: null, bodiesDone: false }
   const clips = [...anims.animations, ...street.animations, ...(stag ? stag.animations : []), ...(perf ? perf.animations : []), ...(stripA ? stripA.animations : []), ...(vendA ? vendA.animations : [])]
   kit.clips = clips
-  for (const [i, g] of bodies.entries()) {
-    const b = {}; yield* slSkinnedSteps(g, clips, dmap ? SL_CLIPS.civ : i < 3 ? SL_CLIPS.civ : SL_CLIPS.civ.concat(SL_CLIPS.dance), i < 3 ? 500 : 400, STREET.bodies[i].replace('civ_', ''), b)
-    kit.bodies.push(b); for (const im of b.ims) root.add(im)
+  const warmStage = (tag, grp, texs, rec) => {
+    const w0 = performance.now()
+    return background.run('street-kit-warm:' + tag, () => slPrepStage(grp, texs), { gpu: true, priority: slKitPrio }).then(() => {
+      for (const c of [...grp.children]) root.add(c)
+      rec.warmMs = Math.round(performance.now() - w0)
+      rec.wallMs = Math.round(performance.now() - t0)
+    })
   }
-  if (dmap) { const b = {}; yield* slSkinnedSteps(bodies[3], clips, SL_CLIPS.civ.concat(SL_CLIPS.dance), 400, 'f_dress', b, dmap); kit.bodies.push(b); for (const im of b.ims) root.add(im) }
-  if (!dmap) kit.bodies.push(kit.bodies[3])
-  for (const [i, g] of extras.entries()) { const b = {}; yield* slSkinnedSteps(g, clips, SL_CLIPS.civ, 400, STREET.extra[i].replace('civ_', ''), b); kit.bodies.push(b); for (const im of b.ims) root.add(im) }
-  if (dancerG) { const b = {}; yield* slSkinnedSteps(dancerG, clips, stripA ? SL_CLIPS.dancer : SL_CLIPS.civ.concat(SL_CLIPS.dance), 80, 'dancer', b); kit.dancer = b; for (const im of b.ims) root.add(im) }
-  if (enfG) { const b = {}; yield* slSkinnedSteps(enfG, clips, SL_CLIPS.civ, 32, '', b); kit.guard = b; for (const im of b.ims) root.add(im) }
-  if (enfHG) { const b = {}; yield* slSkinnedSteps(enfHG, clips, SL_CLIPS.civ, 16, '', b); kit.guardHeavy = b; for (const im of b.ims) root.add(im) }
-  kit.dog = {}; yield* slSkinnedSteps(dog, dog.animations, SL_CLIPS.dog, 160, '', kit.dog); for (const im of kit.dog.ims) root.add(im)
-  kit.pigeon = {}; yield* slSkinnedSteps(pigeon, pigeon.animations, SL_CLIPS.pigeon, 320, '', kit.pigeon); for (const im of kit.pigeon.ims) root.add(im)
-  for (const [name, cap] of [['bike_frame', 40], ['bike_wheel', 80], ['bike_crank', 40], ['bike_pedal', 80], ['pram_body', 48], ['pram_wheel_f', 96], ['pram_wheel_r', 96]])
-    for (const lod of ['', '_lod1']) { const im = slPart(name.startsWith('bike') ? bike : pram, name + lod, cap, true); if (im) { kit.parts[name + lod] = im; root.add(im) } }
   {
-    const pos = [], col = [], idx = [], tints = [[1, 0.95, 0.8], [1, 0.78, 0.15], [1, 0.25, 0.65], [1, 1, 1], [1, 0.25, 0.65], [1, 0.78, 0.15], [1, 0.95, 0.8]]
-    for (let k = 0; k < 7; k++) for (const turn of [0, 1]) {
-      const a = (k - 3) * 0.3, h = 0.46 - Math.abs(k - 3) * 0.05, w = 0.05, dx = Math.sin(a), dy = Math.cos(a), nx = Math.cos(a), ny = -Math.sin(a), b = pos.length / 3
-      const pt = [[0, 0], [-nx * w + dx * h / 3, -ny * w + dy * h / 3], [nx * w + dx * h / 3, ny * w + dy * h / 3], [dx * h, dy * h]]
-      pt.forEach(([x, y], i) => { pos.push(turn ? 0 : x, y, turn ? x : 0); const f = i === 0 ? 0.55 : i === 3 ? 1 : 0.85; col.push(tints[k][0] * f, tints[k][1] * f, tints[k][2] * f) })
-      idx.push(b + 1, b + 2, b + 3, b + 1, b, b + 2)
+    const rec = tm.core = { bakeMs: 0 }, cGrp = new THREE.Group()
+    const b0 = {}, b3 = {}
+    yield* slTimeGen(slSkinnedSteps(body0G, clips, SL_CLIPS.civ, 500, STREET.bodies[0].replace('civ_', ''), b0), rec, 'bakeMs')
+    yield* slTimeGen(slSkinnedSteps(body3G, clips, SL_CLIPS.civ.concat(SL_CLIPS.dance), 500, STREET.bodies[3].replace('civ_', ''), b3), rec, 'bakeMs')
+    for (const im of [...b0.ims, ...b3.ims]) cGrp.add(im)
+    const p0 = performance.now()
+    for (const [name, cap] of [['bike_frame', 40], ['bike_wheel', 80], ['bike_crank', 40], ['bike_pedal', 80], ['pram_body', 48], ['pram_wheel_f', 96], ['pram_wheel_r', 96]])
+      for (const lod of ['', '_lod1']) { const im = slPart(name.startsWith('bike') ? bike : pram, name + lod, cap, true); if (im) { kit.parts[name + lod] = im; cGrp.add(im) } }
+    {
+      const pos = [], col = [], idx = [], tints = [[1, 0.95, 0.8], [1, 0.78, 0.15], [1, 0.25, 0.65], [1, 1, 1], [1, 0.25, 0.65], [1, 0.78, 0.15], [1, 0.95, 0.8]]
+      for (let k = 0; k < 7; k++) for (const turn of [0, 1]) {
+        const a = (k - 3) * 0.3, h = 0.46 - Math.abs(k - 3) * 0.05, w = 0.05, dx = Math.sin(a), dy = Math.cos(a), nx = Math.cos(a), ny = -Math.sin(a), b = pos.length / 3
+        const pt = [[0, 0], [-nx * w + dx * h / 3, -ny * w + dy * h / 3], [nx * w + dx * h / 3, ny * w + dy * h / 3], [dx * h, dy * h]]
+        pt.forEach(([x, y], i) => { pos.push(turn ? 0 : x, y, turn ? x : 0); const f = i === 0 ? 0.55 : i === 3 ? 1 : 0.85; col.push(tints[k][0] * f, tints[k][1] * f, tints[k][2] * f) })
+        idx.push(b + 1, b + 2, b + 3, b + 1, b, b + 2)
+      }
+      const g = new THREE.BufferGeometry(); g.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3)); g.setAttribute('color', new THREE.Float32BufferAttribute(col, 3)); g.setIndex(idx)
+      const mp = new THREE.InstancedMesh(g, new THREE.MeshBasicMaterial({ vertexColors: true, side: THREE.DoubleSide, toneMapped: false }), 48)
+      mp.count = 0; mp.frustumCulled = false; mp.instanceMatrix.setUsage(THREE.DynamicDrawUsage); mp.userData.tris = idx.length / 3
+      kit.plume = mp; cGrp.add(mp)
     }
-    const g = new THREE.BufferGeometry(); g.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3)); g.setAttribute('color', new THREE.Float32BufferAttribute(col, 3)); g.setIndex(idx)
-    const mp = new THREE.InstancedMesh(g, new THREE.MeshBasicMaterial({ vertexColors: true, side: THREE.DoubleSide, toneMapped: false }), 48)
-    mp.count = 0; mp.frustumCulled = false; mp.instanceMatrix.setUsage(THREE.DynamicDrawUsage); mp.userData.tris = idx.length / 3
-    kit.plume = mp; root.add(mp)
+    {
+      const bg = new THREE.PlaneGeometry(0.16, 0.07); bg.rotateX(-Math.PI / 2)
+      const mm = new THREE.InstancedMesh(bg, new THREE.MeshBasicMaterial({ color: 0x8fb67a, side: THREE.DoubleSide, toneMapped: false }), SL_PATRON.cap)
+      mm.count = 0; mm.frustumCulled = false; mm.instanceMatrix.setUsage(THREE.DynamicDrawUsage); kit.money = mm; cGrp.add(mm)
+    }
+    const lg = new THREE.BufferGeometry(), lp = new THREE.BufferAttribute(new Float32Array(48 * 8 * 3), 3); lp.setUsage(THREE.DynamicDrawUsage); lg.setAttribute('position', lp)
+    kit.leash = new THREE.LineSegments(lg, new THREE.LineBasicMaterial({ color: 0x2b2118 })); kit.leash.frustumCulled = false; cGrp.add(kit.leash)
+    kit.acc = slBuildAccMeshes(cGrp)
+    rec.bakeMs = +(rec.bakeMs + performance.now() - p0).toFixed(2)
+    yield warmStage('core', cGrp, [b0.tex, b3.tex], rec)
+    still(root); skipStill(root)
+    kit.bodies[0] = b0; kit.bodies[3] = b3
+    scene.add(root); slKit = kit; slKitAt = performance.now(); slAppearU.value = NET.phase === 'playing' && !startingGame ? 0 : 1; slBabyLoad()
+    rec.playMs = modelDiag.playAt ? Math.max(0, Date.now() - modelDiag.playAt) : 0
+  }
+  if (!restPs) { kit.bodiesDone = true; return }
+  {
+    const [g1, g2, g4, dmap] = yield restPs.bodies, rec = tm.bodiesRest = { bakeMs: 0 }, grp = new THREE.Group(), texs = []
+    const built = []
+    for (const [idx, g] of [[1, g1], [2, g2], [4, g4]]) {
+      const b = {}
+      yield* slTimeGen(slSkinnedSteps(g, clips, !dmap && idx >= 3 ? SL_CLIPS.civ.concat(SL_CLIPS.dance) : SL_CLIPS.civ, idx < 3 ? 500 : 400, STREET.bodies[idx].replace('civ_', ''), b), rec, 'bakeMs')
+      for (const im of b.ims) grp.add(im)
+      texs.push(b.tex); built.push([idx, b])
+    }
+    if (dmap) {
+      const b5 = {}
+      yield* slTimeGen(slSkinnedSteps(body3G, clips, SL_CLIPS.civ.concat(SL_CLIPS.dance), 400, 'f_dress', b5, dmap), rec, 'bakeMs')
+      for (const im of b5.ims) grp.add(im)
+      texs.push(b5.tex); built.push([5, b5])
+    } else built.push([5, kit.bodies[3]])
+    yield warmStage('bodies', grp, texs, rec)
+    for (const [idx, b] of built) kit.bodies[idx] = b
   }
   {
-    const bg = new THREE.PlaneGeometry(0.16, 0.07); bg.rotateX(-Math.PI / 2)
-    const mm = new THREE.InstancedMesh(bg, new THREE.MeshBasicMaterial({ color: 0x8fb67a, side: THREE.DoubleSide, toneMapped: false }), SL_PATRON.cap)
-    mm.count = 0; mm.frustumCulled = false; mm.instanceMatrix.setUsage(THREE.DynamicDrawUsage); kit.money = mm; root.add(mm)
+    const exGs = yield restPs.extras, rec = tm.extras = { bakeMs: 0 }, grp = new THREE.Group(), texs = [], built = []
+    for (const [i, g] of exGs.entries()) {
+      const b = {}
+      yield* slTimeGen(slSkinnedSteps(g, clips, SL_CLIPS.civ, 400, STREET.extra[i].replace('civ_', ''), b), rec, 'bakeMs')
+      for (const im of b.ims) grp.add(im)
+      texs.push(b.tex); built.push([6 + i, b])
+    }
+    yield warmStage('extras', grp, texs, rec)
+    for (const [idx, b] of built) kit.bodies[idx] = b
+    kit.bodiesDone = true
   }
-  const lg = new THREE.BufferGeometry(), lp = new THREE.BufferAttribute(new Float32Array(48 * 8 * 3), 3); lp.setUsage(THREE.DynamicDrawUsage); lg.setAttribute('position', lp)
-  kit.leash = new THREE.LineSegments(lg, new THREE.LineBasicMaterial({ color: 0x2b2118 })); kit.leash.frustumCulled = false; root.add(kit.leash)
-  kit.acc = Object.assign(slBuildAccMeshes(root), vendAccMeshes(root, vendG)); kit.vend = vendKitMeshes(root, vendG); kit.vendG = vendG; vendModelsFresh()
-  still(root); skipStill(root)
-  inkPrepare(root)
-  root.traverse(o => { if (o.isInstancedMesh && !o.instanceColor) o.instanceColor = new THREE.InstancedBufferAttribute(new Float32Array(o.instanceMatrix.count * 3).fill(1), 3) })
-  yield* uploadTextures(root)
-  for (const b of new Set([...kit.bodies, kit.dancer, kit.guard, kit.guardHeavy, kit.dog, kit.pigeon])) if (b?.tex) yield* initTexturePaced(b.tex)
-  yield* warmSceneSteps(activeLook || 'plain', [root])
-  if (lookPending?.name && lookPending.name !== (activeLook || 'plain')) yield* warmSceneSteps(lookPending.name, [root])
-  scene.add(root); slKit = kit; slKitAt = performance.now(); slAppearU.value = NET.phase === 'playing' && !startingGame ? 0 : 1; slBabyLoad()
+  {
+    const [dog, pigeon] = yield restPs.animals, rec = tm.animals = { bakeMs: 0 }, grp = new THREE.Group()
+    const bDog = {}, bPig = {}
+    yield* slTimeGen(slSkinnedSteps(dog, dog.animations, SL_CLIPS.dog, 160, '', bDog), rec, 'bakeMs')
+    yield* slTimeGen(slSkinnedSteps(pigeon, pigeon.animations, SL_CLIPS.pigeon, 320, '', bPig), rec, 'bakeMs')
+    for (const im of [...bDog.ims, ...bPig.ims]) grp.add(im)
+    yield warmStage('animals', grp, [bDog.tex, bPig.tex], rec)
+    kit.dog = bDog; kit.pigeon = bPig
+  }
+  {
+    const [dancerG, enfG, enfHG] = yield restPs.venues, rec = tm.venues = { bakeMs: 0 }, grp = new THREE.Group(), texs = []
+    let bD = null, bG = null, bGH = null
+    if (dancerG) { bD = {}; yield* slTimeGen(slSkinnedSteps(dancerG, clips, stripA ? SL_CLIPS.dancer : SL_CLIPS.civ.concat(SL_CLIPS.dance), 80, 'dancer', bD), rec, 'bakeMs'); for (const im of bD.ims) grp.add(im); texs.push(bD.tex) }
+    if (enfG) { bG = {}; yield* slTimeGen(slSkinnedSteps(enfG, clips, SL_CLIPS.civ, 32, '', bG), rec, 'bakeMs'); for (const im of bG.ims) grp.add(im); texs.push(bG.tex) }
+    if (enfHG) { bGH = {}; yield* slTimeGen(slSkinnedSteps(enfHG, clips, SL_CLIPS.civ, 16, '', bGH), rec, 'bakeMs'); for (const im of bGH.ims) grp.add(im); texs.push(bGH.tex) }
+    if (grp.children.length) yield warmStage('venues', grp, texs, rec)
+    else rec.wallMs = Math.round(performance.now() - t0)
+    if (bD) kit.dancer = bD
+    if (bG) kit.guard = bG
+    if (bGH) kit.guardHeavy = bGH
+  }
+  {
+    const vendG = yield restPs.vend, rec = tm.vendors = { bakeMs: 0 }, vGrp = new THREE.Group(), p0 = performance.now()
+    const vAcc = vendAccMeshes(vGrp, vendG), vKit = vendKitMeshes(vGrp, vendG)
+    rec.bakeMs = +(performance.now() - p0).toFixed(2)
+    yield warmStage('vendors', vGrp, [], rec)
+    Object.assign(kit.acc, vAcc); kit.vend = vKit; kit.vendG = vendG; vendModelsFresh()
+  }
 }
 const SL_STRIP = { period: 150, at: [0.22, 0.5, 0.78], sets: [[0.2, 1.45, 1.0], [1.5, 1.2, 0.25], [1.5, 1.45, 1.55], [0.25, 0.5, 1.5], [1.5, 0.4, 0.4], [0.2, 1.45, 1.55]] }
 const SL_DUR = { stage_sway: 6, floor_work: 16, pole_spin: 3.6, pole_climb: 7 }
@@ -68825,7 +68934,13 @@ function slDancerClip(ag, o, t) {
   for (const g of R.seg) if (x < g.len + g.t0) { o.clip = g.name; o.ct = x - g.t0; return true }
   return false
 }
-const slBodyOf = (kit, ag) => ag.dancer && kit.dancer ? kit.dancer : ag.arch === 'prisonGuard' ? (ag.guardHeavy && kit.guardHeavy ? kit.guardHeavy : kit.guard || kit.bodies[ag.body]) : kit.bodies[ag.body] || kit.bodies[ag.fb ?? 3]
+const SL_BODY_FB = [0, 0, 0, 3, 3, 3, 0, 1, 4, 2]
+const slBodyOf = (kit, ag) => {
+  if (ag.dancer && kit.dancer) return kit.dancer
+  if (ag.arch === 'prisonGuard') return ag.guardHeavy && kit.guardHeavy ? kit.guardHeavy : kit.guard || kit.bodies[ag.body] || kit.bodies[1] || kit.bodies[0]
+  const fb = ag.fb ?? SL_BODY_FB[ag.body] ?? 3
+  return kit.bodies[ag.body] || kit.bodies[fb] || kit.bodies[SL_BODY_FB[fb] ?? 3]
+}
 function slStripBits(ag, T) {
   const t = T / 1000 + ag.sOff, u = SL_STRIP.force ?? (t % SL_STRIP.period) / SL_STRIP.period; let m = 0
   for (let k = 0; k < 3; k++) if (u > SL_STRIP.at[k]) m |= 32 << k
@@ -68879,6 +68994,7 @@ function slFrameFade(kitm, p, out, i) {
   return true
 }
 function slSet(im, x, y, z, yaw, s, roll = 0, pitch = 0, w = 1) {
+  if (!im) return -1
   const i = im.count; if (i >= im.instanceMatrix.count) { slDrops++; return -1 }
   const a = im.instanceMatrix.array, o = i * 16
   if (roll === 0 && pitch === 0) {
@@ -69770,6 +69886,7 @@ function slFrame(t, dt, obl) {
       const gap = slCellGap(X, Z, cx, cz)
       if (slPaced || builtCells > 0 && performance.now() - cellT0 > 2.2 || gap > D.ped + SL_CELL_PAD && !slPlan(i, j).chan) {
         (st.warmQ ||= new Map()).set(key, [i, j])
+        if (gap <= 48) st.warmHere = true
         if (gap <= D.ped + SL_CELL_PAD) st.warmUrgent = true
         continue
       }
@@ -69925,7 +70042,7 @@ function slFrame(t, dt, obl) {
           slSet(kit.parts[nm + lod], wx, faustStreetY(wx, wz) + r * s, wz, p.yaw + (side < 0 ? Math.PI : 0), s, 0, side < 0 ? -rr : rr)
         }
       }
-      if (ag.kind === SL_K.walker && ag.dog && d < D.dog) {
+      if (kit.dog && ag.kind === SL_K.walker && ag.dog && d < D.dog) {
         const q = slPose(ag.dog, T, slPoseB), dv = ag.dog._av, dy = dv && dv.dr === st.frame ? dv.p.yaw : q.yaw
         if (dv && dv.dr === st.frame) { q.x = dv.p.x; q.z = dv.p.z; q.y = dv.p.y } else if (nudged) { q.x += nudged.x; q.z += nudged.z; q.y = faustStreetY(q.x, q.z) }
         if (d < 30 && ln < 47 && !p.rec && !q.rec && !q.hidden) {
@@ -70540,7 +70657,7 @@ function vendClip(ag, o, t, H) {
     o.clip = o.mode === 1 ? 'idle' : 'walk'; o.ct = o.mode === 1 ? t / 1000 + ag.ph * 3 : o.s / (0.57 * H); return true
   }
   if (ag.vs) {
-    const u = (((t - ag.vs.t0) / 1000) % ag.vs.P + ag.vs.P) % ag.vs.P, K = slKit?.bodies?.[ag.body]?.clips
+    const u = (((t - ag.vs.t0) / 1000) % ag.vs.P + ag.vs.P) % ag.vs.P, K = (slKit && slBodyOf(slKit, ag))?.clips
     if (K?.has('vend_work')) {
       const T = ag.vs.NT / ag.vs.N, k = Math.floor(u / T), w = u - k * T
       if (k < ag.vs.N && w >= T - VEND.serve && K.has('vend_serve')) { o.clip = 'vend_serve'; o.ct = w - (T - VEND.serve); o.food = w < T - VEND.pass ? VEND_TYPES[ag.vt]?.hand ?? null : null } else { o.clip = 'vend_work'; o.ct = t / 1000 + ag.ph * 4 }
@@ -70550,7 +70667,7 @@ function vendClip(ag, o, t, H) {
   }
   const q = ag.vq, u = o.u
   o.food = u >= q.te - VEND.pass && u < q.ef ? VEND_TYPES[q.t].hand : null
-  if (o.mode === 1 && u >= q.te - VEND.serve && u < q.te && slKit?.bodies?.[ag.body]?.clips?.has('vend_serve')) { o.clip = 'vend_serve'; o.ct = u - (q.te - VEND.serve) }
+  if (o.mode === 1 && u >= q.te - VEND.serve && u < q.te && (slKit && slBodyOf(slKit, ag))?.clips?.has('vend_serve')) { o.clip = 'vend_serve'; o.ct = u - (q.te - VEND.serve) }
   else if (o.mode === 1) { o.clip = u >= q.ts && u < q.te ? 'idle' : ag.id % 3 ? 'talk' : 'arms_folded'; o.ct = t / 1000 + (ag.id % 7) }
   else { o.clip = 'walk'; o.ct = o.s / (0.57 * H) }
   return true
@@ -76896,7 +77013,7 @@ function festFrame() {
   if (!F?.materials || !camera || renderHeadless || !LV.faust || !LV.grow || !slState) return
   const S = festState(), plan = festPlan(F.seed, F.S), cam = camera.position, T = isHost ? drawNow() : NET.renderT
   festCodes(plan)
-  if (slKit) festKitLoad(slKit)
+  if (slKit?.bodiesDone) festKitLoad(slKit)
   festSolidSync(S, plan)
   festCellJobs(S, plan, cam)
   festPieceJobs(S, plan, cam)
