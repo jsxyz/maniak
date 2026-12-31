@@ -1447,6 +1447,7 @@ const NET = Object.seal({
   admitted: false,
   helloAt: 0,
   helloDue: false,
+  readySent: false,
   kickedBy: null,
   droppedWhy: null,
   squadIds: new Set(),
@@ -6702,7 +6703,7 @@ const HIST_MS = 1000
 const MAX_REWIND = maxRewind(SNAP_MIN)
 const RESPAWN_S = 2.2
 const TEAM_BEAT = 1
-const SPAWN_PROT = 3.0
+const SPAWN_PROT = 3.0, JOIN_PROT_S = 20
 const MAX_PLAYERS = 32
 const TRACER_MS = 130
 
@@ -32448,7 +32449,7 @@ function applyIntent(c, inp, dt) {
     c.dashOn = !!c.dashing || inside }
   if (c.dashing) c.dashFrom = [c.x, c.y, c.z]; else c.dashHit = null
 
-  if (c.prot > 0) c.prot -= dt
+  if (c.joinT > 0) { c.joinT -= dt; c.prot = Math.max(c.prot, SPAWN_PROT) } else if (c.prot > 0) c.prot -= dt
   poiseTick(c, dt)
   if (partsHeldIntent(c, inp, dt)) { apLap('ai held'); return }
   groundCheck(c)
@@ -58455,6 +58456,7 @@ const HOST_MSGS = {
     const name = cleanName(d.name) || 'player'
     SIM.players.set(id, Object.assign(newChar(cid, 0, 0), { id }))
     respawn(SIM.players.get(id))
+    if (!NET.conns.get(id)?.local && !NET.conns.get(id)?.readyEarly) SIM.players.get(id).joinT = JOIN_PROT_S
     NET.roster.set(id, { cid, name })
     GAME.rows.joined(SIM.players.get(id), cid)
     SIM.inputs.set(id, { f: 0, r: 0, j: false, fire: false, yaw: 0, pitch: 0 })
@@ -58494,7 +58496,7 @@ const HOST_MSGS = {
     const c = NET.conns.get(id)
     if (c && c.open) { try { c.send(JSON.stringify({ k: 'pong', t: d.t, s: d.s | 0 })) } catch (e) { reportError('net', 'pongSend', e, 'warn') } }
   } },
-  ready: { apply: id => { const c = NET.conns.get(id); if (!c || !SIM.players.has(id) || now() - (c.readyAt ?? -Infinity) < 1000) return; c.readyAt = now(); SIM.objSent.delete(id); SIM.trafficSeen.delete(id) } },
+  ready: { apply: id => { const g = SIM.players.get(id); if (g) g.joinT = 0; else if (NET.conns.get(id)) NET.conns.get(id).readyEarly = true; const c = NET.conns.get(id); if (!c || !SIM.players.has(id) || now() - (c.readyAt ?? -Infinity) < 1000) return; c.readyAt = now(); SIM.objSent.delete(id); SIM.trafficSeen.delete(id) } },
   rtt: { apply: (id, d) => { const c = NET.conns.get(id); if (c) c.rtt = clamp(+d.ms || 0, 0, 2000) } },
   radio: { apply: (id, d) => { const o = SIM.objs.find(o => o.V && o.riders[0] === id)
     if (o && Number.isInteger(d.s) && d.s >= -1 && d.s < RADIO.length) o.radio = d.s } },
@@ -58541,7 +58543,7 @@ function startJoin(code, again) {
   rigEnsure(RIG_BASES[0])
   scarsLater = false; if (!scarMesh) prepareScars()
   NET.roomCodeStr = code.trim().toUpperCase()
-  NET.predicted = newChar(NET.myCid, 6, 0); NET.admitted = false; NET.helloAt = 0; NET.helloDue = true; rttLog.length = 0; rtt = rttMax = -1
+  NET.predicted = newChar(NET.myCid, 6, 0); NET.admitted = false; NET.readySent = false; NET.helloAt = 0; NET.helloDue = true; rttLog.length = 0; rtt = rttMax = -1
   clearTimeout(relinkTimer); relinkTimer = 0; relinkTries = 0
   const t0 = now(), stage = t => NET.phase === 'connecting' && setStatus('Connecting… ' + t)
   stage('to the signaling server')
@@ -58632,9 +58634,10 @@ function hostLevel(lv, ls, lh) {
     }
     if (now() - levelSwitchAt < LEVEL_SWITCH_MS) return
     levelSwitchAt = now()
-    if (!isHost && !NET.serving && NET.phase === 'playing') return guestLoad(lv, gen)
+    if (!isHost && !NET.serving && NET.phase === 'playing') { NET.readySent = true; return guestLoad(lv, gen) }
     loadLevel(lv, gen)
   }
+  if (!isHost && !NET.serving && !guestLoading && !NET.readySent && NET.phase === 'playing') { NET.readySent = true; try { sendHost({ k: 'ready' }) } catch (e) { reportError('net', 'readySend', e, 'warn') } }
   if (lh !== undefined && lh >>> 0 !== LV.hash && !levelMissTold) {
     sysMsg('§cYour copy of the game differs from the host\'s: download the latest', 'a')
     levelMissTold = true
