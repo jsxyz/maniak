@@ -2114,7 +2114,7 @@ const TEXT = {
       sign: 'SUBWAY', exit: 'WAY OUT', map: 'FAUSTLAND SUBWAY', mark: 'S', train: 'subway train',
       tags: ['FREAKS RULE', 'MANIAK WUZ HERE', 'SICKO CITY', 'RAT KINGS'] },
     skyport: ['DEPARTURES', 'ZEPPELIN'],
-    mapLegend: { you: 'YOU', players: 'PLAYERS', vehicle: 'VEHICLE', monorail: 'MONORAIL', subway: 'SUBWAY', zeppelin: 'ZEPPELIN', biplanes: 'BIPLANES', highway: 'HIGHWAY', water: 'WATER', landmark: 'LANDMARK', car: 'CAR' },
+    mapLegend: { you: 'YOU', players: 'PLAYERS', vehicle: 'VEHICLE', monorail: 'MONORAIL', subway: 'SUBWAY', zeppelin: 'ZEPPELIN', biplanes: 'BIPLANES', highway: 'HIGHWAY', water: 'WATER', landmark: 'LANDMARK', car: 'CAR', waypoint: 'WAYPOINT', m: 'M', km: 'KM' },
     airStops: [
       ['Vesper', 'Crown', 'Meridian', 'Regent', 'Argent', 'Gilded', 'Obsidian', 'Zenith'],
       ['Plaza', 'Spire', 'Heights', 'Terrace', 'Landing', 'Crossing', 'Exchange', 'Gate'],
@@ -88641,6 +88641,7 @@ function drawRadar(me, others, t) {
   }
   g.restore()
   g.strokeStyle = 'rgba(236,233,226,.32)'; g.lineWidth = 1.6; g.beginPath(); g.arc(R, R, R - 1, 0, 2 * Math.PI); g.stroke()
+  wpRadar(g, me, turn, s, R)
   const vq = objDrawn.get(veh)?.q || veh.q, vf = vq ? rotq(vq, [0, 0, -1]) : [-Math.sin(me.yaw), 0, -Math.cos(me.yaw)]
   const [fx, fy] = Math.hypot(vf[0], vf[2]) > 1e-3 ? turn(vf[0], vf[2]) : [0, -1], [nx, ny] = turn(0, -1)
   g.save(); g.translate(R, R); g.rotate(Math.atan2(fx, -fy))
@@ -91083,6 +91084,74 @@ GAME.map = { layer: (name, spec) => { if (MAP_NATIVE.has(name)) return; const i 
   place: (id, spec) => { if (spec) mapPlaces.set(id, spec); else mapPlaces.delete(id); mapTilesDirty() },
   dirty: () => mapTilesDirty(), trace: on => (UI ? (UI.mapTrace = on ? [] : null) : null), traceLog: () => UI?.mapTrace || null, open: openMap, close: closeMap, toggle: toggleMap,
   get isOpen() { return !!UI?.mapOpen }, get data() { return UI?.mapData || null }, get view() { return UI?.mapView || null }, paint: mapPaint, build: mapBuildSteps }
+
+const WAYPOINT = { arrive: 12, tapPx: 6, touchPx: 10, hitPx: 16, dblMs: 250, ink: '#ff4a3d', plate: 'rgba(8,11,16,.92)' }
+let waypoint = null, wpMe = null
+function wpMark(g, x, y, s) {
+  const r = 6.2 * s, ring = 10.5 * s
+  g.save(); g.translate(x, y); g.lineCap = 'round'; g.lineJoin = 'round'
+  const ink = (w, c) => {
+    g.strokeStyle = c; g.lineWidth = w; g.beginPath()
+    g.moveTo(-r, -r + 0.8 * s); g.lineTo(r + 0.4 * s, r - 0.3 * s)
+    g.moveTo(r - 0.3 * s, -r - 0.2 * s); g.lineTo(-r + 0.7 * s, r + 0.3 * s)
+    g.moveTo(ring, 0.4 * s); g.arc(0, 0.4 * s, ring, 0, 1.93 * Math.PI)
+    g.stroke()
+  }
+  ink(4.6 * s, '#080b10'); ink(2.1 * s, WAYPOINT.ink)
+  g.restore()
+}
+function wpRadar(g, me, turn, s, R) {
+  if (!waypoint) return
+  const [x, y] = turn((waypoint.x - me.x) * s, (waypoint.z - me.z) * s), d = Math.hypot(x, y)
+  if (d <= R - 9) return wpMark(g, R + x, R + y, 0.62)
+  const a = Math.atan2(y, x)
+  g.save(); g.translate(R + Math.cos(a) * (R - 8), R + Math.sin(a) * (R - 8)); g.rotate(a + Math.PI / 2)
+  g.fillStyle = WAYPOINT.ink; g.strokeStyle = '#080b10'; g.lineWidth = 1.6; g.lineJoin = 'round'
+  g.beginPath(); g.moveTo(0, -7); g.lineTo(5.6, 5); g.lineTo(0, 2.2); g.lineTo(-5.6, 5); g.closePath(); g.stroke(); g.fill(); g.restore()
+}
+const wpDist = m => m >= 1000 ? (m / 1000).toFixed(1) + ' ' + TEXT.world.mapLegend.km : Math.max(10, Math.round(m / 10) * 10) + ' ' + TEXT.world.mapLegend.m
+GAME.map.layer('waypoint', { top(g, c) {
+  if (!waypoint) return
+  const [a, b] = c.xy(waypoint.x, waypoint.z)
+  if (a < -20 || b < -20 || a > c.W + 20 || b > c.H + 20) return
+  wpMark(g, a, b, 1)
+  c.boxes.push([a - 12, b - 12, a + 12, b + 12])
+  const me = wpMe && !(wpMe.dead > 0) ? wpMe : null
+  c.place(TEXT.world.mapLegend.waypoint + (me ? ' ' + wpDist(Math.hypot(me.x - waypoint.x, me.z - waypoint.z)) : ''), a, b, -21, { size: 9.5, color: WAYPOINT.ink, space: 1.8, weight: 700, pill: WAYPOINT.plate })
+} })
+function wpTapAt(px, py) {
+  const V = GAME.map.view, cv = el('#map-cv'), W = cv.clientWidth, H = cv.clientHeight
+  if (!V || !(V.k > 0) || !W || !H) return null
+  if (waypoint && Math.hypot((waypoint.x - V.cx) * V.k + W / 2 - px, (waypoint.z - V.cz) * V.k + H / 2 - py) <= WAYPOINT.hitPx) return { clear: true }
+  return { x: V.cx + (px - W / 2) / V.k, z: V.cz + (py - H / 2) / V.k, key: mapKey() }
+}
+;(() => {
+  const cv = el('#map-cv')
+  if (!cv) return
+  let down = null, multi = false, timer = 0
+  cv.addEventListener('pointerdown', e => {
+    if (e.pointerType === 'mouse' && e.button !== 0) return
+    if (e.isPrimary) down = null
+    if (down) { multi = true; return }
+    down = { id: e.pointerId, x: e.offsetX, y: e.offsetY, max: 0, px: e.pointerType === 'mouse' ? WAYPOINT.tapPx : WAYPOINT.touchPx }; multi = false
+  })
+  cv.addEventListener('pointermove', e => { if (down && e.pointerId === down.id) down.max = Math.max(down.max, Math.hypot(e.offsetX - down.x, e.offsetY - down.y)) })
+  const end = e => {
+    if (!down || e.pointerId !== down.id) return
+    const d = down; down = null
+    if (e.type !== 'pointerup' || multi || Math.max(d.max, Math.hypot(e.offsetX - d.x, e.offsetY - d.y)) > d.px) return
+    if (timer) { clearTimeout(timer); timer = 0; return }
+    const hit = wpTapAt(e.offsetX, e.offsetY)
+    timer = setTimeout(() => { timer = 0; if (hit && GAME.map.isOpen) waypoint = hit.clear ? null : hit }, WAYPOINT.dblMs)
+  }
+  cv.addEventListener('pointerup', end); cv.addEventListener('pointercancel', end)
+})()
+GAME.view.onHud(me => {
+  wpMe = me
+  if (waypoint && (waypoint.key !== mapKey() || me && !(me.dead > 0) && Math.hypot(me.x - waypoint.x, me.z - waypoint.z) <= WAYPOINT.arrive)) waypoint = null
+})
+GAME.lifecycle.onMatchStart(() => { waypoint = null })
+GAME.lifecycle.onSessionEnd(() => { waypoint = null; wpMe = null })
 
 const STORY = {
   v: 1, every: 0.2, idleS: 4, near: 140, far: 100, show: 55, keep: 150, find: 120, seen: 45, aloneS: 120, clockS: 2700, wake: 8, talk: 13, calm: 40, leash: 6, hop: 0.9, slotOff: 0.8, pit: 4, offVan: 30, clear: 0.75, hold: 0.1, holdK: 0.25, sayMs: 4200, chatS: 6.5, askMs: 2500, stars: 5,
