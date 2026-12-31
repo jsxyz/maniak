@@ -3700,8 +3700,10 @@ function rigPose(R, clip, time, w, mask) {
 }
 const rigStrike = (M, name) => !!M.strikes?.test(name) || !!M.strikesLow && Object.values(M.strikesLow).includes(name)
 const rigStrikeClip = (M, a, name) => a.strikeLow && M.strikesLow?.[name] && rigClip(M, M.strikesLow[name]) || rigClip(M, name)
-const rigFrom = (M, o, t) => !o || o.hit || !M.boxGuard && !rigStrike(M, o.clip.name) ? null : t - o.at < 90 ? o.from || null :
-  { clip: o.clip, ct: M.boxGuard && o.knots ? overCt(o, t) : Math.min(o.clip.duration, o.clock ?? o.t0 + (t - o.at) / 1000 * (o.speed || 1)) }
+const RIG_WIND_FADE_MS = 150
+const rigWindOn = (o, t, c, ct0) => !!(o?.wind && o.clip === c && Math.abs(overCt(o, t) - ct0) < 0.03)
+const rigFrom = (M, o, t, next) => !o || o.hit || !M.boxGuard && !rigStrike(M, o.clip.name) && !(o.wind && o.clip === next) ? null : t - o.at < 90 ? o.from || null :
+  { clip: o.clip, ct: o.wind || M.boxGuard && o.knots ? overCt(o, t) : Math.min(o.clip.duration, o.clock ?? o.t0 + (t - o.at) / 1000 * (o.speed || 1)) }
 function rigStopState(R) {
   return R.stopState ||= {
     active: false, px: NaN, pz: NaN, fv: 0,
@@ -4063,7 +4065,7 @@ function rigAnimate(a, want, dt, t) {
   if (wind?.wind && a.chargeAt !== R.windSeen && t - a.chargeAt < 1000) {
     R.windSeen = a.chargeAt
     const [n, w0, w1, w2, go, mid = []] = M.boxGuard && wind.wind[0] === 'guard' ? BOX_WIND : wind.wind, clip = rigClip(M, n), s = wind.windS ?? wind.windup, A = s - TICK - go
-    if (clip) R.over = { clip, t0: w0, at: a.chargeAt, speed: (w1 - w0) / s, stop: w2 ?? w1, until: a.chargeAt + s * 1000 + (wind.windHold ?? 0.7) * 1000, from: rigFrom(M, R.over, t),
+    if (clip) R.over = { clip, wind: true, t0: w0, at: a.chargeAt, speed: (w1 - w0) / s, stop: w2 ?? w1, until: a.chargeAt + s * 1000 + (wind.windHold ?? 0.7) * 1000 + RIG_WIND_FADE_MS, from: rigFrom(M, R.over, t),
       knots: w2 === undefined ? null : [[0, w0], [A, w1], ...mid.map(([u, c]) => [A + u * go, c]), [s - TICK, w2]] }
   }
   const G = GUNS[a.shotGun], list = G && (G.strike && rigClip(M, G.strike[0]) ? [G.strike] : M.punches[G.punch] || G.melee && M.punches.melee)
@@ -4075,7 +4077,7 @@ function rigAnimate(a, want, dt, t) {
     const [clipName, t0, speed] = blow ? [blow.clip, 0, 1] : list[(R.combo = (R.combo + 1) % list.length)], clip = rigStrikeClip(M, a, clipName)
     if (HAY.free && !G.hayWind && a.hayAge > HAY.free) R.hayCut = a.hayAge
     if (clip && !(G.hayWind && [HAY.clip, M.strikesLow?.[HAY.clip]].includes(R.over?.clip.name))) R.over = { clip, t0: M.boxGuard && BOX_STRIKE[clipName] || t0, at: blow ? Math.max(a.shotAt, t - 50) : t, until: M.boxGuard && clipName === 'hook' ? t + 240 : undefined, knots: blow?.knots, blow: !!blow, ramp: blow ? 40 : undefined, full: G.punch === 'slam', speed: speed ?? (G.punch === 'jab' ? 1.5 : 1.15),
-      from: M.boxGuard || rigStrike(M, clipName) ? rigFrom(M, R.over, t) : null }
+      from: M.boxGuard || rigStrike(M, clipName) || R.over?.wind && R.over.clip === clip && !rigWindOn(R.over, t, clip, t0) ? rigFrom(M, R.over, t, clip) : null, snap: rigWindOn(R.over, t, clip, t0) }
   } else if (G && !G.melee && a.held?.visible && a.shotAt !== undefined && a.shotAt !== R.shotSeen && t - a.shotAt < 200) {
     R.shotSeen = a.shotAt
     const clip = rigClip(M, M.shoots?.[G.grip] ?? M.shoots?.[G.name] ?? K.shoot)
