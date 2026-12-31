@@ -41869,8 +41869,10 @@ struct RealSurf { vec3 albedo; float ao; vec3 normal; float rough; float metal; 
 void realTex(float layer, vec2 uv, inout RealSurf s, out vec3 nT) {
   vec4 c = texture(realAlbedo, vec3(uv, layer));
   vec3 t = texture(realNormal, vec3(uv, layer)).rgb;
-  s.albedo = c.rgb / REAL_MEAN[int(layer)]; s.ao = c.a; s.rough = t.b;
-  nT = vec3(t.xy * 2.0 - 1.0, 0.0); nT.z = sqrt(max(1e-4, 1.0 - dot(nT.xy, nT.xy)));
+  float rFw = max(fwidth(uv.x), fwidth(uv.y)), rFar = smoothstep(0.12, 0.65, rFw);
+  s.albedo = c.rgb / REAL_MEAN[int(layer)]; s.ao = mix(c.a, 1.0, rFar * 0.65);
+  nT = vec3((t.xy * 2.0 - 1.0) * (1.0 - 0.85 * rFar), 0.0); nT.z = sqrt(max(1e-4, 1.0 - dot(nT.xy, nT.xy)));
+  s.rough = max(t.b, mix(t.b, 0.78, rFar * 0.85));
 }
 void realFrame(vec3 N, vec3 w, out vec3 T, out vec3 B, out vec2 uv) {
   vec3 a = abs(N);
@@ -41985,15 +41987,18 @@ void realFoliageDetail(vec3 w, vec3 N, vec3 tint, float treeRim, inout RealSurf 
   s.emit = vec3(0.0);
 }
 void realTrim(int k, float u, float hw, float hy, float ey, inout vec3 nT, inout RealSurf s) {
+  float f = u / max(2.0 * hw, 1e-4) * floor(2.0 * hw / 0.16), cf = hy * 6.0, du = u / 0.32, cq = (abs(u) * 0.9 + hy * ey * 2.0) / 0.9;
+  vec4 trFw = vec4(fwidth(f), fwidth(cf), fwidth(du), fwidth(cq));
   if (k == 17 && ey > 3.0 * hw && hw < 1.2) {
-    float f = u / (2.0 * hw) * floor(2.0 * hw / 0.16);
-    nT.x += sin(f * 6.2831853) * 0.55; s.ao *= 0.75 + 0.25 * abs(cos(f * 3.14159265));
+    float trK = 1.0 - smoothstep(0.22, 0.65, trFw.x);
+    nT.x += sin(f * 6.2831853) * 0.55 * trK; s.ao *= mix(1.0, 0.75 + 0.25 * abs(cos(f * 3.14159265)), trK);
   } else if (k == 18) {
-    nT.y += sin(hy * 6.0 * 6.2831853) * 0.5;
-    if (hy < 0.33) { float d = step(0.5, fract(u / 0.32)); s.ao *= mix(1.0, 0.55, d); nT.x += (d - 0.5) * 0.3; }
+    float trK = 1.0 - smoothstep(0.22, 0.65, trFw.y);
+    nT.y += sin(cf * 6.2831853) * 0.5 * trK;
+    if (hy < 0.33) { float dk = 1.0 - smoothstep(0.22, 0.65, trFw.z), d = step(0.5, fract(du)); s.ao *= mix(1.0, 0.55, d * dk); nT.x += (d - 0.5) * 0.3 * dk; }
   } else if (k == 19) {
-    float c = step(0.5, fract((abs(u) * 0.9 + hy * ey * 2.0) / 0.9));
-    s.albedo *= 0.82 + 0.3 * c; nT.y += (c - 0.5) * 0.35;
+    float trK = 1.0 - smoothstep(0.22, 0.65, trFw.w), c = step(0.5, fract(cq));
+    s.albedo *= mix(1.0, 0.82 + 0.3 * c, trK); nT.y += (c - 0.5) * 0.35 * trK;
   }
 }
 `
@@ -42073,8 +42078,10 @@ void realFacade(vec3 N, vec3 T, float u, float hw, float y0, float y1, float lod
   float litFull = step(seed.x, rPick < litP ? 0.84 : 0.06) * tGate;
   float litDim = (1.0 - litFull) * step(seed.x, rPick < litP * 1.55 ? 0.38 : 0.04) * tGate;
   float lit = clamp(litFull + litDim * 0.24, 0.0, 1.0);
+  float farWin = smoothstep(0.20, 0.85, dsAA), subWin = smoothstep(0.34, 1.25, max(aU, aV));
   vec3 lamp = seed.z < 0.54 ? vec3(1.0, 0.55, 0.22) : seed.z < 0.89 ? vec3(1.0, 0.70, 0.38) : vec3(0.58, 0.76, 0.96);
   if (seed.z >= 0.89) lamp *= 0.62 + 0.38 * realNoise(vec2(realTime * 7.0, seed.y * 50.0));
+  lamp = mix(lamp, vec3(1.0, 0.60, 0.24), farWin * 0.78);
   float depth = 4.5 + 3.5 * seed.y;
   vec3 V = normalize(vRealW - cameraPosition);
   vec3 rd = vec3(dot(V, T) * sx, V.y, max(-dot(V, N), 1e-3));
@@ -42088,8 +42095,8 @@ void realFacade(vec3 N, vec3 T, float u, float hw, float y0, float y1, float lod
   float frY = max(realBand(min(wv, 1.0 - wv), 0.035, aV), realBand(wv - 0.7, 0.012, aV));
   float fr = (1.0 - (1.0 - frX) * (1.0 - frY)) * (1.0 - smoothstep(0.55, 0.8, lod));
   float frAo = s.ao;
-  s.albedo = vec3(0.016, 0.019, 0.026); s.metal = 0.0; s.rough = 0.06; s.ao = 1.0; s.reflect = mix(0.36, 0.14, litFull) * (1.0 - 0.65 * lod); nT = vec3(0, 0, 1);
-  s.emit = inside * mix(1.15, 2.05, lit * (0.72 + 0.28 * seed.y));
+  s.albedo = vec3(0.016, 0.019, 0.026); s.metal = 0.0; s.rough = mix(0.06, 0.54, lod); s.ao = 1.0; s.reflect = mix(0.36, 0.14, litFull) * (1.0 - smoothstep(0.30, 0.82, lod)); nT = vec3(0, 0, 1);
+  s.emit = inside * mix(1.15, 2.05, lit * (0.72 + 0.28 * seed.y)) * mix(1.0, 0.32, farWin) * mix(1.0, 0.58, subWin);
   if (dsGone) { s.albedo = mix(mix(vec3(0.06, 0.07, 0.075), vec3(0.5, 0.55, 0.58), dsHoleK), vec3(0.0), dsHoleR); s.rough = mix(0.12, 1.0, dsHoleR); s.reflect = mix(s.reflect, 0.0, dsHoleR); s.ao = mix(s.ao, 0.15, dsHoleR);
     nT = normalize(mix(vec3(0.06, 0.04, 1.0), vec3(0.0, 0.0, 1.0), dsHoleR)); s.emit = inside * mix(2.4, 1.9, dsHoleR); }
   if (fr > 0.0) {
@@ -42438,7 +42445,7 @@ RealSurf realSurface() {
   s.albedo = mix(vec3(dot(s.albedo, REAL_LW)), s.albedo, m.sat) * tone;
   if (k == 28) s.albedo *= REAL_MEAN[1] / dot(REAL_MEAN[1], REAL_LW);
   if (k == 27) { float cb = fract(vRealW.y / 0.17); nT.y += cb < 0.15 ? -0.9 : 0.25 * cb; s.albedo *= cb < 0.12 ? 0.7 : 1.0; s.ao *= cb < 0.12 ? 0.55 : 1.0; }
-  if (m.rough >= 0.0) s.rough = m.rough;
+  if (m.rough >= 0.0) s.rough = max(m.rough, mix(m.rough, 0.76, smoothstep(0.20, 0.85, dsAA) * (1.0 - 0.35 * m.metal)));
   s.metal = m.metal; s.emit = m.emit;
   if (k == 21) s.emit = min(tint / max(max(tint.r, max(tint.g, tint.b)), 1e-3) * 2.4, vec3(4.2));
   else if (k == 22) s.emit = tint * 0.25;
@@ -42514,11 +42521,13 @@ RealSurf realSurface() {
       vec3 warmQ = mix(vec3(1.0, 0.66, 0.34), vec3(0.82, 0.88, 1.0), step(0.82, seedQ.x));
       float drape = 0.74 + 0.26 * sin(q.x * 22.0 + seedQ.y * 6.0) * smoothstep(0.85, 0.2, q.y);
       float shadeQ = smoothstep(0.08, 0.38, edge) * drape * (0.78 + 0.35 * seedQ.z);
-      s.albedo = vec3(0.02, 0.018, 0.016); s.rough = 0.06; s.metal = 0.0; s.ao = 1.0; s.reflect = 0.28;
-      s.emit = warmQ * (-vRealGlow) * shadeQ * 1.45;
+      float qFar = smoothstep(0.22, 0.90, dsAA);
+      s.albedo = vec3(0.02, 0.018, 0.016); s.rough = mix(0.06, 0.52, qFar); s.metal = 0.0; s.ao = 1.0; s.reflect = 0.28 * (1.0 - qFar);
+      s.emit = mix(warmQ, vec3(1.0, 0.64, 0.28), qFar * 0.7) * (-vRealGlow) * shadeQ * 1.45 * mix(1.0, 0.38, qFar);
       nT = vec3(0.0, 0.0, 1.0);
     } else {
-      s.albedo = vec3(0.012, 0.015, 0.020); s.rough = 0.05; s.metal = 0.0; s.ao = 1.0; s.reflect = 0.56; s.emit = vec3(0.0);
+      float qFar = smoothstep(0.22, 0.90, dsAA);
+      s.albedo = vec3(0.012, 0.015, 0.020); s.rough = mix(0.05, 0.52, qFar); s.metal = 0.0; s.ao = 1.0; s.reflect = 0.56 * (1.0 - qFar); s.emit = vec3(0.0);
       nT = vec3(0.0, 0.0, 1.0);
     }
   } else if (k == 37) {
@@ -42633,7 +42642,7 @@ function realCityMaterial(kind, R) {
   if (kind === 'facade') m.defaultAttributeValues = { ...m.defaultAttributeValues, faustGlow: [0] }
   if (kind === 'ornament' || kind === 'quad' || kind === 'foliage' || kind === 'glow')
     m.defaultAttributeValues = { ...m.defaultAttributeValues, faustLayer: [-1], faustGlow: [0], realTree: [0, 0, 0, 0] }
-  m.customProgramCacheKey = () => 'real-city-' + kind + '-13|' + REAL_SKY.bounce + '|' + REAL_SKY.road
+  m.customProgramCacheKey = () => 'real-city-' + kind + '-13|' + REAL_SKY.bounce + '|' + REAL_SKY.road + '|632'
   return attrDefaultsEachDraw(m)
 }
 const REAL_FEAT_LEAVES = new Set([0x24402f, 0x2c4a37, 0x3b5236, 0x6b4a2a, 0x2f4a3b, 0x16261c, 0x1a2c21, 0x233120, 0x402c19, 0x1c2c23])
@@ -42931,7 +42940,7 @@ const REAL_CHAR_PBR_FRAG = `
     gRealSuit = rcCloth;
     roughnessFactor = mix(roughnessFactor, clamp(mix(0.34, 0.22, realWet) + 0.05 * rcSlub, 0.18, 0.42), gRealSuit);
     metalnessFactor = mix(metalnessFactor, 0.06, gRealSuit);
-    diffuseColor.rgb *= mix(1.0, mix(0.52, 0.96, rcHeroMark), gRealSuit);
+    diffuseColor.rgb *= mix(1.0, mix(0.68, 0.96, rcHeroMark), gRealSuit);
     gRealCloth = 0.0;
   #endif
   #ifdef REAL_HAS_CAPE
@@ -42939,13 +42948,13 @@ const REAL_CHAR_PBR_FRAG = `
       float cpW = smoothstep(0.20, 0.65, vCapeMark.x);
       float cpPleat = realChNoise(vRealCharP * vec3(3.2, 1.1, 3.2) + vec3(1.7, 4.2, 8.3));
       #ifdef REAL_IS_HERO
-        vec3 cpFloor = vec3(0.0132, 0.0145, 0.0180); float cpR = mix(0.44, 0.30, realWet) + 0.08 * rcWeave, cpCloth = 0.10;
-        vec3 cpSrc = diffuseColor.rgb * 0.66;
+        float cpR = mix(0.40, 0.28, realWet) + 0.08 * rcWeave, cpCloth = 0.08;
+        vec3 cpBase = clamp(diffuseColor.rgb * 0.78 + vec3(0.0054, 0.0060, 0.0076), vec3(0.0054, 0.0060, 0.0076), vec3(0.058));
       #else
         vec3 cpFloor = vec3(0.022, 0.023, 0.028); float cpR = 0.88 + 0.08 * rcWeave, cpCloth = 1.0;
-        vec3 cpSrc = diffuseColor.rgb;
+        vec3 cpBase = max(diffuseColor.rgb, cpFloor);
       #endif
-      vec3 cpWool = max(cpSrc, cpFloor) * (0.80 + 0.48 * cpPleat) * mix(1.0, 0.88 + 0.24 * rcWeave, rcNearFine);
+      vec3 cpWool = cpBase * (0.80 + 0.48 * cpPleat) * mix(1.0, 0.88 + 0.24 * rcWeave, rcNearFine);
       diffuseColor.rgb = mix(diffuseColor.rgb, cpWool, cpW);
       roughnessFactor = mix(roughnessFactor, cpR, cpW);
       metalnessFactor = mix(metalnessFactor, 0.0, cpW);
@@ -43111,11 +43120,37 @@ function realRigMaterial(orig, R, o) {
     if (gf) realGunFinishGlsl(shader, gf)
     if (isHero) {
       Object.assign(shader.uniforms, faustHeroUniforms(m).u)
-      const fs = shader.fragmentShader, cut = ['#include <aomap_fragment>', '{ float capeSpec = ', 'vec3 totalDiffuse = '].find(t => fs.includes(t))
-      shader.fragmentShader = 'uniform vec4 faustRoomAmb, faustRoomKey;\nuniform vec3 faustRoomDir;\n' + (cut ? fs.replace(cut, faustHeroRoomGlsl() + cut) : fs)
+      const heroFormGlsl = `{
+        float hfMask = clamp(1.0 - gRealSkin - gRealEye, 0.0, 1.0);
+        vec3 hfN = normalize(normal);
+        float hfFar = 1.0 - 0.75 * smoothstep(0.10, 0.45, length(fwidth(hfN)));
+        float hfVar = 0.45 + 1.10 * realChNoise(vRealCharP * vec3(4.6, 0.7, 4.6) + vec3(3.1, 0.4, 6.7));
+        if (hfMask > 0.01) {
+          float hfNoV = saturate(dot(hfN, geometryViewDir));
+          float hfKeyL = saturate(dot(hfN, normalize(vec3(-0.74, 0.42, 0.52))));
+          float hfCtrL = saturate(dot(hfN, normalize(vec3(0.80, 0.26, 0.54))));
+          float hfFlank = pow(1.0 - hfNoV, 1.48);
+          float hfRm = clamp(faustRoomAmb.w, 0.0, 1.0);
+          vec3 hfTint = mix(vec3(0.86, 0.93, 1.08), vec3(1.06, 0.98, 0.88), hfRm * 0.72);
+          float hfMatL = dot(material.diffuseColor, vec3(0.2126, 0.7152, 0.0722));
+          float hfDark = 1.0 - smoothstep(0.055, 0.16, hfMatL);
+          float hfBake = clamp(0.68 + 22.0 * hfMatL, 0.68, 1.28);
+          float hfCurY = dot(reflectedLight.directDiffuse + reflectedLight.indirectDiffuse + reflectedLight.directSpecular + reflectedLight.indirectSpecular, vec3(0.2126, 0.7152, 0.0722));
+          float hfShadow = mix(0.40, 1.0, 1.0 / (1.0 + 16.0 * hfCurY)) * (1.0 + 0.22 * realWet);
+          float hfCape = gRealCape;
+          float hfCapeSheen = min((0.0045 * pow(hfKeyL, 1.6) + (0.0067 * pow(hfKeyL, 3.3) + 0.0050 * hfFlank * (0.34 + 0.66 * hfKeyL)) * hfVar * hfFar + 0.0030 * pow(hfCtrL, 3.5) * (0.35 + 0.65 * hfFlank)) * hfBake, 0.0110);
+          float hfSuitSheen = min(0.0036 * pow(hfKeyL, 1.9) + 0.0085 * pow(hfKeyL, 3.6) + 0.0065 * pow(1.0 - hfNoV, 1.95) * (0.38 + 0.62 * hfKeyL) * hfFar + 0.0040 * pow(hfCtrL, 3.2) * (1.0 - hfNoV), 0.0095);
+          reflectedLight.indirectSpecular += hfTint * (mix(hfSuitSheen, hfCapeSheen, hfCape) * hfMask * mix(0.24, 1.0, hfDark) * hfShadow);
+        }
+      }\n`
+      let fs = shader.fragmentShader
+      const cut = ['#include <aomap_fragment>', '{ float capeSpec = ', 'vec3 totalDiffuse = '].find(t => fs.includes(t))
+      if (cut) fs = fs.replace(cut, faustHeroRoomGlsl() + cut)
+      if (fs.includes('vec3 totalDiffuse = ')) fs = fs.replace('vec3 totalDiffuse = ', heroFormGlsl + 'vec3 totalDiffuse = ')
+      shader.fragmentShader = 'uniform vec4 faustRoomAmb, faustRoomKey;\nuniform vec3 faustRoomDir;\n' + fs
     }
   }
-  m.customProgramCacheKey = () => 'real-rig-5|' + Number(isHero) + Number(hasCape) + Number(!!bp) + '|' + gf
+  m.customProgramCacheKey = () => 'real-rig-6|' + Number(isHero) + Number(hasCape) + Number(!!bp) + '|' + gf
   return m
 }
 function realSlSkinMaterial(orig, R, o) {
