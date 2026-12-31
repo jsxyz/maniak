@@ -23020,7 +23020,7 @@ function* faustFarLightsSteps() {
     for (const lot of plan.lots) if (lot.district === 'industrial') for (const b of lot.mass.slice(1)) warnings.push(b.cx, (lot.baseY || 0) + b.cy + b.ey + 0.6, b.cz)
   }
   material.side = THREE.DoubleSide; material.forceSinglePass = true
-  const warningMaterial = new THREE.PointsMaterial({ color: 0xff3925, size: 3, sizeAttenuation: true, transparent: true, opacity: 0.95, depthWrite: false, toneMapped: false })
+  const warningMaterial = farWarningMaterial()
   const add = (mesh, name) => {
     mesh.name = name; mesh.geometry.computeBoundingBox()
     mesh.userData.farBox = mesh.geometry.boundingBox.clone().expandByScalar(2)
@@ -41460,6 +41460,76 @@ function* lookFirstDrawSteps(name) {
     else if (realNow() - t0 > 8) { yield; t0 = realNow() }
   }
 }
+function farWarningMaterial() { return new THREE.PointsMaterial({ color: 0xff3925, size: 3, sizeAttenuation: true, transparent: true, opacity: 0.95, depthWrite: false, toneMapped: false }) }
+function airfieldLightMaterial() { return new THREE.PointsMaterial({ size: 0.42, vertexColors: true, transparent: true, depthWrite: false, fog: false, toneMapped: false, blending: THREE.AdditiveBlending }) }
+const POINTS_WARM = { geo: null, geoC: null, warn: null, field: null, done: new Set() }
+function pointsWarmList() {
+  const W = POINTS_WARM, F = faustState, out = [], seen = new Set()
+  if (!W.geo) {
+    W.geo = new THREE.BufferGeometry(); W.geo.setAttribute('position', new THREE.Float32BufferAttribute([0, 0, 0], 3)); W.geo.userData.shared = true
+    W.geoC = new THREE.BufferGeometry(); W.geoC.setAttribute('position', new THREE.Float32BufferAttribute([0, 0, 0], 3)); W.geoC.setAttribute('color', new THREE.Float32BufferAttribute([1, 1, 1], 3)); W.geoC.userData.shared = true
+  }
+  W.warn ||= Object.assign(farWarningMaterial(), { userData: { shared: true } }); W.field ||= Object.assign(airfieldLightMaterial(), { userData: { shared: true } })
+  const sig = (o, sky) => (sky ? 'k' : 's') + '/' + warmMatSig(o.material) + '/' + (o.geometry?.attributes.color?.itemSize || 0)
+  const put = (o, target, cam, sky, probe) => {
+    if (!o?.isPoints || !o.material || Array.isArray(o.material)) return
+    const k = sig(o, sky)
+    if (seen.has(k)) return
+    seen.add(k); o.frustumCulled = false; out.push([o, target, cam, sky, probe, k])
+  }
+  const probes = sky => [...(sky ? [] : [new THREE.Points(W.geo, W.warn), new THREE.Points(W.geoC, W.field)]), airLights('zep'), airLights('plane')]
+  for (const [target, cam, sky] of [[scene, camera, false], [F?.skyScene, F?.skyCamera || camera, true]]) {
+    if (!target || !cam) continue
+    for (const p of probes(sky)) { inkPrepare({ traverse: fn => fn(p) }, sky); put(p, target, cam, sky, true) }
+    target.traverseVisible(o => { if (o.isPoints) put(o, target, cam, sky, false) })
+  }
+  return out
+}
+function* pointsFirstDrawSteps(name) {
+  if (renderHeadless || !renderer || !camera || !rawRender || !scene || softGL()) return
+  const R = realState, out = name === 'realistic' ? R?.t?.hdr || null : name === 'ink' ? inkPost?.target || null : null
+  if (name !== 'plain' && !out) return
+  const F = faustState, sky = F?.skyScene
+  const tag = name + '|' + (out?.texture?.uuid || 'screen') + '|' + graphics.lost + '|' + renderer.toneMapping + '|' + (scene.fog ? scene.fog.isFogExp2 ? 'e' : 'f' : '0') + '|' + renderer.shadowMap.enabled + '|' + sceneLights(scene).length + '|' + (sky ? sceneLights(sky).length : '-') + '|'
+  const list = pointsWarmList().filter(e => !POINTS_WARM.done.has(tag + e[5]))
+  if (!list.length) return
+  background.mark('point draws ' + name)
+  for (const [o, target, cam, isSky] of list) yield* compileObjects(o, cam, target, warmSetup(name, out, R, false, isSky))
+  yield* waitAndReflectPrograms(loadRush() ? 240 : 60)
+  const gl = renderer.getContext(), L = FIRST_DRAW.layer, box = new THREE.Vector4(), sbox = new THREE.Vector4()
+  let t0 = realNow()
+  for (const [o, target, cam, isSky, probe, k] of list) {
+    while (graphics.state === 'lost' || gl.isContextLost()) yield 'frame'
+    const paceDraw = !loadRush() || background.yielding
+    if (paceDraw) for (let w = 0; w < 30 && !background.gate.open; w++) yield 'frame'
+    if (!o.material || !probe && (!o.parent || !o.visible)) continue
+    if (probe) target.add(o)
+    const lights = sceneLights(target).filter(l => l.layers.test(cam.layers)), gh0 = gateHits
+    const g = o.geometry, drStart = g?.drawRange ? g.drawRange.start : 0, drCount = g?.drawRange ? g.drawRange.count : Infinity
+    const undo = warmSetup(name, out, R, false, isSky)(o) || (() => {})
+    const sm = renderer.shadowMap, auto = sm.autoUpdate, need = sm.needsUpdate, mask = cam.layers.mask, own = o.layers.mask
+    const lightMasks = lights.map(l => l.layers.mask), before = target.onBeforeRender, cut = out ? out.scissorTest : renderer.getScissorTest()
+    if (out) box.copy(out.scissor); else renderer.getScissor(sbox)
+    try {
+      sm.autoUpdate = false; sm.needsUpdate = false; target.onBeforeRender = () => {}
+      if (g?.drawRange && drCount > 1) g.setDrawRange(drStart, 1)
+      o.layers.enable(L); for (const l of lights) l.layers.enable(L); cam.layers.set(L)
+      if (out) { out.scissorTest = true; out.scissor.set(0, 0, 1, 1); renderer.setRenderTarget(out) }
+      else { renderer.setRenderTarget(null); renderer.setScissor(0, 0, 1, 1); renderer.setScissorTest(true) }
+      gateLive++; try { rawRender(target, cam); if (paceDraw) background.gpu('cell') } finally { gateLive-- }
+    } finally {
+      if (g?.drawRange && drCount > 1) g.setDrawRange(drStart, drCount)
+      cam.layers.mask = mask; o.layers.mask = own; lights.forEach((l, i) => { l.layers.mask = lightMasks[i] })
+      target.onBeforeRender = before; sm.autoUpdate = auto; sm.needsUpdate = need
+      if (out) { out.scissorTest = cut; out.scissor.copy(box) } else { renderer.setScissor(sbox); renderer.setScissorTest(cut) }
+      if (probe) o.removeFromParent()
+      undo()
+    }
+    if (gateHits === gh0) POINTS_WARM.done.add(tag + k)
+    if (paceDraw) { yield 'frame'; t0 = realNow() }
+    else if (realNow() - t0 > 8) { yield; t0 = realNow() }
+  }
+}
 const compileTimes = []
 function* compileStep() {
   if (renderHeadless || !renderer || !camera || !scene.fog) return
@@ -41550,6 +41620,7 @@ function* bootLookSteps(name) {
   if (name === 'ink' && inkPost) yield* inkPostDrawOnce()
   else if (name === 'realistic' && realState?.t) yield* realPostDrawOnce()
   if (name !== 'plain') yield* lookFirstDrawSteps(name)
+  yield* pointsFirstDrawSteps(name)
   const previous = activeLook
   activeLook = name; inkUniforms.inkEnabled.value = name === 'ink'
   RENDER.lookPreparedKey = lookKey(name); lookBooted = true
@@ -41575,6 +41646,7 @@ function lookRestStart(name) {
     yield* warmSceneSteps(name)
     yield* waitAndReflectPrograms(60)
     yield* lookFirstDrawSteps(name)
+    yield* pointsFirstDrawSteps(name)
   }, { gpu: true, priority: -0.4, valid: () => activeLook === name && settings.look === name }).catch(e => frameFailed('look rest', e))
 }
 function requestLook(name) {
@@ -41606,12 +41678,15 @@ function requestLook(name) {
         if (lookPending !== pending || lookKey(name) !== key) return
         yield* waitAndReflectPrograms(60)
         yield* lookFirstDrawSteps(name)
+        yield* pointsFirstDrawSteps(name)
       } else {
         yield* warmSceneSteps(name, lookVisibleRoots())
         if (lookPending !== pending || lookKey(name) !== key) return
         yield* waitAndReflectPrograms(60)
         if (lookPending !== pending || lookKey(name) !== key) return
         yield* lookFirstDrawSteps(name)
+        if (lookPending !== pending || lookKey(name) !== key) return
+        yield* pointsFirstDrawSteps(name)
         if (lookPending !== pending || lookKey(name) !== key) return
       }
       const previous = activeLook
@@ -85578,7 +85653,7 @@ function airfieldView() {
     if (st.beacon) { L.push(st.beacon[0], st.beacon[1] + 0.55, st.beacon[2]); C.push(0.35, 1, 0.72) }
   }
   const lg = new THREE.BufferGeometry(); lg.setAttribute('position', new THREE.Float32BufferAttribute(L, 3)); lg.setAttribute('color', new THREE.Float32BufferAttribute(C, 3))
-  const pts = new THREE.Points(lg, new THREE.PointsMaterial({ size: 0.42, vertexColors: true, transparent: true, depthWrite: false, fog: false, toneMapped: false, blending: THREE.AdditiveBlending }))
+  const pts = new THREE.Points(lg, airfieldLightMaterial())
   pts.frustumCulled = false; g.add(pts)
   g.name = 'airfield'; worldGroup.add(g); still(g)
   return g
