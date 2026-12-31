@@ -61293,28 +61293,49 @@ function armBounds(at) {
   m.updateMatrixWorld(true); armBox.setFromObject(m)
   return armBox.isEmpty() ? null : { under: m.position.y - armBox.min.y, dx: (armBox.min.x + armBox.max.x) / 2 - m.position.x, dz: (armBox.min.z + armBox.max.z) / 2 - m.position.z, ex: (armBox.max.x - armBox.min.x) / 2, ez: (armBox.max.z - armBox.min.z) / 2 }
 }
+const armHV = Array.from({ length: 6 }, () => new THREE.Vector3()), armHQ = new THREE.Quaternion()
 function armReach(R, n0, n1, n2, goal, pole, w) {
   const upper = R.bones.get(n0), lower = R.bones.get(n1), end = R.bones.get(n2)
   if (!upper || !lower || !end) return
-  const [p0, p1, p2, t, dir, hinge, from, to] = armV, [parentQ, delta, tmpQ, wasU, wasL] = armQ
+  const [p0, p1, p2, , dir, , from, to] = armV, [parentQ, delta, tmpQ, wasU, wasL] = armQ, [ax, a, b, bp, c, e] = armHV
   wasU.copy(upper.quaternion); wasL.copy(lower.quaternion)
-  const rotate = (b, u, v) => {
-    b.parent.getWorldQuaternion(parentQ)
+  const rotate = (bn, u, v) => {
+    bn.parent.getWorldQuaternion(parentQ)
     delta.setFromUnitVectors(u.normalize(), v.normalize())
-    tmpQ.copy(parentQ).invert().multiply(delta).multiply(parentQ).multiply(b.quaternion)
-    b.quaternion.copy(tmpQ)
+    tmpQ.copy(parentQ).invert().multiply(delta).multiply(parentQ).multiply(bn.quaternion)
+    bn.quaternion.copy(tmpQ)
   }
   upper.getWorldPosition(p0); lower.getWorldPosition(p1); end.getWorldPosition(p2)
   const u = p0.distanceTo(p1), f = p1.distanceTo(p2)
   dir.subVectors(goal, p0)
   const d = clamp(dir.length(), Math.abs(u - f) + 0.001, (u + f) * ARM_CARRY.bend); dir.normalize()
-  t.copy(p0).addScaledVector(dir, d)
-  const along = (u * u - f * f + d * d) / (2 * d)
-  hinge.subVectors(pole, p0); hinge.addScaledVector(dir, -hinge.dot(dir)).normalize()
-  hinge.multiplyScalar(Math.sqrt(Math.max(0, u * u - along * along))).addScaledVector(dir, along).add(p0)
-  rotate(upper, from.subVectors(p1, p0), to.subVectors(hinge, p0))
-  lower.getWorldPosition(p1); end.getWorldPosition(p2)
-  rotate(lower, from.subVectors(p2, p1), to.subVectors(t, p1))
+  // the elbow (or knee) turns only about its hinge, the upper bone's local x, and only forward; a clip's sideways bend is swung into that plane first
+  upper.getWorldQuaternion(armHQ); ax.set(1, 0, 0).applyQuaternion(armHQ).normalize()
+  a.subVectors(p1, p0); b.subVectors(p2, p1)
+  bp.copy(b).addScaledVector(ax, -b.dot(ax))
+  if (bp.lengthSq() > 1e-10 && Math.abs(b.dot(ax)) > 1e-4 * f) { rotate(lower, from.copy(b), to.copy(bp)); end.getWorldPosition(p2); b.subVectors(p2, p1) }
+  bp.copy(ax).multiplyScalar(b.dot(ax)); const par = a.dot(bp); bp.subVectors(b, bp); c.crossVectors(ax, bp)
+  const A = a.dot(bp), B = a.dot(c), M = Math.hypot(A, B)
+  if (M > 1e-6) {
+    const k = clamp(((d * d - a.lengthSq() - b.lengthSq()) / 2 - par) / M, -1, 1), base = Math.atan2(B, A), r = Math.acos(k)
+    const flex = Math.atan2(e.crossVectors(a, b).dot(ax), a.dot(b)), wrap = x => Math.atan2(Math.sin(x), Math.cos(x))
+    const d1 = wrap(base + r), d2 = wrap(base - r), f1 = wrap(flex + d1), f2 = wrap(flex + d2)
+    const turn = f1 >= 0 && (f2 < 0 || Math.abs(d1) <= Math.abs(d2)) ? d1 : f2 >= 0 ? d2 : f1 > f2 ? d1 : d2
+    lower.quaternion.premultiply(tmpQ.setFromAxisAngle(e.set(1, 0, 0), turn))
+  }
+  end.getWorldPosition(p2)
+  rotate(upper, from.subVectors(p2, p0), to.copy(dir))
+  // then roll the whole arm about the shoulder-to-hand line so the elbow points to the pole
+  lower.getWorldPosition(p1)
+  from.subVectors(p1, p0); from.addScaledVector(dir, -from.dot(dir))
+  to.subVectors(pole, p0); to.addScaledVector(dir, -to.dot(dir))
+  if (from.lengthSq() > 1e-10 && to.lengthSq() > 1e-10) {
+    const roll = Math.atan2(e.crossVectors(from, to).dot(dir), from.dot(to))
+    upper.parent.getWorldQuaternion(parentQ)
+    delta.setFromAxisAngle(dir, roll)
+    tmpQ.copy(parentQ).invert().multiply(delta).multiply(parentQ).multiply(upper.quaternion)
+    upper.quaternion.copy(tmpQ)
+  }
   if (w < 1) { tmpQ.copy(upper.quaternion); upper.quaternion.copy(wasU).slerp(tmpQ, w); tmpQ.copy(lower.quaternion); lower.quaternion.copy(wasL).slerp(tmpQ, w) }
 }
 const CARRY_PALM = { wrist: 0.03, open: 0.75, lift: 0.22 }
