@@ -43753,11 +43753,11 @@ function realPropMaterial(orig, R, o) {
   m.onBeforeCompile = shader => {
     ghostShader(shader)
     faustLampHook(shader, 'pbr')
-    if (hasGhost) Object.assign(shader.uniforms, { faustHeroFill: faustLampUniforms.faustHeroFill })
+    Object.assign(shader.uniforms, { faustHeroFill: faustLampUniforms.faustHeroFill })
     shader.uniforms.realWet = R.uniforms.wet
     shader.uniforms.uRealPosScale = posScaleU
-    shader.vertexShader = 'uniform float uRealPosScale;\nvarying vec3 vRealPropP, vRealPropWN;\n' + shader.vertexShader
-      .replace('#include <begin_vertex>', '#include <begin_vertex>\n vRealPropP = position * uRealPosScale;')
+    shader.vertexShader = 'uniform float uRealPosScale;\nvarying vec3 vRealPropP, vRealPropWN;\nvarying float vRealHeld;\n#ifdef USE_INSTANCING\nattribute float realHeld;\n#endif\n' + shader.vertexShader
+      .replace('#include <begin_vertex>', '#include <begin_vertex>\n vRealPropP = position * uRealPosScale;\n vRealHeld = 0.0;\n #ifdef USE_INSTANCING\n vRealHeld = realHeld;\n #endif')
       .replace('#include <project_vertex>', `#include <project_vertex>
         vec3 rPrN = objectNormal;
         #ifdef USE_INSTANCING
@@ -43765,7 +43765,7 @@ function realPropMaterial(orig, R, o) {
           rPrN = mat3(rPc0 / max(dot(rPc0, rPc0), 1e-8), rPc1 / max(dot(rPc1, rPc1), 1e-8), rPc2 / max(dot(rPc2, rPc2), 1e-8)) * rPrN;
         #endif
         vRealPropWN = normalize(mat3(modelMatrix) * rPrN);`)
-    shader.fragmentShader = (hasGhost ? 'uniform vec4 faustHeroFill;\n' : '') + 'uniform float realWet;\nvarying vec3 vRealPropP, vRealPropWN;\n' + shader.fragmentShader
+    shader.fragmentShader = 'uniform vec4 faustHeroFill;\nuniform float realWet;\nvarying vec3 vRealPropP, vRealPropWN;\nvarying float vRealHeld;\n' + shader.fragmentShader
       .replace('#include <lights_physical_pars_fragment>', `#include <lights_physical_pars_fragment>
         float gRealPropMatte = 0.0;
         float rPrHash(vec3 p) { p = fract(p * 0.1031); p += dot(p, p.zyx + 31.32); return fract((p.x + p.y) * p.z); }
@@ -43815,6 +43815,10 @@ function realPropMaterial(orig, R, o) {
           }
         }`)
       .replace('#include <lights_fragment_end>', `#include <lights_fragment_end>
+        if (vRealHeld > 0.001) {
+          float prHeldFacing = saturate(dot(geometryNormal, geometryViewDir));
+          reflectedLight.indirectDiffuse += vRealHeld * faustHeroFill.rgb * BRDF_Lambert(material.diffuseColor) * mix(faustHeroFill.w, 1.0, prHeldFacing);
+        }
         ${hasGhost ? `{
           float prFacing = saturate(dot(geometryNormal, geometryViewDir));
           reflectedLight.indirectDiffuse += faustHeroFill.rgb * 0.32 * BRDF_Lambert(material.diffuseColor) * mix(faustHeroFill.w, 1.0, prFacing);
@@ -43825,8 +43829,9 @@ function realPropMaterial(orig, R, o) {
         ${m.transparent ? '' : 'gl_FragColor.a = metalnessFactor > 0.55 ? (1.0 - clamp((1.0 - roughnessFactor) * 0.48, 0.0, 0.55)) : 1.0;'}`)
     if (gf) realGunFinishGlsl(shader, gf)
   }
-  m.customProgramCacheKey = () => 'real-prop-2|' + Number(hasGhost) + '|' + Number(!!m.transparent) + '|' + gf
-  return m
+  m.customProgramCacheKey = () => 'real-prop-3|' + Number(hasGhost) + '|' + Number(!!m.transparent) + '|' + gf
+  m.defaultAttributeValues = { ...m.defaultAttributeValues, realHeld: [0] }
+  return attrDefaultsEachDraw(m)
 }
 function realRingPoolMaterial() {
   const m = new THREE.MeshBasicMaterial({ vertexColors: true, transparent: true, depthWrite: false, fog: true })
@@ -47840,6 +47845,11 @@ function objHullPoints(K) {
   return [...seen.values()]
 }
 function objLook(K) {
+  const m = objLookOf(K)
+  if (m?.isInstancedMesh && !m.geometry.attributes.realHeld) m.geometry.setAttribute('realHeld', new THREE.InstancedBufferAttribute(new Float32Array(OBJ_MAX), 1).setUsage(THREE.DynamicDrawUsage))
+  return m
+}
+function objLookOf(K) {
   if (K.limb) return limbLook(K)
   if (K.vendPiece || K.prop?.startsWith('vend_')) return vendObjLook(K)
   if (K.prop || K.loot || K.piece) return propObjLook(K)
@@ -49340,7 +49350,10 @@ function drawObjects(list, wheelsAt = () => null, byId = null) {
     if (!(objCounts[o.k] < OBJ_MAX)) continue
     if (!objMesh[o.k]) objGroup.add(objMesh[o.k] = objLook(OBJECTS[o.k]))
     if (camPos && K?.half && (o.heldBy ?? NET.objHeld.get(o.id)) !== NET.myId && lensBoxHide(camPos, o.x, o.y, o.z, o.q[0], o.q[1], o.q[2], o.q[3], K.half[0], K.half[1], K.half[2], lensMax)) continue
-    objMesh[o.k].setMatrixAt(objCounts[o.k]++, T[0].compose(T[1].set(o.x, o.y, o.z), T[2].set(...o.q), T[3]))
+    const om = objMesh[o.k], oh = om.geometry.attributes.realHeld, hb = o.heldBy ?? NET.objHeld.get(o.id), hm = hb === undefined ? null : avatars.get(hb)?.mesh
+    const hv = hb === undefined ? 0 : hm ? 1 - faustHeroState(hm).k : 1
+    if (oh && oh.array[objCounts[o.k]] !== hv) { oh.array[objCounts[o.k]] = hv; oh.needsUpdate = true }
+    om.setMatrixAt(objCounts[o.k]++, T[0].compose(T[1].set(o.x, o.y, o.z), T[2].set(...o.q), T[3]))
   } catch (e) { drawFault('object ' + o.k, e) } }
   drawSafe('limbs', () => { limbViewsEnd(objLimbSeen); coverMarks(list) })
   objMesh.forEach((m, k) => {
