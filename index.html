@@ -1793,7 +1793,7 @@ function rageArms(bones, fwd, up, right, t, keep, fp, jab, grab) {
       .addScaledVector(up, (K.breath * Math.sin(ph * 3.6 + sgn) + K.shake * Math.sin(ph * 47 + sgn * 1.7)) * L)
       .addScaledVector(right, (K.shake * Math.sin(ph * 39 + sgn * 0.6) - sgn * K.jab * 0.3 * lunge) * L)
     pole.copy(p0).addScaledVector(right, sgn * (fp ? 0.35 : 0.7)).addScaledVector(up, fp ? -0.75 : -0.55).addScaledVector(fwd, fp ? 0.25 : -0.15)
-    solveTwoBoneIK(upB, loB, hd, goal, pole)
+    limbReach(upB, loB, hd, goal, pole, 1, 1)
     hd.getWorldPosition(p2); mid.getWorldPosition(p1)
     if (grab) want.copy(fwd).addScaledVector(right, -sgn * 0.3).addScaledVector(up, 0.15)
     else want.copy(dir).addScaledVector(up, K.wrist).addScaledVector(right, -sgn * 0.12)
@@ -1803,6 +1803,7 @@ function rageArms(bones, fwd, up, right, t, keep, fp, jab, grab) {
     side.subVectors(p0, goal); side.addScaledVector(fd, -side.dot(fd))
     want.copy(up).addScaledVector(right, -sgn * (grab ? 0.1 : 0.35)); want.addScaledVector(fd, -want.dot(fd))
     if (side.lengthSq() > 1e-8 && want.lengthSq() > 1e-8) rigReachAim(hd, side, want)
+    wristLimit(hd)
     th.getWorldPosition(p0); pk.getWorldPosition(goal)
     sq.subVectors(p0, goal).normalize()
     pn.crossVectors(sq, fd).multiplyScalar(sgn); pn.addScaledVector(fd, -pn.dot(fd)).normalize()
@@ -3394,6 +3395,18 @@ function rigReachAim(b, u, v) {
   reachQ[2].copy(reachQ[0]).invert().multiply(reachQ[1]).multiply(reachQ[0]).multiply(b.quaternion)
   b.quaternion.copy(reachQ[2])
 }
+const WRIST = { bend: 1.05, twist: 1.4 }, wristQ = [new THREE.Quaternion(), new THREE.Quaternion(), new THREE.Quaternion()], wristY = new THREE.Vector3(0, 1, 0)
+function wristLimit(b) {
+  // split the hand's turn against the forearm into twist about its own axis (y) and the bend that is left, and keep each in a wrist's range
+  const q = b.quaternion, [tw, sw, tmp] = wristQ
+  tw.set(0, q.y, 0, q.w); if (tw.lengthSq() < 1e-12) tw.set(0, 0, 0, 1); tw.normalize()
+  sw.copy(q).multiply(tmp.copy(tw).invert())
+  if (sw.w < 0) sw.set(-sw.x, -sw.y, -sw.z, -sw.w)
+  const bend = 2 * Math.acos(Math.min(1, sw.w)), twist = Math.atan2(Math.sin(2 * Math.atan2(tw.y, tw.w)), Math.cos(2 * Math.atan2(tw.y, tw.w)))
+  if (bend <= WRIST.bend && Math.abs(twist) <= WRIST.twist) return
+  if (bend > WRIST.bend) sw.copy(tmp.identity().slerp(sw, WRIST.bend / bend))
+  q.copy(sw).multiply(tw.setFromAxisAngle(wristY, clamp(twist, -WRIST.twist, WRIST.twist)))
+}
 function rigBoxStep(a, R, dt, fwd, keep) {
   let S = R.boxStep
   const on = R.name === R.M.clips.idle, m = a.mesh.position
@@ -3634,7 +3647,7 @@ function rigHelmPose(a, R, down, dt) {
     reach(s)
     upB.getWorldPosition(p0)
     pole.copy(p0).addScaledVector(right, sg * 0.6).addScaledVector(up, -0.7).addScaledVector(fwd, -0.15)
-    solveTwoBoneIK(upB, loB, hd, goal, pole)
+    limbReach(upB, loB, hd, goal, pole, 1, 1)
     a.mesh.updateMatrixWorld(true)
     hd.getWorldPosition(p2); mid.getWorldPosition(p1)
     rigReachAim(hd, fd.subVectors(p1, p2), sq.copy(rad))
@@ -3643,7 +3656,8 @@ function rigHelmPose(a, R, down, dt) {
     fd.subVectors(p1, p2).normalize()
     side.subVectors(p0, goal); side.addScaledVector(fd, -side.dot(fd))
     rim(sg, null, sq); sq.addScaledVector(fd, -sq.dot(fd))
-    if (side.lengthSq() > 1e-8 && sq.lengthSq() > 1e-8) { rigReachAim(hd, side, sq); hd.updateMatrixWorld(true) }
+    if (side.lengthSq() > 1e-8 && sq.lengthSq() > 1e-8) rigReachAim(hd, side, sq)
+    wristLimit(hd); hd.updateMatrixWorld(true)
     th.getWorldPosition(p0); pk.getWorldPosition(goal)
     sq.subVectors(p0, goal).normalize()
     pn.crossVectors(sq, fd).multiplyScalar(sg); pn.addScaledVector(fd, -pn.dot(fd)).normalize()
@@ -3691,7 +3705,7 @@ function rigReach(a, R, t) {
   up.getWorldPosition(reachP[0]); lo.getWorldPosition(ikPole); en.getWorldPosition(reachP[2])
   if (reachP[0].distanceTo(reachG) > (reachP[0].distanceTo(ikPole) + ikPole.distanceTo(reachP[2])) * REACH.slack) return
   R.reachSave = [[up, up.quaternion.clone()], [lo, lo.quaternion.clone()]]
-  solveTwoBoneIK(up, lo, en, reachG, ikPole)
+  limbReach(up, lo, en, reachG, ikPole, 1, 1)
   for (const [b, q] of R.reachSave) { reachQ[0].copy(b.quaternion); b.quaternion.copy(q).slerp(reachQ[0], w) }
   a.mesh.updateMatrixWorld(true)
 }
@@ -46828,7 +46842,7 @@ function seatPose(a, R) {
     const upper = R.bones.get(n0), lower = R.bones.get(n1), end = R.bones.get(n2)
     if (!upper || !lower || !end) return
     m.localToWorld(t.copy(goal)); m.localToWorld(pole.copy(bend))
-    solveTwoBoneIK(upper, lower, end, t, pole)
+    limbReach(upper, lower, end, t, pole, 1, 1)
   }
   const toY = y => y - K.y, toZ = z => z - K.z, X = y => seatLin(C.x, y + K.y), front = y => toZ(seatLin(C.front, y + K.y))
   at('upperarm_l', A); at('upperarm_r', B)
@@ -61296,7 +61310,9 @@ function armBounds(at) {
 const armHV = Array.from({ length: 6 }, () => new THREE.Vector3()), armHQ = new THREE.Quaternion()
 function armReach(R, n0, n1, n2, goal, pole, w) {
   const upper = R.bones.get(n0), lower = R.bones.get(n1), end = R.bones.get(n2)
-  if (!upper || !lower || !end) return
+  if (upper && lower && end) limbReach(upper, lower, end, goal, pole, w, ARM_CARRY.bend)
+}
+function limbReach(upper, lower, end, goal, pole, w, reach) {
   const [p0, p1, p2, , dir, , from, to] = armV, [parentQ, delta, tmpQ, wasU, wasL] = armQ, [ax, a, b, bp, c, e] = armHV
   wasU.copy(upper.quaternion); wasL.copy(lower.quaternion)
   const rotate = (bn, u, v) => {
@@ -61308,7 +61324,7 @@ function armReach(R, n0, n1, n2, goal, pole, w) {
   upper.getWorldPosition(p0); lower.getWorldPosition(p1); end.getWorldPosition(p2)
   const u = p0.distanceTo(p1), f = p1.distanceTo(p2)
   dir.subVectors(goal, p0)
-  const d = clamp(dir.length(), Math.abs(u - f) + 0.001, (u + f) * ARM_CARRY.bend); dir.normalize()
+  const d = clamp(dir.length(), Math.abs(u - f) + 0.001, Math.min((u + f) * reach, u + f - 0.002)); dir.normalize()
   // the elbow (or knee) turns only about its hinge, the upper bone's local x, and only forward; a clip's sideways bend is swung into that plane first
   upper.getWorldQuaternion(armHQ); ax.set(1, 0, 0).applyQuaternion(armHQ).normalize()
   a.subVectors(p1, p0); b.subVectors(p2, p1)
