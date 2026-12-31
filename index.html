@@ -6284,6 +6284,14 @@ function woundOp({ key, src, mask, list, steel, level }, env, st) {
   const w = carWoundCore(s, mask, list, steel)
   return { reply: { key, w }, transfer: w ? [w.P.buffer, w.N.buffer, w.I.buffer, ...w.X ? [w.X.buffer] : []] : [] }
 }
+function bvhOp({ pos, idx, groups }, { THREE: T, BVH }) {
+  const g = new T.BufferGeometry()
+  g.setAttribute('position', new T.BufferAttribute(pos, 3))
+  if (idx) g.setIndex(new T.BufferAttribute(idx, 1))
+  for (const r of groups) g.addGroup(r.start, r.count, r.materialIndex)
+  const s = BVH.MeshBVH.serialize(new BVH.MeshBVH(g, { indirect: true, setBoundingBox: false, verbose: false }), { cloneBuffers: false })
+  return { reply: { roots: s.roots, ind: s.indirectBuffer }, transfer: [...s.roots, s.indirectBuffer.buffer] }
+}
 
 // === Vehicle doors & procedural prop models (PROP_MODELS) ===
 const VEHICLE_DOORS = { Car: 2, Van: 1, Truck: 1, 'Sports car': 1 }
@@ -29880,7 +29888,7 @@ const GEO_LIBS = [
   { name: 'bgu', url: 'https://cdn.jsdelivr.net/npm/three@0.171.0/examples/jsm/utils/BufferGeometryUtils.js',
     sri: 'sha384-wOjwauvHlJO7K6APr7FmMGH2nupQa3Ndzas9bJZhsAMOK055efJud8ns4aYmASKv', expose: "BGU" },
   { name: 'bvh', url: 'https://cdn.jsdelivr.net/npm/three-mesh-bvh@0.9.15/build/index.module.js',
-    sri: 'sha384-vP2AiS9jTzRD99Z0JuCyWJyptyXAFp1bgVjcG8EQvbtjuL9ffchA3/vNWSzwfCu4' },
+    sri: 'sha384-vP2AiS9jTzRD99Z0JuCyWJyptyXAFp1bgVjcG8EQvbtjuL9ffchA3/vNWSzwfCu4', expose: "BVH" },
   { name: 'csg', url: 'https://cdn.jsdelivr.net/npm/three-bvh-csg@0.0.17/build/index.module.js',
     sri: 'sha384-OkHTirRLpCJo2OYNVLTMwDoqLHIU3PDn6yqlrlD4aEg/Z7C3X3vIpbZAtuvJr7aG', swaps: [["from 'three-mesh-bvh'", 'bvh']], expose: "CSG" },
 ]
@@ -30028,8 +30036,8 @@ function geoAsk(op, fields, transfer, done) {
 }
 function geoLevelChanged() { geoLevel++; geoWait.clear(); geoReady.length = 0 }
 const geoSource = () => ['const genRng = ' + genRng, geoLoad, craterCutter, craterOp, decalOp,
-  'const CAR_DMG = ' + JSON.stringify(CAR_DMG), 'const CAR_DOOR_BITS = ' + JSON.stringify(CAR_DOOR_BITS), 'const carRec = ' + carRec, carTriInfo, carTriDist, carBlowFrame, carNoise, carWoundCore, woundOp].join('\n') +
-  '\n(' + geoWorkerMain + ')({ decal: decalOp, crater: craterOp, wound: woundOp })'
+  'const CAR_DMG = ' + JSON.stringify(CAR_DMG), 'const CAR_DOOR_BITS = ' + JSON.stringify(CAR_DOOR_BITS), 'const carRec = ' + carRec, carTriInfo, carTriDist, carBlowFrame, carNoise, carWoundCore, woundOp, bvhOp].join('\n') +
+  '\n(' + geoWorkerMain + ')({ decal: decalOp, crater: craterOp, wound: woundOp, bvh: bvhOp })'
 let geoHere = null
 
 function geoEnsure(done) {
@@ -50185,6 +50193,7 @@ function goreVehStamp(v, t) {
   if (!g?.visible || !g.parent) { goreSt.n.vehHullPath = (goreSt.n.vehHullPath | 0) + 1; return goreVehHull(v, o, R, t, A) }
   const key = goreTopKey(g, o), T = key && goreTopOf(g, key)
   if (!T) return (v.wait = (v.wait | 0) + 1) < 600 ? -1 : goreMiss('Wait')
+  if (!goreBvhReady(g) && (v.wait = (v.wait | 0) + 1) < 600) return -1
   goreRc ||= new THREE.Raycaster()
   g.updateWorldMatrix(true, true)
   let hit = null, sx = 1, pt = null, nn = null, d = null, r = 0
@@ -50194,7 +50203,7 @@ function goreVehStamp(v, t) {
     goreS2.set(A[3], A[4] + dy, A[5]).sub(goreP)
     const L = goreS2.length(); if (L < 1e-3 || L > 11) return goreMiss('Far')
     goreRc.set(goreP, goreS2.divideScalar(L)); goreRc.far = L + 3
-    hit = goreRc.intersectObject(g, true).find(h => goreSeen(h.object, g) && !goreWheel(h.object))
+    hit = goreVehCast(g).find(h => goreSeen(h.object, g) && !goreWheel(h.object))
     if (!hit?.face) { if (A.side) continue; return goreMiss('NoHit') }
     if (fwS && goreOnWheel(hit.point, o, fwS, AXS)) { goreMiss('Wheel'); if (A.side) continue; return }
     const n = goreV1.copy(hit.face.normal).transformDirection(hit.object.matrixWorld)
@@ -50220,6 +50229,40 @@ function goreVehStamp(v, t) {
 }
 const GORE_GRID = [-1, -0.5, 0, 0.5, 1].flatMap(a => [-1, -0.5, 0, 0.5, 1].map(c => [a, c]))
 const goreTop = new Map()
+let goreBvhLib = null
+const goreBvhState = new WeakMap()
+function goreBvhReady(g) {
+  if (goreBvhLib === false || geoFail) return true
+  const need = [], now = performance.now()
+  g.traverse(m => { if (m.isMesh && !m.isSkinnedMesh && !m.isInstancedMesh && !m.geometry.boundsTree && goreBvhState.get(m.geometry) !== 'no' && !need.includes(m.geometry)) need.push(m.geometry) })
+  if (!need.length) return true
+  goreBvhLib ||= (self.THREE = THREE, geoLoad(GEO_LIBS.filter(L => L.name === 'bvh'))).then(e => { goreBvhLib = e.BVH || false }, e => { goreBvhLib = false; reportError('gore', 'bvhLib', e, 'warn') })
+  if (!goreBvhLib?.MeshBVH || !geoEnsure()) return goreBvhLib === false
+  const todo = need.filter(x => { const s = goreBvhState.get(x); return s === undefined || now - s > 5000 }), B = goreBvhLib
+  if (!todo.length) return false
+  todo.forEach(x => goreBvhState.set(x, now))
+  background.run('gore bvh ' + todo.map(x => x.id).join(','), function* () {
+    for (const x of todo) {
+      if (x.boundsTree || goreBvhState.get(x) === 'no') continue
+      const p = x.attributes.position
+      if (!p || Object.keys(x.morphAttributes).length || x.drawRange.start !== 0 || x.drawRange.count !== Infinity) { goreBvhState.set(x, 'no'); continue }
+      const pos = new Float32Array(p.count * 3), idx = x.index ? x.index.array.slice(0, x.index.count) : null
+      for (let i = 0; i < p.count; i++) { pos[i * 3] = p.getX(i); pos[i * 3 + 1] = p.getY(i); pos[i * 3 + 2] = p.getZ(i) }
+      const sent = geoAsk('bvh', { pos, idx, groups: x.groups.map(r => ({ ...r })) }, idx ? [pos.buffer, idx.buffer] : [pos.buffer], d => {
+        try { if (d.roots && !x.boundsTree) x.boundsTree = B.MeshBVH.deserialize({ version: 1, roots: d.roots, index: null, indirectBuffer: d.ind }, x, { setIndex: false }) } catch (e) { reportError('gore', 'bvhTake', e, 'warn') }
+        if (!x.boundsTree) goreBvhState.set(x, 'no')
+      })
+      if (!sent) goreBvhState.delete(x)
+      yield
+    }
+  }, { priority: 2.5 }).catch(e => { goreFaults++; reportError('gore', 'bvhJob', e) })
+  return false
+}
+function goreVehCast(g) {
+  const R = goreBvhLib?.acceleratedRaycast, sw = []
+  if (R) g.traverse(m => { if (m.isMesh && !m.isSkinnedMesh && !m.isInstancedMesh && m.geometry.boundsTree && !Object.hasOwn(m, 'raycast')) { m.raycast = R; sw.push(m) } })
+  try { return goreRc.intersectObject(g, true) } finally { for (const m of sw) delete m.raycast }
+}
 function goreTopOf(g, key) {
   const T = goreTop.get(key)
   if (T) return T.cells ? T : null
@@ -50334,6 +50377,7 @@ function goreTopScan() {
     if (!g?.visible || !g.parent) continue
     const key = goreTopKey(g, o)
     if (key && !goreTop.has(key)) { goreTopOf(g, key); return }
+    if (key && !goreBvhReady(g)) return
   }
 }
 function goreSeen(m, g) {
