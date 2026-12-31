@@ -5285,7 +5285,7 @@ const PARTICLES = {
   needle: { leaf: true, needle: true, n: 7, life: [2.4, 3.4], speed: [3, 7], size: [0.03, 0.05], cone: 1.4, fall: 3, grow: 0.85, cell: 0, spin: 7, float: 1.9, fade: 0.45, real: 0.3 },
   woodchip: { hard: true, n: 6, life: [0.45, 0.9], speed: [3, 7], size: [0.03, 0.06], cone: 1.3, fall: 14, grow: 0.6, cell: 0, stretch: 0.7 },
   dust: { round: true, ground: true, n: 6, life: [0.45, 0.85], speed: [0.6, 1.8], size: [0.22, 0.36], cone: 1.2, fall: -0.4, grow: 2.6, cell: 0, color: 0xc9c0ae },
-  stepdust: { round: true, ground: true, n: 5, life: [0.35, 0.6], speed: [0.3, 0.9], size: [0.16, 0.26], cone: 1.0, fall: 0.6, grow: 2.6, cell: 0, color: 0xa8a59c, alpha: 0.4 },
+  stepdust: { round: true, ground: true, n: 5, life: [0.35, 0.6], speed: [0.26, 0.74], size: [0.24, 0.33], cone: 1.12, fall: 0.6, grow: 1.85, color: 0x9e9a91, alpha: 0.7 },
   blood: { n: 18, life: [0.4, 0.95], speed: [2.4, 8.5], size: [0.04, 0.12], cone: 0.45, fall: 16, grow: 0.5, cell: 0, stretch: 0.08 },
   bloodfine: { n: 14, life: [0.25, 0.6], speed: [3, 9], size: [0.03, 0.06], cone: 0.9, fall: 14, grow: 0.4, cell: 0, stretch: 0.05 },
   gib: { n: 12, life: [0.5, 1.1], speed: [3, 9], size: [0.07, 0.16], cone: 0.9, fall: 15, grow: 0.7, cell: 0 },
@@ -40170,7 +40170,7 @@ const inkOne = [null], INK_CLOUD = INK_SKY.cloud.map(h => new THREE.Color(h).r.t
   inkVec3 = h => { const c = new THREE.Color(h); return 'vec3(' + [c.r, c.g, c.b].map(x => x.toFixed(4)).join(', ') + ')' }
 function inkPrepareSpecial(m) {
   inkPatched.add(m)
-  const previous = m.onBeforeCompile, cache = m.customProgramCacheKey(), particle = !!m.isShaderMaterial && typeof m.fragmentShader === 'string' && m.fragmentShader.includes('#include <tile_fragment>') && m.fragmentShader.includes('#include <soft_fragment>'), additive = m.blending === THREE.AdditiveBlending
+  const previous = m.onBeforeCompile, cache = m.customProgramCacheKey(), particle = !!m.isShaderMaterial && typeof m.fragmentShader === 'string' && m.fragmentShader.includes('#include <tile_fragment>') && m.fragmentShader.includes('#include <soft_fragment>') && !m.uniforms?.map?.value?.userData?.softDust, additive = m.blending === THREE.AdditiveBlending
   m.onBeforeCompile = function(shader, r) {
     previous.call(this, shader, r)
     if (shader.fragmentShader.includes('inkNormalOutput')) return
@@ -51083,6 +51083,22 @@ function frontOf(m, a) {
   if (camera) m.quaternion.copy(camera.quaternion)
 }
 let glowMap = null, glowPlane = null, glowBasis = null
+let stepDustMap
+function stepDustTex() {
+  if (stepDustMap) return stepDustMap
+  const N = 64, d = new Uint8Array(4 * N * N)
+  const lobe = (x, y) => Math.max(0, 1 - x * x - y * y) ** 3
+  for (let j = 0; j < N; j++) for (let i = 0; i < N; i++) {
+    const x = (i + 0.5) / N * 2 - 1, y = (j + 0.5) / N * 2 - 1
+    const a = 0.61 * lobe(x / 0.94, (y + 0.09) / 0.59) + 0.32 * lobe((x + 0.21) / 0.55, (y - 0.12) / 0.73)
+      + 0.23 * lobe((x - 0.36) / 0.56, (y - 0.04) / 0.48) + 0.14 * lobe((x + 0.56) / 0.41, (y + 0.19) / 0.33)
+    d.set([255, 255, 255, Math.round(255 * a)], 4 * (j * N + i))
+  }
+  const t = stepDustMap = new THREE.DataTexture(d, N, N)
+  t.userData.softDust = true
+  t.magFilter = t.minFilter = THREE.LinearFilter; t.needsUpdate = true
+  return t
+}
 let puffMap = null
 function puffTex() {
   if (puffMap) return puffMap
@@ -51192,13 +51208,17 @@ function beamStyle(S, kind, o, x, y, z, w, k, hex, fade, t, s) {
     fxGlow(px(d, 0, 0), py(d, 0, 0), pz(d, 0, 0), 0.6 * k, 0xffffff, fade)
   }
 }
+const stepDustWet = new THREE.Color(0x92969a)
 const PARTICLE_MAX = 2048, PARTICLE_GROUND_DUST = { plain: 0.45, realistic: 0.3 }
 function burst(kind, x, y, z, dx, dy, dz, hex, scale = 1) {
   if (!fxQ || fxQ.kinds[kind].sys.particleNum >= PARTICLE_MAX) return
   const P = fxQ.kinds[kind], row = PARTICLES[kind], c = fxQ.c.setHex(row.color ?? hex).lerp(fxQ.w, row.hot || 0)
+  const step = kind === 'stepdust', damp = step ? Math.min(1, Math.max(weather.rain, weather.wet)) : 0
+  if (step && activeLook === 'ink') c.setHex(0x747474)
+  else if (damp) c.lerp(stepDustWet, damp)
   if (!row.add && activeLook === 'realistic') { const hi = Math.max(c.r, c.g, c.b), lo = Math.min(c.r, c.g, c.b); c.multiplyScalar(REAL_SKY.dust + (1 - REAL_SKY.dust) * THREE.MathUtils.smoothstep((hi - lo) / Math.max(hi, 1e-3), 0.35, 0.6)) }
   if (!row.add && activeLook === 'ink' && !(c.r - Math.max(c.g, c.b) > 0.03 && c.g / Math.max(c.r, 1e-4) < 0.42 && (c.g - c.b) / Math.max(c.r, 1e-4) < 0.05)) { const l = 0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b; c.setRGB(l, l, l) }
-  P.color.color.set(c.r, c.g, c.b, (row.alpha ?? 1) * (row.ground && PARTICLE_GROUND_DUST[activeLook] || 1))
+  P.color.color.set(c.r, c.g, c.b, (row.alpha ?? 1) * (1 - 0.22 * damp) * (step && activeLook === 'ink' ? 0.48 : row.ground && PARTICLE_GROUND_DUST[activeLook] || 1))
   if (row.real && activeLook === 'realistic') { const v = P.color.color; v.x *= row.real; v.y *= row.real; v.z *= row.real }
   glowAxis.set(dx, dy, dz).normalize()
   fxQ.q.setFromUnitVectors(fxQ.z, glowAxis)
@@ -51213,7 +51233,7 @@ function particlesOf(Q) {
     const sys = new Q.ParticleSystem({ duration: 1, looping: true, worldSpace: true, emissionOverTime: new Q.ConstantValue(0),
       startLife: new Q.IntervalValue(...P.life), startSpeed: new Q.IntervalValue(...P.speed), startSize: new Q.IntervalValue(...P.size), startColor: color,
       shape: new Q.ConeEmitter({ radius: 0.02, angle: P.cone, thickness: 1 }),
-      material: new THREE.MeshBasicMaterial({ map: P.hard ? solidTex() : P.leaf ? leafTex(P.needle) : P.round ? puffTex() : glowTex(), transparent: true, depthWrite: false, toneMapped: false,
+      material: new THREE.MeshBasicMaterial({ map: P.hard ? solidTex() : P.leaf ? leafTex(P.needle) : kind === 'stepdust' ? stepDustTex() : P.round ? puffTex() : glowTex(), transparent: true, depthWrite: false, toneMapped: false,
         blending: P.add ? THREE.AdditiveBlending : THREE.NormalBlending }),
       renderMode: P.stretch ? Q.RenderMode.StretchedBillBoard : Q.RenderMode.BillBoard, speedFactor: P.stretch,
       uTileCount: P.round || P.hard || P.leaf ? 1 : 2, vTileCount: P.round || P.hard || P.leaf ? 1 : 2, startTileIndex: new Q.ConstantValue(P.round || P.hard || P.leaf ? 0 : 2 - (P.cell & 2) + (P.cell & 1)),
