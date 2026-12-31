@@ -56706,6 +56706,67 @@ const probeApi = Object.freeze({
     return out
   },
 })
+const PILOT = { v: 1, graph: null }
+const pilotR = v => Math.round(v * 100) / 100
+function pilotWith(f) {
+  if (!LV.faust || !faustState || !LV.grow) return null
+  const sig = faustState.seed + '/' + faustState.S
+  if (PILOT.graph?.sig !== sig) PILOT.graph = { sig, cells: new Set(), occlusion: new Map(), queue: [], warm: '', nodes: new Map(), edges: [], cars: new Map(), locks: new Map() }
+  const keep = trafficState
+  trafficState = PILOT.graph
+  try { return f(PILOT.graph) } finally { trafficState = keep }
+}
+const pilotLane = e => ({ a: [pilotR(e.from.x + e.ox), pilotR(e.from.z + e.oz)], b: [pilotR(e.to.x + e.ox), pilotR(e.to.z + e.oz)], dir: [pilotR(e.dx), pilotR(e.dz)],
+  len: pilotR(e.length), width: e.width ?? null, kind: e.kind })
+function pilotVel(o) {
+  if (o.body?.getLinearVelocity) { const v = o.body.getLinearVelocity(); return [pilotR(v.x()), pilotR(v.z())] }
+  const w = objVel?.get(o.id); if (w) return [pilotR(w[7]), pilotR(w[9])]
+  const tr = NET.objTracks.get(o.id), b = tr?.[tr.length - 1], a = tr?.[tr.length - 2]
+  return a && b && b.t > a.t ? [pilotR((b.p[1] - a.p[1]) * 1000 / (b.t - a.t)), pilotR((b.p[3] - a.p[3]) * 1000 / (b.t - a.t))] : [0, 0]
+}
+function pilotCar(o) {
+  const V = o.V || vehicleOf(o.K), f = o.q ? rotq(o.q, [0, 0, -1]) : null, v = pilotVel(o)
+  return { id: o.id, name: V?.name ?? o.K?.name ?? '', x: pilotR(o.x), y: pilotR(o.y), z: pilotR(o.z), fwd: f ? [pilotR(f[0]), pilotR(f[2])] : null, v, speed: pilotR(Math.hypot(v[0], v[1])),
+    riders: Array.isArray(o.riders) ? o.riders.filter(r => r !== undefined).length : [...NET.objSeats].filter(([k]) => k >> 3 === o.id).length }
+}
+const pilotApi = Object.freeze({
+  v: PILOT.v,
+  self() {
+    const c = VIEW.self(); if (!c) return null
+    const st = seatOf(c), sid = st ? st[0].id : Array.isArray(c.ride) ? c.ride[0] : undefined, seat = st ? st[1] : Array.isArray(c.ride) ? c.ride[1] : undefined
+    const o = sid === undefined ? null : VIEW.objectById(sid) || VIEW.objects().find(q => q.id === sid) || null
+    return { mode: VIEW.mode(), id: c === NET.predicted ? NET.myId : c.id, x: pilotR(c.x), y: pilotR(c.y), z: pilotR(c.z), yaw: pilotR(c.yaw ?? 0), v: [pilotR(c.vx || 0), pilotR(c.vz || 0)], speed: pilotR(Math.hypot(c.vx || 0, c.vz || 0)),
+      hp: Math.round(c.hp ?? 0), dead: c.dead > 0, seat: sid === undefined ? null : [sid, seat ?? 0], car: o ? pilotCar(o) : null }
+  },
+  graph(x, z, r = 150) {
+    hookCheck([x, z, r].every(Number.isFinite) && r > 0 && r <= 400, 'graph(x, z, r <= 400) needs numbers')
+    return pilotWith(T => {
+      mcNearRoads(x, z, r)
+      const nodes = new Map(), edges = []
+      for (const e of T.edges) {
+        const t = clamp((x - e.from.x) * e.dx + (z - e.from.z) * e.dz, 0, e.length)
+        if (Math.hypot(x - e.from.x - e.ox - e.dx * t, z - e.from.z - e.oz - e.dz * t) > r) continue
+        for (const n of [e.from, e.to]) if (!nodes.has(n.key)) nodes.set(n.key, { key: n.key, x: pilotR(n.x), z: pilotR(n.z), light: !!trafficSignalled(n) })
+        edges.push({ from: e.from.key, to: e.to.key, ...pilotLane(e) })
+      }
+      return { v: PILOT.v, nodes: [...nodes.values()], edges }
+    }) ?? { v: PILOT.v, nodes: [], edges: [] }
+  },
+  near(x, z, r = 60) {
+    hookCheck([x, z, r].every(Number.isFinite) && r > 0 && r <= 250, 'near(x, z, r <= 250) needs numbers')
+    const me = VIEW.self(), inR = q => Math.abs(q.x - x) < r && Math.abs(q.z - z) < r && Math.hypot(q.x - x, q.z - z) <= r
+    const cars = VIEW.objects().filter(o => (o.V || vehicleOf(o.K)) && inR(o)).map(pilotCar)
+    const people = VIEW.actors().filter(c => c && c !== me && inR(c)).map(c => ({ id: c.id, kind: VIEW.isHuman(c) ? 'player' : c.owner !== undefined ? 'ally' : 'enemy', x: pilotR(c.x), z: pilotR(c.z),
+      yaw: pilotR(c.yaw ?? 0), v: [pilotR(c.vx || 0), pilotR(c.vz || 0)], hp: Math.round(c.hp ?? 0), dead: c.dead > 0 }))
+    const peds = GAME.streetLife.around(x, z, r).map(p => ({ id: p.id, kind: p.kind, x: p.x, z: p.z, yaw: p.yaw, mode: p.mode }))
+    return { cars, people, peds }
+  },
+  light(x, z) {
+    hookCheck(Number.isFinite(x) && Number.isFinite(z), 'light(x, z) needs numbers')
+    const jx = Math.round(x / 96) * 96, jz = Math.round(z / 96) * 96
+    return { at: [jx, jz], x: trafficSignal(jx, jz, 'x'), z: trafficSignal(jx, jz, 'z') }
+  },
+})
 Object.defineProperty(globalThis, 'gameHooks', { value: Object.freeze({
   telemetry: INSPECT,
   host: (path, ...args) => NET.simWorker && !isHost ? simAsk('hook', path, args)
@@ -56905,6 +56966,7 @@ Object.defineProperty(globalThis, 'gameHooks', { value: Object.freeze({
   deals(x, z, r = 60) { hookCheck([x, z, r].every(Number.isFinite) && r > 0 && r <= 250, 'deals(x, z, r <= 250) needs numbers'); return dealerReport(x, z, r) },
   heat: Object.assign(function () { const H = GAME.heat?.mine || {}; return { stars: H.stars | 0, pts: isHost ? +(H.pts ?? 0).toFixed(2) : null, state: ['clear', 'wanted', 'searching'][H.state | 0], sixStars: faustSixStars(), units: isHost ? heatUnits(NET.myId) : null, crimes: isHost ? heatLog.map(e => ({ ...e })) : [] } }, {
     reset() { hookCheck(isHost, 'Only the host can use test commands.'); heatReset(); return true } }),
+  pilot: pilotApi,
   streetLife: Object.freeze({
     around(x, z, r = 30, T) {
       hookCheck([x, z, r].every(Number.isFinite) && r > 0 && r <= 250 && (T === undefined || Number.isFinite(T)), 'around(x, z, r <= 250, T?) needs numbers')
