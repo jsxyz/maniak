@@ -30405,6 +30405,7 @@ const loadN = (k, n, m = 0) => TEXT.loading.n[k].replace('{n}', (n | 0).toLocale
 function loadSet(sel, v) { const e = el(sel); if (e && e.textContent !== v) e.textContent = v }
 function loadStart() {
   Object.assign(loadUI, { t0: realNow(), mode: '', at: -1, frac: 0, play: 0, wait: 0, gh: gateHits, calm: 0, end: 0, key: '', log: [] })
+  if (dsState) dsState.nearOk = false
   loadUI.timer = setInterval(loadTick, 60)
   loadTick()
 }
@@ -30434,7 +30435,7 @@ function loadTick() {
   else if (cur === 'blocks') { const b = loadBlocks(); if (b?.[1]) { inner = b[0] / b[1]; count = loadN('blocks', b[0], b[1]) } }
   else if (cur === 'chars' && modelDiag.rigs.size) { const n = [...modelDiag.rigs.values()].filter(v => v !== 'fetching' && v !== 'building').length; inner = n / modelDiag.rigs.size; count = loadN('rigs', n, modelDiag.rigs.size) }
   if (ready) { L.calm = gateHits === L.gh ? L.calm + 1 : 0; L.gh = gateHits; inner = Math.min(1, L.calm) }
-  if (ready && (L.calm >= 1 || t - L.play >= 3000) || !ready && L.wait && t - L.wait > LOAD_WAIT_MS) { inner = 1; L.end = t; INSPECT_SINK?.mark('playable') }
+  if (ready && (L.calm >= 1 || t - L.play >= 3000) && (t - L.play > DESTRUCT.loadHold || dsLoadOk()) || !ready && L.wait && t - L.wait > LOAD_WAIT_MS) { inner = 1; L.end = t; INSPECT_SINK?.mark('playable') }
   let sum = 0, done = 0
   for (let i = 0; i < plan.length; i++) { sum += plan[i][1]; if (i < L.at) done += plan[i][1] }
   L.frac = L.end ? 1 : Math.max(L.frac, (done + plan[Math.max(L.at, 0)][1] * Math.min(inner, 1)) / sum)
@@ -71358,7 +71359,7 @@ GAME.streetLife = {
 }
 
 const DESTRUCT = {
-  repeat: 3, near: 3, refresh: [5000, 20000], fullChars: 6000,
+  repeat: 3, near: 3, refresh: [5000, 20000], fullChars: 6000, applyMs: 3, loadHold: 1500, nearSaidMs: 60000, loadChars: 48000,
   body: 9, blastMax: 24, panicMs: 1500, panicR: 24,
   object: 8, trafficCrash: 13,
   slots: 4096, probes: 8, tableCells: 3,
@@ -72206,12 +72207,32 @@ function dsWireOut() {
   st.stats.wireRecords += (out.length - 2) / 5; st.stats.bytesOut += JSON.stringify(out).length + 6
   return { ds: out }
 }
+function dsNearRead(ci, cj) {
+  const P = dsPersist
+  if (!P.key || P.reading) return false
+  if (!dsTilesOn()) return true
+  const n = DS_SAVE.tileCells, near = DESTRUCT.near, tm = Math.floor((faustState.S - 1) / n)
+  for (let tx = Math.max(0, Math.floor((ci - near) / n)); tx <= Math.min(tm, Math.floor((ci + near) / n)); tx++)
+    for (let tz = Math.max(0, Math.floor((cj - near) / n)); tz <= Math.min(tm, Math.floor((cj + near) / n)); tz++) {
+      const t = P.tiles.get(tx + ' ' + tz)
+      if (!t || t.state !== 'in' && t.state !== 'failed') return false
+    }
+  return true
+}
+function dsNearSaid(gid, T) {
+  const m = dsState.said ||= new Map()
+  if (!m.has(gid)) m.set(gid, T)
+  return T - m.get(gid) < DESTRUCT.nearSaidMs ? ',"dq":1' : ''
+}
 function dsWireFor(gid, room = Infinity) {
   const st = dsState, c = SIM.players.get(gid)
-  if (!st || !isHost || !c || !st.chunks.size) return ''
+  const sp = c ? null : WORLD.spawns?.[0], x = c ? c.x : sp?.[0], z = c ? c.z : sp?.[2]
+  if (!st || !isHost || !faustState || !Number.isFinite(x) || !Number.isFinite(z)) return ''
   let g = st.guests.get(gid)
   if (!g) st.guests.set(gid, g = new Map())
-  const T = tickAt || now(), S = faustState.S, ci = Math.max(0, Math.min(S - 1, Math.floor((c.x + ARENA) / 96))), cj = Math.max(0, Math.min(S - 1, Math.floor((c.z + ARENA) / 96))), near = DESTRUCT.near
+  const T = tickAt || now(), S = faustState.S, ci = Math.max(0, Math.min(S - 1, Math.floor((x + ARENA) / 96))), cj = Math.max(0, Math.min(S - 1, Math.floor((z + ARENA) / 96))), near = DESTRUCT.near
+  const said = () => room >= 16 && dsNearRead(ci, cj) ? dsNearSaid(gid, T) : ''
+  if (!st.chunks.size) return said()
   const due = []
   for (const [chunk, ch] of st.chunks) {
     if (dsTileBusy(chunk)) continue
@@ -72222,15 +72243,16 @@ function dsWireFor(gid, room = Infinity) {
     const want = !h || h.v < ch.v || h.n < DESTRUCT.repeat || h.stage < DESTRUCT.refresh.length && T - ch.changed >= DESTRUCT.refresh[h.stage]
     if (want) due.push([Math.max(Math.abs(dx), Math.abs(dz)), chunk, ch])
   }
-  if (!due.length) return ''
+  if (!due.length) return said()
   due.sort((p, q) => p[0] - q[0])
   const parts = [], head = faustState.seed + ',' + faustState.S + ','
   let size = 0
+  const cap = c ? DESTRUCT.fullChars : DESTRUCT.loadChars
   for (const [, chunk, ch] of due) {
     const row = [chunk, ch.v]
     for (const r of ch.recs.values()) row.push(r.kind, dsCode(r), Number.isFinite(r.t) && T - r.t < 600000 ? Math.max(0, Math.round(T - r.t)) : -1, r.info)
     const text = JSON.stringify(row)
-    if (parts.length && size + text.length > DESTRUCT.fullChars || size + text.length + parts.length + head.length + 8 > room) break
+    if (parts.length && size + text.length > cap || size + text.length + parts.length + head.length + 16 > room) break
     parts.push(text); size += text.length
     let h = g.get(chunk)
     if (!h || h.v < ch.v) g.set(chunk, h = { v: ch.v, n: 1, stage: 0 })
@@ -72239,21 +72261,23 @@ function dsWireFor(gid, room = Infinity) {
   }
   if (!parts.length) return ''
   st.stats.wireSets += parts.length; st.stats.bytesOut += size + head.length + 8
-  return ',"dz":[' + head + parts.join(',') + ']'
+  const all = due.slice(parts.length).every(([, chunk, ch]) => g.get(chunk)?.v >= ch.v)
+  return ',"dz":[' + head + parts.join(',') + ']' + (all ? said() : '')
 }
 let dsHold = []
 function dsWireIn(d) {
   if (isHost || !Number.isFinite(d.t)) return
   const ds = Array.isArray(d.ds) && d.ds.length >= 2 && d.ds.length <= 2 + 5 * 600 ? d.ds : null
   const dz = Array.isArray(d.dz) && d.dz.length >= 2 && d.dz.length <= 2 + 64 ? d.dz : null
-  if (!ds && !dz) return
+  if (!ds && !dz && d.dq !== 1) return
   const city = ds || dz, F = faustState
-  if (!F || !LV.faust || F.seed !== city[0] >>> 0 || F.S !== city[1]) {
-    dsHold.push({ t: d.t, ds, dz, at: now() }); if (dsHold.length > 300) dsHold.shift()
+  if (!F || !LV.faust || city && (F.seed !== city[0] >>> 0 || F.S !== city[1])) {
+    if (city) { dsHold.push({ t: d.t, ds, dz, at: now() }); if (dsHold.length > 300) dsHold.shift() }
     return
   }
   if (!dsCheck()) return
   const st = dsState, ok = v => Number.isFinite(v)
+  if (d.dq === 1) st.nearOk = true
   if (ds) {
     st.stats.bytesIn += JSON.stringify(ds).length
     for (let i = 2; i + 4 < ds.length; i += 5) {
@@ -72298,9 +72322,25 @@ function dsHeld() {
 function dsTakeDue() {
   const st = dsState
   if (!st.due.length) return
-  const T = dsNow(), keep = []
-  for (const r of st.due) if (r.t <= T || T - r.t > DESTRUCT.fresh || !Number.isFinite(r.t)) dsAdd(r); else keep.push(r)
-  st.due = keep
+  const T = dsNow(), keep = [], take = []
+  for (const r of st.due) (r.t <= T || T - r.t > DESTRUCT.fresh || !Number.isFinite(r.t) ? take : keep).push(r)
+  if (!take.length) return
+  const all = !ENV.isPage || document.body.classList.contains('starting'), t0 = performance.now()
+  if (!all && take.length > 1 && camera) {
+    const S = faustState.S, x = camera.position.x + ARENA, z = camera.position.z + ARENA
+    const d = take.map(r => [(Math.floor(r.chunk / S) * 96 + 48 - x) ** 2 + (r.chunk % S * 96 + 48 - z) ** 2, r]).sort((p, q) => p[0] - q[0])
+    for (let i = 0; i < d.length; i++) take[i] = d[i][1]
+  }
+  let i = 0
+  while (i < take.length && (all || !i || performance.now() - t0 < DESTRUCT.applyMs)) dsAdd(take[i++])
+  st.due = i < take.length ? take.slice(i).concat(keep) : keep
+}
+function dsLoadOk() {
+  if (isHost || NET.serving || !LV.faust || !faustState || !dsCheck()) return true
+  if (!dsState.nearOk) return false
+  dsHeld(); dsTakeDue()
+  const T = dsNow()
+  return !dsState.due.some(r => r.t <= T || !Number.isFinite(r.t))
 }
 
 const dsUniforms = { dsRoomQ: { value: 1 }, dsInk: { value: 0 }, dsTable: { value: null }, dsCity: { value: new THREE.Vector4() }, dsHashU: { value: new THREE.Vector4() }, dsInd: { value: Array.from({ length: 22 }, () => new THREE.Vector4()) }, dsGlyphs: { value: null }, dsGlyphOn: { value: 0 } }
@@ -73808,12 +73848,12 @@ function dsTilesTick(now = false) {
   const P = dsPersist, T = performance.now()
   if (!isHost || !dsTilesOn() || P.reading || !dsState || !now && T - P.tickAt < DS_SAVE.tickMs) return
   P.tickAt = T
-  const need = new Set(), r = DS_SAVE.near
-  for (const c of SIM.players.values()) {
-    if (!Number.isFinite(c.x) || !Number.isFinite(c.z)) continue
-    const [a0, b0] = dsTileOfPoint(c.x - r, c.z - r), [a1, b1] = dsTileOfPoint(c.x + r, c.z + r)
+  const need = new Set(), r = DS_SAVE.near, at = [...SIM.players.values()].filter(c => Number.isFinite(c.x) && Number.isFinite(c.z)).map(c => [c.x, c.z])
+  if (!at.length) for (const s of WORLD.spawns || []) if (Number.isFinite(s[0]) && Number.isFinite(s[2])) at.push([s[0], s[2]])
+  for (const [x, z] of at) {
+    const [a0, b0] = dsTileOfPoint(x - r, z - r), [a1, b1] = dsTileOfPoint(x + r, z + r)
     for (let tx = a0; tx <= a1; tx++) for (let tz = b0; tz <= b1; tz++) need.add(tx + ' ' + tz)
-    const tm = Math.floor((faustState.S - 1) / DS_SAVE.tileCells), [qx, qz] = dsTileOfPoint(c.x, c.z)
+    const tm = Math.floor((faustState.S - 1) / DS_SAVE.tileCells), [qx, qz] = dsTileOfPoint(x, z)
     need.add(Math.max(0, Math.min(tm, qx)) + ' ' + Math.max(0, Math.min(tm, qz)))
   }
   for (const k of need) { const [tx, tz] = k.split(' ').map(Number); dsTileAt(tx, tz).neededAt = T }
@@ -75261,7 +75301,7 @@ function dsPropRestore(rec) {
 }
 GAME.lifecycle.onSnapshot(dsWireOut)
 GAME.lifecycle.onTakeItems(d => { try { dsWireIn(d) } catch (e) { console.warn('destruction: wire', e) } })
-GAME.lifecycle.onLeft(id => { dsState?.guests.delete(id) })
+GAME.lifecycle.onLeft(id => { dsState?.guests.delete(id); dsState?.said?.delete(id) })
 GAME.lifecycle.onSessionEnd(() => { dsPersistNow() })
 if (ENV.isPage) {
   addEventListener('pagehide', () => { if (NET.simWorker && !isHost) NET.simWorker.postMessage(['ask', 0, 0, 'flush', []]); else dsPersistNow() })
@@ -86798,6 +86838,7 @@ function stepSim(t) {
     if (LV.grow && (isHost || NET.connected)) growTick()
     if (LV.faust && (isHost || NET.connected)) faustPoseStep(TICK)
     if (isHost && SIM.players.size) { hostTick(TICK); s0 = realNow(); lookStep(SIM.players.get(0), input); simLap('look', s0); ticksRun++; INPUT_SCHEMA.consume(input) }
+    else if (isHost && LV.faust && dsCheck()) { dsPersistStart(); dsTilesTick() }
     else if (NET.connected && NET.predicted && simView()) { NET.predicted.pitch = input.pitch; NET.predicted.yaw = input.yaw; viewSeat(NET.predicted); lookStep(NET.predicted, input) }
     else if (NET.connected && NET.predicted) {
       if (lagNow > 0) { lagNow--; lagSlow += TICK } else if (lagOwed > 0 && lagGive <= 0) { lagOwed--; lagGive = LAG_GIVE_TICKS; lagSlow += TICK }
