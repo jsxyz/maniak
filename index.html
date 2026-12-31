@@ -4168,8 +4168,8 @@ function rigAnimate(a, want, dt, t) {
   const dropWant = hold === 'sit' || airborne || a.swimming ? 0 : boatWellDrop(P.x, P.y, P.z, a.spec.h + a.spec.r)
   R.boatDrop = Math.abs(dropWant - (R.boatDrop || 0)) < 1e-4 ? dropWant : (R.boatDrop || 0) + (dropWant - (R.boatDrop || 0)) * Math.min(1, (dt || 0.016) * 16)
   if (hold === 'sit' && R.bones.get('pelvis')) {
-    a.mesh.updateMatrixWorld(true); R.bones.get('pelvis').getWorldPosition(rigV)
-    R.inst.position.y += a.mesh.position.y - SIT_HIP * (a.spec.h + a.spec.r) + 0.06 * H - rigV.y
+    R.inst.position.y = R.inst.userData.y; a.mesh.updateMatrixWorld(true); a.mesh.worldToLocal(R.bones.get('pelvis').getWorldPosition(rigV))
+    R.inst.position.y += clamp(0.06 * H - SIT_HIP * (a.spec.h + a.spec.r) - rigV.y, -H, H)
     seatPose(a, R)
   } else { R.inst.position.y = R.inst.userData.y - R.boatDrop; a.mesh.updateWorldMatrix(true, false) }
   if (swimReq && a.dying < 0 && !(K[want] && rigClip(M, K[want]))) rigSwimFallback(a, R, want, t, H)
@@ -4198,7 +4198,7 @@ function rigAnimate(a, want, dt, t) {
   goreBones(a, R)
 }
 function rigInert(a, R, t, down) {
-  if (!a.mesh?.visible || a.ropeOn) { R.inLast = R.inert = null; return }
+  if (!a.mesh?.visible || a.ropeOn || a.hold === 'sit') { R.inLast = R.inert = null; return }
   const B = R.inB ||= ['pelvis', 'spine_01', 'spine_02', 'spine_03', 'neck_01', 'Head', 'clavicle_l', 'clavicle_r', 'upperarm_l', 'upperarm_r', 'lowerarm_l', 'lowerarm_r', 'thigh_l', 'thigh_r', 'calf_l', 'calf_r', 'foot_l', 'foot_r'].map(n => R.bones.get(n)).filter(Boolean)
   if (B[0]?.name !== 'pelvis') return
   const P = B[0], dead = a.dying >= 0, o = R.over?.hit ? R.over : null, ov = o ? o.at : 0, p = a.mesh.position
@@ -16730,7 +16730,7 @@ function faustRingsFrame() {
     function* ringApply(part = false) {
     const sets = F.ringSets ||= [{}, {}], set = sets[F.ringShown === 0 ? 1 : 0], other = set === sets[0] ? sets[1] : sets[0]
     const ghost = F.ringGhost ||= Object.assign(new THREE.MeshBasicMaterial(), { visible: false, name: 'faust-ring-ghost' })
-    const real = k => k === 'far' ? F.materials.far : FAUST_FOLIAGE.has(k) ? faustFoliageMaterial(F) : FAUST_SURFACE.kinds[k] ? faustSurfaceMaterial(F, k) : FAUST_GLOWS.has(k) ? faustGlowMaterial(F) : F.materials.stone, CH = 12000
+    const real = k => k === 'far' ? F.materials.far : FAUST_FOLIAGE.has(k) ? faustFoliageMaterial(F) : FAUST_SURFACE.kinds[k] ? faustSurfaceMaterial(F, k) : FAUST_GLOWS.has(k) ? faustGlowMaterial(F) : F.materials.stone, CH = 12000, CH_FAST = 3200
     const sphere = new THREE.Sphere(new THREE.Vector3(cx, 0, cz), reach + 600)
     for (const k of KINDS) {
       const P = pools[k]
@@ -16772,15 +16772,16 @@ function faustRingsFrame() {
           for (let t = 0; t < 30 && !background.uploadSlot(M.array.byteLength + Q.array.byteLength + (LA ? LA.array.byteLength : 0)); t++) yield 'frame'
           yield 'frame'
         }
-      } else for (let a = 0; a < P.n; a += CH) {
-        const z = Math.min(P.n, a + CH)
+      } else for (let a = 0, ch = CH; a < P.n; a += ch) {
+        ch = background.fastCam ? CH_FAST : CH
+        const z = Math.min(P.n, a + ch)
         M.array.set(P.m.subarray(a * 16, z * 16), a * 16); Q.array.set(P.c.subarray(a * 3, z * 3), a * 3)
         M.addUpdateRange(a * 16, (z - a) * 16); Q.addUpdateRange(a * 3, (z - a) * 3); M.needsUpdate = true; Q.needsUpdate = true
         if (LA) { LA.array.set(P.l.subarray(a, z), a); LA.addUpdateRange(a, z - a); LA.needsUpdate = true }
         for (let t = 0; t < (canBgWarm ? 180 : 30) && ((canBgWarm && !background.gate.open) || !background.uploadSlot((z - a) * 80)); t++) yield 'frame'
         if (canBgWarm && graphics.state !== 'lost' && !renderer.getContext().isContextLost()) {
           geoWarmScene ||= new THREE.Scene(); geoWarmCam ||= new THREE.PerspectiveCamera(); geoWarmTarget ||= new THREE.WebGLRenderTarget(1, 1)
-          const up = new THREE.InstancedMesh(mesh.geometry, ghost, P.n); up.instanceMatrix = M; up.instanceColor = Q; up.frustumCulled = false; up.userData.faustRings = k; geoWarmDraw(up)
+          const up = new THREE.InstancedMesh(mesh.geometry, ghost, 0); up.instanceMatrix = M; up.instanceColor = Q; up.count = P.n; up.frustumCulled = false; up.userData.faustRings = k; geoWarmDraw(up)
         }
         yield 'frame'
       }
@@ -25726,7 +25727,7 @@ function* initTexturePaced(texture) {
   for (const c of cap?.calls || []) {
     let src = c.src, bm = null
     if (typeof createImageBitmap === 'function' && !(src instanceof ImageBitmap)) { bm = yield createImageBitmap(src, { premultiplyAlpha: 'none', colorSpaceConversion: 'none' }).catch(() => null); if (bm) src = bm }
-    const cw = src.width, ch = src.height, step = Math.max(1, Math.floor(2097152 / (cw * 4)))
+    const cw = src.width, ch = src.height, step = Math.max(1, Math.floor(Math.min(2097152, background.uploadCapKB * 1024) / (cw * 4)))
     try { for (let y = 0; y < ch; y += step) {
       const rows = Math.min(step, ch - y)
       for (let k = 0; k < 180 && (!background.gate.open || !background.uploadSlot(cw * rows * 4)); k++) yield 'frame'
@@ -30223,6 +30224,11 @@ const background = (() => {
   const leasePost = ms => { try { if (typeof peerChan !== 'undefined' && peerChan) peerChan.postMessage({ k: ms ? 'lease' : 'free', id: PEER.id, ms }) } catch (e) { reportError('perf', 'leasePost', e, 'expected') } }
   let yielding = false, yieldUntil = -Infinity, gpuWaiting = 0, yieldAccMs = 0, yieldAccKB = 0
   const YIELD_BATCH_MS = 1.5, YIELD_BATCH_KB = 256
+  const FAST_CAM_MS = 18, FAST_STARVE = 3, FAST_STARVE_MAX = 6, FAST_SOFT_MS = 15, FAST_TELEPORT = 400
+  let camX = NaN, camZ = NaN, camV = 0, fastStarve = 0, bgPeriod = 11.7, jsAvg = 0
+  const camFast = () => camV >= FAST_CAM_MS && livePlay()
+  const fastBudget = () => fastStarve >= FAST_STARVE_MAX ? Infinity : fastStarve >= FAST_STARVE ? FAST_SOFT_MS : bgPeriod * 0.95
+  const fastEst = j => j.peakMs ?? kindFirst.get(bgKindOf(j)) ?? 0
   const BG_DUTY = 0.05, BUSY_FRAME_MS = 25, BUSY_JS_MS = 11, DUTY_WINDOW_MS = 1000, FRAME_SLICE_MS = 0.7, FRAME_SLICE_URGENT_MS = 2, FRAME_STEP_MS = 2, FRAME_KIND_MS = 16
   const bgKindMax = new Map(), bgKindOf = j => j.kind ??= j.key.split(/[: ]/, 1)[0]
   const bgFrameOk = j => (j.n ? j.maxMs : kindFirst.get(bgKindOf(j))) <= FRAME_STEP_MS && !((bgKindMax.get(bgKindOf(j)) || 0) >= FRAME_KIND_MS)
@@ -30332,7 +30338,9 @@ const background = (() => {
     yielding = yieldGpu
     if (yieldGpu) heldAt = realNow()
     gpuPause = rest || gated || yieldGpu && (realNow() < yieldUntil || gpuWaiting >= (strict ? PEND_YIELD_MAX : SIB_BATCH) || leaseBusy())
-    const fair = !inFrame && !onlyLook && !rush && !hostLoading && !hidden && livePlay() && fairTurn && (lastFr?.js || 0) >= 11
+    const fast = play && !inFrame && !onlyLook && !rush && camFast(), fastLeft = fast && jsAvg < bgPeriod * 0.95 ? fastBudget() - (lastFr?.js || 0) : Infinity
+    let fastHeld = false
+    const fair = !(fastLeft < Infinity) && !inFrame && !onlyLook && !rush && !hostLoading && !hidden && livePlay() && fairTurn && (lastFr?.js || 0) >= 11
     let lookOpen = !inFrame && !rush && !hostLoading && !hidden && livePlay() && !!lookPending
     lookTurned = lookOpen
     if (!fair && !inFrame) fairTurn = true
@@ -30360,12 +30368,13 @@ const background = (() => {
           const j = jobListTmp[ji]
           if (jobs.get(j.key) !== j) continue
           if (!alive(j)) { finish(j, false); continue }
+          if (fast && !j.waiting && realNow() - start + fastEst(j) > fastLeft) { fastHeld = true; continue }
           if (!j.waiting && !deferred.has(j) && !(inFrame && !bgFrameOk(j)) && !(gpuNow(j) && (gpuPause || graphics.state === 'lost' || renderer?.getContext().isContextLost()))) { next = j; break }
         }
         if (!next && lookOpen) { lookOpen = false; next = lookTurn(deferred); lookPick = !!next }
         if (!next) break
         { const nextCap = typeof next.cap === 'function' ? next.cap() : next.cap; if (nextCap > extraCap && !hostLoading && !slow && !away && !inFrame) extraCap = nextCap }
-        const j = next, t = realNow(), progs0 = renderer?.info.programs?.length || 0, w0 = gpuWork(), l0 = gpuOpen.links + gpuOpen.shaders, k0 = gpuOpen.upKB; current = j; j.stepAt = t; j.n = (j.n || 0) + 1
+        const j = next, t = realNow(), progs0 = renderer?.info.programs?.length || 0, w0 = gpuWork(), l0 = gpuOpen.links + gpuOpen.shaders, k0 = gpuOpen.upKB, bk0 = gpuOpen.bgKB || 0; current = j; j.stepAt = t; j.n = (j.n || 0) + 1
         if (fairPick) { stats.fair = (stats.fair || 0) + 1; fairTurn = false }
         j.ranAt = t
         try {
@@ -30395,6 +30404,7 @@ const background = (() => {
         current = null
         if (j.n === 1) { j.kind ??= j.key.split(/[: ]/, 1)[0]; kindFirst.set(j.kind, Math.max(kindFirst.get(j.kind) || 0, stepMs)) }
         if (!(stepMs <= j.maxMs)) j.maxMs = stepMs
+        j.peakMs = Math.max(stepMs, (j.peakMs || 0) * 0.8)
         if (!(stepMs <= bgKindMax.get(bgKindOf(j)))) bgKindMax.set(j.kind, stepMs)
         if (fairPick) { fairMs += stepMs; if (urgent || fairMs >= FAIR_BUDGET_MS || ++fairN >= FAIR_GATE_STEPS) fairOpen = false }
         if (linked > 0 && !soft && !rush) { stats.last = j.key; stats.steps++; open.steps.push((fairPick ? '~' : '') + j.key + (j.phase ? '/' + j.phase : '') + ' ' + Math.round(stepMs) + ' +' + linked + 'p'); break }
@@ -30402,7 +30412,9 @@ const background = (() => {
         if (stepMs >= 50) { stats.long.push(j.key + (j.phase ? '/' + j.phase : '') + ' ' + Math.round(stepMs)); if (stats.long.length > 12) stats.long.shift() }
         stats.last = j.key; stats.maxStepMs = Math.max(stats.maxStepMs, stepMs); stats.steps++; steps++
         if (navigator.scheduling?.isInputPending?.()) break
+        if (fast && (gpuOpen.bgKB || 0) > bk0) { stats.fastOne = (stats.fastOne || 0) + 1; break }
       }
+      if (!inFrame) { if (fast && fastHeld) { fastStarve++; stats.fastHeld = (stats.fastHeld || 0) + 1 } else fastStarve = 0 }
       stats.slices++; stats.maxSliceMs = Math.max(stats.maxSliceMs, realNow() - start)
     } finally { gpuPause = false }
   }
@@ -30438,6 +30450,12 @@ const background = (() => {
     frameEnd(i, draw, phase, q = 0) {
       const t = performance.now()
       const ms = lastFrameT ? Math.round(t - lastFrameT) : 0
+      if (ms > 0) {
+        const c = camera?.position
+        if (c) { const v = Number.isFinite(camX) ? Math.hypot(c.x - camX, c.z - camZ) * 1000 / ms : 0; if (v < FAST_TELEPORT) camV = camV * 0.85 + v * 0.15; camX = c.x; camZ = c.z }
+        { const pf = frameLog.at(-1); if (pf) jsAvg = jsAvg * 0.95 + (pf.js || 0) * 0.05 }
+        bgPeriod = Math.min(16.7, Math.max(6.9, ms < bgPeriod ? bgPeriod * 0.8 + ms * 0.2 : bgPeriod * 0.995 + ms * 0.005))
+      }
       gpuOpen.upKB = Math.round(gpuOpen.upKB)
       if (gpuObjs.size) {
         if (gpuOpen.upKB > 4096 || gpuOpen.uploads > 200 || gpuOpen.upKB > 256 && i - bigAt >= 30 && (bigAt = i)) gpuEvent({ kind: 'bigframe', i, upKB: gpuOpen.upKB, uploads: gpuOpen.uploads, who: [...gpuObjs].sort((x, y) => y[1][1] - x[1][1]).slice(0, 12).map(([o, [n, kb]]) => [gpuLabel(o), n, Math.round(kb)]) })
@@ -30482,7 +30500,7 @@ const background = (() => {
     simAdd(name, ms) { simMap.set(name, (simMap.get(name) || 0) + ms); if (name === 'tick') simTicks++ },
     signaled(i) { fenceOn = true; if (i > signaledFrame) signaledFrame = i },
     get gate() { return { frame: gateFrame, signaled: signaledFrame, open: !fenceOn || signaledFrame >= gateFrame || realNow() - gateAt >= 100 } },
-    uploadSlot(bytes) { if (gpuPause && !paceOff()) return false; const kb = bytes / 1024, cap = uploadCapKB(); if (planKB && planKB + kb > cap && !paceOff()) return false; planKB += kb; return true },
+    uploadSlot(bytes) { if (gpuPause && !paceOff()) return false; if (current && (gpuOpen.bgKB || 0) > 0 && camFast() && !paceOff()) return false; const kb = bytes / 1024, cap = uploadCapKB(); if (planKB && planKB + kb > cap && !paceOff()) return false; planKB += kb; return true },
     gpu(kind, n = 1, what = '') {
       if (kind === 'up') { gpuOpen.upKB += n / 1024; gpuOpen.uploads = (gpuOpen.uploads || 0) + 1; if (current) gpuOpen.bgKB = (gpuOpen.bgKB || 0) + n / 1024; else if (n >= 262144) planKB = Math.min(planKB + n / 1024, 8 * uploadCapKB())
         { const w = gpuView.who; let e = gpuObjs.get(w); if (!e) { e = gpuObjPool[gpuObjN] || (gpuObjPool[gpuObjN] = [0, 0]); gpuObjN++; e[0] = 0; e[1] = 0; gpuObjs.set(w, e) } e[0]++; e[1] += n / 1024 }
@@ -30508,6 +30526,8 @@ const background = (() => {
     mapTime(ms) { open.mapMs = (open.mapMs || 0) + ms },
     get hasStream() { for (const j of jobs.values()) if (j.stream) return true; return false },
     get uploadCapKB() { return uploadCapKB() },
+    get fastCam() { return camFast() },
+    get camSpeed() { return camV },
     get yielding() { return yielding },
     get strict() { return strict },
     lease(d) { if (d.ms > 0) leases.set(d.id, realNow() + Math.min(d.ms, LEASE_MS)); else leases.delete(d.id) },
@@ -39994,7 +40014,7 @@ const slamParts = (f, T) => {
 const WALL_EASE = 0.15, wallTurns = new WeakMap(), wallRolls = new WeakMap(), seatAims = new WeakMap(), eased = (k, on, dt) => Math.min(1, Math.max(0, k + (on ? dt : -dt) / WALL_EASE))
 function drawSeat(m, c, seat, list) {
   seatAims.delete(m)
-  const seated = avatars.get(c.id)
+  const seated = avatars.get(c === NET.predicted ? NET.myId : c.id)
   if (seated) { seated.seat = seat ? seat[1] : -1; seated.helm = airPilots.size && !seat ? airHelmOf(c) : null }
   if (seated && !seat) seated.cabin = null
   const o = seat && (seat[2] && objDrawn.get(seat[2]) || list.find(o => o.id === seat[0])), V = o && vehicleOf(o.K)
