@@ -58784,6 +58784,7 @@ function simRelay(code) {
 function simDrop(keep) {
   const w = NET.simWorker, room = NET.simRoom
   NET.simWorker = null; NET.simRoom = null; NET.simInfo = null; clearInterval(NET.simWatch); NET.simWatch = 0
+  if (w) dsMirrorWrite()
   try { w?.terminate() } catch (e) { reportError('net', 'simDropTerminate', e, 'expected') }
   for (const rc of NET.simRemote.values()) try { rc.close() } catch (e) { reportError('net', 'simDropCloseRemote', e, 'expected') }
   try { if (keep && room && !room.destroyed) { room.removeAllListeners(); NET.simKeep = room } else room?.destroy() } catch (e) { reportError('net', 'simDropDestroyRoom', e, 'expected') }
@@ -58842,6 +58843,7 @@ async function startSimHost() {
       else if (rc?.open) { try { rc.send(m[2]) } catch (x) { reportError('net', 'simRelaySend', x, 'warn') } }
     }
     else if (m[0] === 'tm') { if (NET.simWorker === w) INSPECT_SINK?.pushWorker(m[1]) }
+    else if (m[0] === 'dsm') { if (NET.simWorker === w) dsMirrorKeep(m[1]) }
     else if (m[0] === 'err') { reportError(m[1], m[2], m[5] ? Object.assign(new Error(m[4]), { stack: m[5] }) : m[4], m[3], 'sim-worker') }
     else if (m[0] === 'st') {
       NET.simSeen = now()
@@ -75369,9 +75371,10 @@ function dsNotify() {
   st.buildings.clear()
 }
 
-const DS_SAVE = { v: 1, debounceMs: 5000, db: 'maniak', store: 'worlds', tileCells: 10, near: 500, idleMs: 60000, retryMs: [5000, 60000], tickMs: 1000 }
+const DS_SAVE = { v: 1, debounceMs: 5000, db: 'maniak', store: 'worlds', tileCells: 10, near: 500, idleMs: 60000, retryMs: [5000, 60000], tickMs: 1000, mirrorMs: 100 }
 let dsPersist = { key: '', dirty: false, timer: 0, other: {}, kept: {}, saving: null, loads: 0, saves: 0, last: '', reading: false, cv: 0,
   mode: '', tiles: new Map(), listed: new Set(), manifestDirty: false, tickAt: 0, said: '', lastOthers: null }
+const dsMirror = { docs: null, db: null }
 const dsPlanVersion = () => { const F = faustState; if (!F) return 0; if (dsPlanVersion.city !== F) { dsPlanVersion.city = F; dsPlanVersion.v = faustPlan(F.seed, 0, 0, F.S)?.version | 0 } return dsPlanVersion.v }
 const dsWorldBase = () => faustState ? 'world-' + faustState.seed + '-' + faustState.S : ''
 const dsWorldKey = () => faustState ? dsWorldBase() + '-p' + dsPlanVersion() : ''
@@ -75558,7 +75561,8 @@ async function dsStorePut(key, doc) {
     return !!db && await new Promise(ok => { try { const t = db.transaction(DS_SAVE.store, 'readwrite');
       t.objectStore(DS_SAVE.store).put(doc, key);
       t.oncomplete = () => ok(true);
-      t.onerror = t.onabort = () => ok(false) } catch (e) { reportError('storage', 'idbPutReq', e, 'expected');
+      t.onerror = t.onabort = () => ok(false);
+      t.commit?.() } catch (e) { reportError('storage', 'idbPutReq', e, 'expected');
       ok(false) } })
   } catch (e) { reportError('storage', 'idbPutTx', e, 'expected'); return false }
 }
@@ -75655,6 +75659,7 @@ function dsPersistLater(ms = DS_SAVE.debounceMs) {
   if (!isHost || !dsPersist.key) return
   dsPersist.dirty = true
   clearTimeout(dsPersist.timer); dsPersist.timer = setTimeout(() => dsPersistNow(), ms)
+  dsMirrorLater()
 }
 function dsPersistNow(always = false) {
   const P = dsPersist
@@ -75663,6 +75668,7 @@ function dsPersistNow(always = false) {
   const key = P.key
   if (P.mode === 'whole') return P.saving = dsStorePut(key, dsSaveDoc()).then(ok => { P.saves++; if (!ok) dsPersistLater(DS_SAVE.retryMs[0]); return ok })
   const todo = [...P.tiles.values()].filter(t => t.state === 'in' && t.gen !== t.savedGen && !t.saving)
+  dsMirrorPost()
   return P.saving = (async () => {
     const oks = await Promise.all(todo.map(async t => {
       const gen = t.gen
@@ -75681,8 +75687,39 @@ function dsPersistNow(always = false) {
     P.saves++
     if (!ok) dsPersistSay('a save of the city wasn\'t taken; trying again')
     if (!ok || P.manifestDirty || [...P.tiles.values()].some(t => t.state === 'in' && t.gen !== t.savedGen)) dsPersistLater(ok ? DS_SAVE.debounceMs : DS_SAVE.retryMs[0])
+    dsMirrorPost()
     return ok
   })()
+}
+function dsMirrorLater() {
+  if (ENV.isSimWorker && !dsPersist.mirrorT) dsPersist.mirrorT = setTimeout(dsMirrorPost, Math.max(DS_SAVE.mirrorMs, 20 * (dsPersist.mirrorCost || 0)))
+}
+function dsMirrorPost() {
+  const P = dsPersist, docs = [], t0 = performance.now()
+  clearTimeout(P.mirrorT); P.mirrorT = 0
+  if (!ENV.isSimWorker) return
+  if (isHost && P.key && P.key === dsWorldKey() && !P.reading && dsTilesOn() && !dsServerStore()) {
+    const listed = new Set(P.listed)
+    for (const t of P.tiles.values()) if (t.state === 'in' && t.gen !== t.savedGen) { listed.add(t.tx + ' ' + t.tz); docs.push([dsTileName(P.key, t.tx, t.tz), dsTileDoc(t)]) }
+    if (docs.length || P.manifestDirty) {
+      const man = dsManifestDoc(P.manifestDirty || !P.lastOthers ? dsStateOthers() : P.lastOthers)
+      man.tiles = [...listed].map(k => k.split(' ').map(Number)).sort((a, b) => a[0] - b[0] || a[1] - b[1])
+      docs.push([dsManifestName(P.key), man])
+    }
+    P.mirrorCost = performance.now() - t0
+  }
+  try { postMessage(['dsm', docs]) } catch (e) { reportError('storage', 'mirrorPost', e, 'warn') }
+}
+function dsMirrorKeep(docs) {
+  dsMirror.docs = Array.isArray(docs) && docs.length ? docs : null
+  if (dsMirror.docs && !dsMirror.db) dsIdb().then(db => { dsMirror.db = db })
+}
+function dsMirrorWrite() {
+  const { docs, db } = dsMirror
+  dsMirror.docs = null
+  if (!docs || !db) return
+  try { const t = db.transaction(DS_SAVE.store, 'readwrite'), s = t.objectStore(DS_SAVE.store); for (const [name, doc] of docs) s.put(doc, name); t.commit?.() }
+  catch (e) { dsMirror.db = null; dsMirror.docs = docs; dsIdb().then(db => { dsMirror.db = db }); reportError('storage', 'mirrorWrite', e, 'expected') }
 }
 function dsPersistFlushOld() {
   const P = dsPersist, st = dsState
@@ -77066,8 +77103,9 @@ GAME.lifecycle.onTakeItems(d => { try { dsWireIn(d) } catch (e) { console.warn('
 GAME.lifecycle.onLeft(id => { dsState?.guests.delete(id); dsState?.said?.delete(id) })
 GAME.lifecycle.onSessionEnd(() => { dsPersistNow() })
 if (ENV.isPage) {
-  addEventListener('pagehide', () => { if (NET.simWorker && !isHost) NET.simWorker.postMessage(['ask', 0, 0, 'flush', []]); else dsPersistNow() })
-  document.addEventListener('visibilitychange', () => { if (ENV.hidden()) dsPersistNow() })
+  const dsFlush = () => { if (NET.simWorker && !isHost) { dsMirrorWrite(); NET.simWorker.postMessage(['ask', 0, 0, 'flush', []]) } else dsPersistNow() }
+  addEventListener('pagehide', dsFlush)
+  document.addEventListener('visibilitychange', () => { if (ENV.hidden()) dsFlush() })
 }
 onHostBefore(t => { if (LV.faust) dsBodiesBefore(t.all || []) })
 onHostAfter(t => {
