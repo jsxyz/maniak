@@ -41946,16 +41946,27 @@ function lookNote(pending) {
   pending.told = true
   sysMsg('§7Preparing the ' + LOOKS[pending.name].label + ' look; ' + LOOKS[activeLook].label + ' until it is ready' + (softGL() ? ' (software graphics: this can take a while)' : '') + '…', 'b')
 }
-let lookWatching = false, lookWatchSig = ''
+let lookWatching = false, lookWatchSig = '', lookAddedAll = false
+const lookAdded = new Set(), LOOK_ADDED_CAP = 4096
 function* lookWatchSteps() {
   for (;;) {
     background.mark('idle'); yield new Promise(r => setTimeout(r, 8000))
     if (lookPending || landingBusy() || startingGame) continue
-    const lk = activeLook || 'plain'
-    const sig = [lk, worldGroup?.children.length || 0, objGroup?.children.length || 0, avatarGroup?.children.length || 0, slKit ? slKit.root.children.length : 0, !!railState?.view?.ready?.cars, graphics.lost].join(':')
-    if (sig === lookWatchSig) continue
-    lookWatchSig = sig
-    yield* warmSceneSteps(lk, [scene])
+    const lk = activeLook || 'plain', sig = lk + ':' + graphics.lost
+    if (sig !== lookWatchSig || lookAddedAll) {
+      lookWatchSig = sig; lookAdded.clear(); lookAddedAll = false
+      yield* warmSceneSteps(lk, [scene])
+      continue
+    }
+    if (!lookAdded.size) continue
+    const roots = []
+    for (const o of lookAdded) {
+      let top = o, nested = false
+      while (top.parent) { top = top.parent; if (lookAdded.has(top)) nested = true }
+      if (top === scene && !nested) roots.push(o)
+    }
+    lookAdded.clear()
+    if (roots.length) yield* warmSceneSteps(lk, [{ name: 'added', children: roots, userData: {} }])
   }
 }
 function ringWarmProbe() {
@@ -42467,6 +42478,13 @@ function lookRender(render, s, cam) {
 }
 if (ENV.isPage) THREE.Object3D.prototype.add = function (...objects) {
   const result = inkObjectAdd.apply(this, objects)
+  if (lookWatching && scene) {
+    let top = this; while (top.parent) top = top.parent
+    if (top === scene) {
+      for (const o of objects) if (o?.isObject3D && o !== this) lookAdded.add(o)
+      if (lookAdded.size > LOOK_ADDED_CAP) { lookAdded.clear(); lookAddedAll = true }
+    }
+  }
   if (activeLook === 'ink') {
     let top = this; while (top.parent) top = top.parent
     if (top === faustState?.skyScene) { for (const o of objects) inkPrepare(o, true) } else for (const o of objects) inkPrepare(o)
