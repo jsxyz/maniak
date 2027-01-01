@@ -40842,6 +40842,7 @@ function* inkPostDrawOnce() {
 
 const inkUniforms = { inkScreenLines: { value: false }, inkWriteNormals: { value: false }, inkEnabled: { value: false }, inkExtent: { value: 960 }, inkDark: { value: new THREE.Vector4(0.0003, 0.024, 0.08, 0.26) } }
 const inkPatched = new WeakSet()
+const GHOST_SIL = { value: false }, ghostInkRoots = new Set(), ghostInkSeen = [], ghostInkView = new THREE.Frustum(), ghostInkM = new THREE.Matrix4()
 let inkPost = null
 const INK_SKY = { zenith: 0x24262a, horizon: 0x5e6064, ground: 0x4a4c50, glow: 0xa4a6aa, cloud: [0x4a4c50, 0x6a6c70], radius: 30000 }
 const inkOne = [null], INK_CLOUD = INK_SKY.cloud.map(h => new THREE.Color(h).r.toFixed(4)), INK_SKY_FOG = inkUniforms.inkAir = { value: new THREE.Vector4() },
@@ -41235,6 +41236,16 @@ function inkTarget(width, height, outlines, displayWidth = width, displayHeight 
           vec2 p = vUv + offset * texel;
           vec4 adjacent = texture2D(normals, p);
           if (abs(centre.a - 0.25) < 0.1 || abs(adjacent.a - 0.25) < 0.1) return 0.0;
+          bool ghostC = abs(centre.a - 0.4) < 0.05, ghostA = abs(adjacent.a - 0.4) < 0.05;
+          if (ghostC || ghostA) {
+            if (ghostC && ghostA) return 0.0;
+            vec4 g = ghostC ? centre : adjacent;
+            float otherZ = ghostC ? distanceAt(p) : z, ghostZ = g.g * 64.0;
+            bool near = min(otherZ, ghostZ) < 24.0;
+            if (g.g < 0.999 && otherZ < ghostZ - max(0.3, 0.03 * ghostZ)) return near ? 3.0 : ghostC ? 2.0 : 1.0;
+            float fade = 0.5 * (1.0 - clamp(g.r, 0.0, 1.0));
+            return near || ghostC ? 1.0 + fade : 2.0;
+          }
           float nextZ = distanceAt(p), occupied = centre.a * adjacent.a;
           vec3 n = centre.rgb * 2.0 - 1.0, nextN = adjacent.rgb * 2.0 - 1.0;
           vec3 delta = pointAt(p, nextZ) - pointAt(vUv, z);
@@ -41397,6 +41408,7 @@ function inkTarget(width, height, outlines, displayWidth = width, displayHeight 
 const inkNormalSkip = m => !m.depthWrite || m.alphaTest > 0 || (m.userData?.ghostDither && m.opacity < 1) || (m.userData?.periodFade && !m.userData.periodAttribute && m.userData.periodFade.value[1] <= m.userData.periodFade.value[0])
 function inkNormals(render, s, cam, post) {
   const sky = faustState?.skyScene, hidden = [], previous = s.overrideMaterial, skyPrevious = sky?.overrideMaterial
+  const ghosts = ghostInkList(s, cam), afterRender = s.onAfterRender
   const background = s.background, clear = renderer.getClearColor(new THREE.Color()), alpha = renderer.getClearAlpha()
   const shadowUpdate = renderer.shadowMap.autoUpdate, shadowNeeds = renderer.shadowMap.needsUpdate
   const beforeRender = s.onBeforeRender, skyDraw = faustState?.lastSkyDraw
@@ -41409,9 +41421,10 @@ function inkNormals(render, s, cam, post) {
     s.background = null; renderer.setClearColor(0x000000, 0)
     renderer.shadowMap.autoUpdate = false; renderer.shadowMap.needsUpdate = false
     renderer.setRenderTarget(post.normalTarget)
+    if (ghosts.length) s.onAfterRender = (r, sc, c) => ghostInkDraw(r, sc, c, ghosts, false)
     faustRender(render, s, cam)
   } finally {
-    s.onBeforeRender = beforeRender; if (faustState) faustState.lastSkyDraw = skyDraw
+    s.onBeforeRender = beforeRender; s.onAfterRender = afterRender; if (faustState) faustState.lastSkyDraw = skyDraw
     s.overrideMaterial = previous; if (sky) sky.overrideMaterial = skyPrevious
     s.background = background; renderer.setClearColor(clear, alpha)
     renderer.shadowMap.autoUpdate = shadowUpdate; renderer.shadowMap.needsUpdate = shadowNeeds
@@ -41449,7 +41462,9 @@ function inkRender(render, s, cam) {
       }
     }
     if (words?.length) for (const m of words) m.visible = false
-    faustRender(render, s, cam)
+    const afterRender = s.onAfterRender
+    if (inkUniforms.inkWriteNormals.value && ghostInkRoots.size) s.onAfterRender = (r, sc, c) => ghostInkDraw(r, sc, c, ghostInkList(sc, c), true)
+    try { faustRender(render, s, cam) } finally { s.onAfterRender = afterRender }
     renderer.autoClearColor = clearColour
     if (post) {
       renderer.autoClear = true
@@ -46092,7 +46107,14 @@ function* rebuildWorldSteps() {
 
 }
 function ghostShader(shader) {
-  shader.fragmentShader = shader.fragmentShader.replace('#include <alphatest_fragment>', `#include <alphatest_fragment>
+  const ink = shader.fragmentShader.includes('inkNormalOutput')
+  if (ink) { shader.uniforms.ghostSilhouette = GHOST_SIL; shader.fragmentShader = 'uniform bool ghostSilhouette;\n' + shader.fragmentShader }
+  shader.fragmentShader = shader.fragmentShader.replace('#include <alphatest_fragment>', `#include <alphatest_fragment>${ink ? `
+    if (ghostSilhouette) {
+      inkNormalOutput = vec4(opacity, min(1.0, 1.0 / (gl_FragCoord.w * 64.0)), 0.0, 0.4);
+      gl_FragColor = inkNormalOutput;
+      return;
+    }` : ''}
     if (opacity < 1.0) {
       float gx = floor(gl_FragCoord.x), gy = floor(gl_FragCoord.y), level = 0.0;
       for (int i = 0; i < 3; i++) {
@@ -46112,7 +46134,7 @@ function ghostMaterial(material, o = null) {
     ghostShader(shader)
     faustHeroHook(shader)
   }
-  material.customProgramCacheKey = () => key + '|ghost-dither-4'
+  material.customProgramCacheKey = () => key + '|ghost-dither-5'
   material.needsUpdate = true
 }
 const ghostOf = a => a.mesh.userData.ghostOp ?? 1
@@ -46122,6 +46144,8 @@ const protLook = prot => Math.round((prot > PROT_LOOK.ramp ? PROT_LOOK.op : PROT
 function ghost(obj, prot, fade, cameraFade = false) {
   const base = prot > PROT_LOOK.ramp ? (obj.userData.protOp = 0, protLook(prot)) : prot > 0 ? (obj.userData.protOp = Math.max(protLook(prot), obj.userData.protOp || 0)) : (obj.userData.protOp = 0, 1)
   const op = Math.min(base, fade === undefined ? 1 : fade)
+  if (op >= 1) ghostInkRoots.delete(obj)
+  else if (ghostInkRoots.add(obj).size > 24) for (const r of ghostInkRoots) if (!r.parent) ghostInkRoots.delete(r)
   if (obj.userData.ghostOp === op) return
   obj.userData.ghostOp = op
   obj.traverse(n => {
@@ -46129,6 +46153,45 @@ function ghost(obj, prot, fade, cameraFade = false) {
     if (op < 1 && !n.material.userData.ghostDither) ghostMaterial(n.material, n)
     n.material.opacity = op
   })
+}
+
+// Ink: the ghosted meshes on screen in scene s (a root no longer in s is dropped; ghost() adds it again while it fades).
+function ghostInkList(s, cam) {
+  const out = ghostInkSeen
+  out.length = 0
+  if (!ghostInkRoots.size) return out
+  ghostInkView.setFromProjectionMatrix(ghostInkM.multiplyMatrices(cam.projectionMatrix, cam.matrixWorldInverse))
+  for (const root of ghostInkRoots) {
+    let n = root, shown = root.visible
+    for (; n.parent; n = n.parent) shown &&= n.parent.visible
+    if (n !== s) { ghostInkRoots.delete(root); continue }
+    if (shown) root.traverseVisible(o => {
+      const m = o.material
+      if (o.isMesh && m && !Array.isArray(m) && m.userData.ghostDither && m.opacity < 1 && m.opacity > 1 / 128 && o.layers.test(cam.layers)
+        && (!o.frustumCulled || ghostInkView.intersectsObject(o))) out.push(o)
+    })
+  }
+  return out
+}
+// Draws each listed mesh again, undithered, as the silhouette marker only: into the normal attachment of the Ink target (mrt),
+// or into the separate normal target. Runs as the scene's onAfterRender, inside the scene's draw, after everything in it.
+function ghostInkDraw(r, s, cam, list, mrt) {
+  if (!list.length) return
+  const gl = r.getContext()
+  if (mrt) gl.drawBuffers([gl.NONE, gl.COLOR_ATTACHMENT1])
+  GHOST_SIL.value = true
+  try {
+    for (const o of list) {
+      const m = o.material, depthWrite = m.depthWrite, blending = m.blending
+      o.modelViewMatrix.multiplyMatrices(cam.matrixWorldInverse, o.matrixWorld); o.normalMatrix.getNormalMatrix(o.modelViewMatrix)
+      m.onBeforeRender(r, s, cam, o.geometry, o, null)
+      m.depthWrite = false; if (m.transparent) m.blending = THREE.NoBlending; r.state.useProgram(null)
+      try { r.renderBufferDirect(cam, s, o.geometry, m, o, null) } finally { m.depthWrite = depthWrite; m.blending = blending }
+    }
+  } finally {
+    GHOST_SIL.value = false; r.state.useProgram(null)
+    if (mrt) gl.drawBuffers([gl.COLOR_ATTACHMENT0, gl.COLOR_ATTACHMENT1])
+  }
 }
 
 const prepQueue = [], prepKept = new Map(), prepReady = new Map(), prepShown = [], PREP_MS = 6
