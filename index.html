@@ -4165,7 +4165,8 @@ function rigAnimate(a, want, dt, t) {
   if (a.dying >= 0 && hold === 'held') a.limp = true
   if (a.dying >= 0 && hold !== 'held') { name = K.death; once = true; fade = launch ? 0.06 : a.limp ? 0.2 : 0.1 }
   else if (hold === 'held') name = K.fall
-  else if (hold === 'sit') name = a.seat === 0 ? K.drive : K.sit
+  // a rider whose seat has a cabin fit holds the clip's first frame: the fit is solved for that pose once and kept
+  else if (hold === 'sit') { name = a.seat === 0 ? K.drive : K.sit; if (a.cabin) rate = 0 }
   else if (down) {
     const get = kd <= KNOCKDOWN.getup && rigClip(M, K.getup || 'getup')
     name = get ? K.getup || 'getup' : 'knockback'; rate = get ? get.duration / KNOCKDOWN.getup : 0.8333 / KNOCKDOWN.fall; once = true; fade = get ? 0.14 : 0.08
@@ -5151,12 +5152,14 @@ function rigCapeJointTargets(ctx) {
     if (!S) R.capeG[k] = 1
     const sitS = R.capeSit ?? 1
     b.scale.y = sitS < 0.999 ? (k === 0 ? 0.40 + 0.60 * sitS * sitS : 0.65 + 0.35 * sitS * sitS) : k && crouchK > 0.01 ? 1 - 0.06 * crouchK : 1
+    b.scale.z = 1
     const L = capeAxis(R, k, rigF), D = capeY.copy(M.capeAx[k].D).applyQuaternion(capeR.setFromRotationMatrix(capeM.extractRotation(b.parent.matrixWorld)))
     rigU.set(L.x * L.y, L.y * L.y - 1, L.z * L.y).normalize()
     const plumb = -Math.atan2(rigV.crossVectors(D, rigU).dot(L), D.dot(rigU))
     const turned = plumb - (R.capePl?.[k] ?? plumb)
     ;(R.capePl ||= R.cape.map(() => 0))[k] = plumb
-    if (k && !prone && !seated && !swimming && Math.abs(turned) < 1) {
+    if (seated) { rigCapeSeat(a, R, k, L, D); return }
+    if (k && !prone && !swimming && Math.abs(turned) < 1) {
       const d = Math.max(Math.min(0, -1.6 - R.capeT[k]), Math.min(Math.max(0, 1.2 - R.capeT[k]), turned * CAPE_INERT))
       R.capeT[k] += d
     }
@@ -5172,10 +5175,10 @@ function rigCapeJointTargets(ctx) {
     const hy0 = down ? capeP.setFromMatrixPosition(b.matrixWorld).y - ground0 : 1, sit = R.capeSit ?? 1, uSit = clamp((sit - 0.18) / 0.35, 0, 1), wantUp = Math.min([1.35, 1.05, 0.95][k], Math.max(k ? -0.16 : 0.22, plumb + Math.max(k ? 0.04 : 0.22, R.wasAir ? 0.2 : Math.acos(clamp((hy0 - 0.035) / [0.38, 0.40, 0.42][k], 0.04, 1)))))
     const pW = !k ? (nearBk ? 0.35 : 0.25 - 0.04 * run) : k === 1 ? (0.92 - 0.14 * run) : (0.95 - 0.16 * run)
     const droop = CAPE_DROOP * (1 - ease(0.5, 3))
-    const pLim = !down && !dying && !seated ? (!k ? Math.max(-0.22, plumb) : k === 1 ? Math.max(-0.56 - droop, plumb) : Math.max(-0.36 - droop, plumb)) : plumb
+    const pLim = !down && !dying ? (!k ? Math.max(-0.22, plumb) : k === 1 ? Math.max(-0.56 - droop, plumb) : Math.max(-0.36 - droop, plumb)) : plumb
     const rawW = dying ? 0 : down ? [-0.16, -0.10, -0.06][k] * (1 - uSit) + wantUp * uSit : lift * share + Math.sin(R.capePh - k * 1.1 + a.cid) * amp * ripple + (R.capeUp?.[k] || 0) + pLim * pW
     const fwd = Math.min(0, plumb + CAPE_ROOT_PLUMB), hunch = Math.min(0.65, -fwd)
-    const lay = !k && !dying && !down && !seated && !swimming, wantRun = lay ? Math.max(nearBk ? 0.13 : 0.12 + 0.12 * hunch + 0.06 * crouchK, Math.min(0.26 + 0.08 * hunch, rawW + fwd * 0.22)) : rawW
+    const lay = !k && !dying && !down && !swimming, wantRun = lay ? Math.max(nearBk ? 0.13 : 0.12 + 0.12 * hunch + 0.06 * crouchK, Math.min(0.26 + 0.08 * hunch, rawW + fwd * 0.22)) : rawW
     const wantG = lay && !nearBk ? wantRun + ((M.capeRootRest ?? CAPE_ROOT_REST) - wantRun) * (1 - run) : wantRun
     const airUp = k ? clamp(plumb + CAPE_AIR_TRAIL[k] * Math.min(v, 12), CAPE_AIR_RISE[k], 0.6) : CAPE_AIR_RISE[0]
     const want = R.capeAir > 0.01 ? wantG + (Math.min(airUp + (CAPE_AIR_DROP[k] + (CAPE_AIR_PLUNGE[k] - CAPE_AIR_DROP[k]) * plungeK - airUp) * fallK, plumb + CAPE_AIR_HANG[k] + CAPE_AIR_HANG_PLUNGE * plungeK) + Math.sin(R.capeClock * CAPE_AIR_FLUTTER - k * 1.1 + a.cid) * CAPE_AIR_WAVE[k] * fallK + Math.sin(R.capeClock * CAPE_AIR_FLAP - k * 1.7 + a.cid) * CAPE_AIR_FLAPW[k] * plungeK - wantG) * R.capeAir : wantG
@@ -5199,11 +5202,29 @@ function rigCapeJointTargets(ctx) {
     if (R.capeT[k] > hi[k]) { R.capeT[k] = hi[k]; R.capeW[k] = Math.min(R.capeW[k], 0) }
     if (down) { const s0 = clamp(sit / 0.18, 0, 1), loD = (R.capeLoD ||= [0, 0, 0])[k] = [-0.26, -0.18, -0.12][k] * (1 - uSit) + Math.min([1.15, 0.85, 0.75][k], Math.max(k ? -0.18 : 0.22, plumb + (k ? -0.04 : 0.18))) * uSit, hiD = [-0.04, -0.02, 0][k] * (1 - s0) + Math.min([1.22, 0.95, 0.80][k], Math.max(loD, plumb + [1.20, 1.32, 1.35][k])) * s0;
       if (R.capeT[k] < loD) R.capeT[k] = loD; else if (R.capeT[k] > hiD) R.capeT[k] = hiD }
-    if (seated && R.capeT[k] > CAPE_SEAT) { R.capeT[k] = CAPE_SEAT; R.capeW[k] = Math.min(R.capeW[k], 0) }
     const rootMax = M.capeRootMax ?? CAPE_ROOT_MAX
     if (!k && onFoot && !nearBk && R.capeT[0] > plumb + rootMax) { R.capeT[0] = Math.max(plumb + rootMax, R.capeT[0] - CAPE_ROOT_FALL * h); R.capeW[0] = Math.min(R.capeW[0], 0) }
     capePose(R, k, k)
   })
+}
+// a seated body's cape is held, with no solver: down his back as modelled, its lower part aimed at a point of the seat line behind his hips (in front of the seat back where the cabin has one; the face goes with him from row to row), shortened to end there and pressed flat
+function rigCapeSeat(a, R, k, L, D) {
+  const b = R.cape[k]
+  let turn = 0, len = 1
+  if (!k) {
+    R.capeOff = R.capeSw = R.capeSwV = R.capeSwK = 0; R.capeCs?.fill(0); R.capeStr?.fill(0); R.capeLo?.fill(-Infinity); R.capeHi?.fill(Infinity); R.capeVl = NaN; R.capeVs = 0
+    const K = a.cabin, F = K?.C.seatBack, F2 = F && K.C.seatBack2 || F, P = a.mesh.worldToLocal(capeSeatP.setFromMatrixPosition(R.bones.get('pelvis').matrixWorld))
+    P.y -= CAPE_SEAT_AT[1]
+    P.z += F ? clamp(K.seat[2] + lerp(F[0], F2[0], K.row) + (P.y - K.seat[1] - 0.1) * lerp(F[1], F2[1], K.row) - CAPE_SEAT_AT[2] - P.z, CAPE_SEAT_AT[3], CAPE_SEAT_AT[0]) : CAPE_SEAT_AT[0]
+    a.mesh.localToWorld(P)
+  } else if (k === 1) {
+    const to = capeP.copy(capeSeatP).sub(capeBk.setFromMatrixPosition(b.matrixWorld))
+    turn = -Math.atan2(rigV.crossVectors(D, to).dot(L), D.dot(to) - D.dot(L) * to.dot(L))
+    len = clamp(to.length() / ((R.cape[2].position.length() + R.M.capeHem) * (R.capeS?.scale || 1)), CAPE_SEAT_MIN, 1)
+    b.scale.z = CAPE_SEAT_FLAT
+  }
+  b.scale.y = len; R.capeT[k] = turn; R.capeW[k] = 0; R.capeG[k] = k ? capeWidthFloor(R, k) : 1
+  capePose(R, k, k)
 }
 function rigCapeWallGather(ctx, k, hx, hy, hz, L) {
   const { a, R, S, at, hs, skin, shape, fallK, plungeK, walls, fwX, fwZ, floorSafe, backWall, Pw } = ctx
@@ -5304,7 +5325,7 @@ function rigCapeWallGather(ctx, k, hx, hy, hz, L) {
   return moved
 }
 function rigCapeSolvePass(ctx) {
-  const { R, M, S, H, at, hs, vm, skin, floor, ground, oppAny, walls, backWall, ease, run, seated, dying, down, swimming, vault, plungeK, onFoot, lo, hi, wants } = ctx
+  const { R, M, S, H, at, hs, vm, skin, floor, ground, oppAny, walls, backWall, ease, run, dying, down, swimming, vault, plungeK, onFoot, lo, hi, wants } = ctx
   for (let pass = 0, moved = true; pass < 2 && moved; pass++) {
     moved = false
     for (let k = 0; k < R.cape.length; k++) {
@@ -5333,13 +5354,13 @@ function rigCapeSolvePass(ctx) {
       }
       H[0] = hx; H[1] = hy; H[2] = hz
       if (!k && capeLying) continue
-      let hiK = !k && !down && !dying && !seated && !vault && !oppAny ? 0.36 + (CAPE_AIR_PLUNGE[0] - 0.36) * plungeK : CAPE_MAX[k]
-      if (!down && !dying && !seated && backWall < CAPE_WALL_BACK) {
+      let hiK = !k && !down && !dying && !vault && !oppAny ? 0.36 + (CAPE_AIR_PLUNGE[0] - 0.36) * plungeK : CAPE_MAX[k]
+      if (!down && !dying && backWall < CAPE_WALL_BACK) {
         const bwU = clamp((backWall - 0.45) / (CAPE_WALL_BACK - 0.45), 0, 1)
         const bwLim = [0.16 + 0.12 * bwU, -0.25 + 0.29 * bwU, -0.12 + 0.16 * bwU][k]
         hiK = Math.min(hiK, bwLim)
       }
-      if (!down && !dying && !seated && R.capeT[k] > hiK) { R.capeT[k] += (hiK - R.capeT[k]) * (1 - Math.exp(-hs * 28)); R.capeW[k] = Math.min(R.capeW[k], 0); capePose(R, k); capeSkinPts(S) }
+      if (!down && !dying && R.capeT[k] > hiK) { R.capeT[k] += (hiK - R.capeT[k]) * (1 - Math.exp(-hs * 28)); R.capeW[k] = Math.min(R.capeW[k], 0); capePose(R, k); capeSkinPts(S) }
       if (down) {
         const sit = R.capeSit ?? 1, s0 = clamp(sit / 0.18, 0, 1), Dk = capeY.copy(M.capeAx[k].D).applyQuaternion(capeR.setFromRotationMatrix(capeM.extractRotation(R.cape[k].parent.matrixWorld)))
         rigU.set(L.x * L.y, L.y * L.y - 1, L.z * L.y).normalize()
@@ -5347,7 +5368,7 @@ function rigCapeSolvePass(ctx) {
         hiK = [-0.04, -0.02, 0][k] * (1 - s0) + Math.min([1.22, 0.95, 0.80][k], Math.max(loK, pk + [1.20, 1.32, 1.35][k])) * s0
         if (R.capeT[k] > hiK) { R.capeT[k] = hiK; capePose(R, k); capeSkinPts(S) }
       }
-      const T = R.capeT[k], downB = floor === null ? 0 : (down ? Math.min(0, (R.capeLoD?.[k] ?? -0.26) - T) : -T - 1.2), up = (seated ? CAPE_SEAT : Math.max(0, hiK - T)), top = !k && R.capeTop
+      const T = R.capeT[k], downB = floor === null ? 0 : (down ? Math.min(0, (R.capeLoD?.[k] ?? -0.26) - T) : -T - 1.2), up = Math.max(0, hiK - T), top = !k && R.capeTop
       const w = Math.min(capeWorst(S, k, H, 0, skin, floor, top, L), floor === null ? Infinity : capeFloor)
       if (w < -CAPE_IN) {
         let lift = capeLift(R, S, k, H, L, skin, floor, downB, up, ground, dying)
@@ -5500,8 +5521,8 @@ function rigCapeStep(a, R, dt, h, first, last) {
   const crouchK = !dying && !down && !seated && !swimming && !R.wasAir ? clamp((0.86 - (pelW - ground0)) / 0.34, 0, 1) : 0
   if (vault) capeBk.setFromMatrixPosition(R.bones.get('pelvis').matrixWorld).sub(capeBk2.setFromMatrixPosition(R.cape[0].parent.matrixWorld)).normalize()
   rigCapeJointTargets({ a, R, M, S, v, h, bend, lift, ease, run, ripple, seated, dying, down, prone, swimming, vault, ground0, lo, hi, wants, fallK, plungeK, onFoot, crouchK })
-  if (!solve) { capeGuard(R, S); return }
-  const skin = M.capeSkin ?? 0.025, floor = seated ? capeP.setFromMatrixPosition(R.bones.get('pelvis').matrixWorld).y - 0.12 : R.wasAir ? null : a.mesh.position.y - a.spec.h - a.spec.r - bDrop
+  if (!solve || seated) { capeGuard(R, S); return }
+  const skin = M.capeSkin ?? 0.025, floor = R.wasAir ? null : a.mesh.position.y - a.spec.h - a.spec.r - bDrop
   const ground = (capeLying || down) && floor !== null
   capeSkinPts(S); capeCaps(S, a)
   const oppAny = S.nCaps > S.nBase
@@ -5511,7 +5532,7 @@ function rigCapeStep(a, R, dt, h, first, last) {
   const Pw = capeHip.setFromMatrixPosition(R.bones.get('pelvis').matrixWorld)
   const floorSafe = floor !== null ? floor + 0.14 : -1e9
   const sees = (ax, ay, az, bx, by, bz, mg = CAPE_WALL) => { const ty = Math.max(by, floorSafe), dx = bx - ax, dy = ty - ay, dz = bz - az, r = Math.hypot(dx, dy, dz); return r < 0.02 || staticRay(ax, ay, az, dx / r, dy / r, dz / r, r + mg) >= r + mg }
-  if (!dying && !capeLying && !seated) {
+  if (!dying && !capeLying) {
     const shP = R.bones.get('spine_03') ? capeBk2.setFromMatrixPosition(R.bones.get('spine_03').matrixWorld) : Pw
     const bw0 = staticRay(Pw.x, Pw.y, Pw.z, -fwX, 0, -fwZ, CAPE_WALL_BACK)
     const bw1 = staticRay(shP.x, shP.y, shP.z, -fwX, 0, -fwZ, CAPE_WALL_BACK)
@@ -5526,7 +5547,7 @@ function rigCapeStep(a, R, dt, h, first, last) {
   }
   const H = capeHinge, at = S.at, hs = R.lod < 1 ? h : 2 * h
   capeStuck = false
-  const solveCtx = { a, R, M, S, H, at, h, hs, vm, skin, shape, floor, floorSafe, ground, oppAny, walls, fwX, fwZ, backWall, Pw, ease, run, seated, dying, down, swimming, vault, fallK, plungeK, onFoot, lo, hi, wants }
+  const solveCtx = { a, R, M, S, H, at, h, hs, vm, skin, shape, floor, floorSafe, ground, oppAny, walls, fwX, fwZ, backWall, Pw, ease, run, dying, down, swimming, vault, fallK, plungeK, onFoot, lo, hi, wants }
   rigCapeSolvePass(solveCtx)
   rigCapeAside(solveCtx)
 }
@@ -6246,19 +6267,36 @@ const VEHICLE_STYLES = (({ black, maroon, wine, green, teal, cream, ivory, grey,
 VEHICLE_STYLES[VEND.truck.name] = VEHICLE_STYLES.Truck
 const PERIOD = { lods: { high: [32, 100], medium: [0, 80], low: [0, 64] }, wheelNear: { high: 24, medium: 0, low: 0 }, fade: 0.12, hysteresis: 0.01, lamp: 3.5, wheelCap: 1024, env: 0.2, gloss: 0.12,
   wreck: { sedan: 'sedan', taxi: 'sedan', beater: 'sedan', coupe: 'coupe', speedster: 'speedster', van: 'van', truck: 'truck', bus: 'bus' } }
+// seatBack, seatBack2: the front and second rows' seat back faces as drawn [behind the seat point at 0.1 above it, slope, from, to above it];
+// wheel: [above, ahead of the seat point, grip radius]; rear: the second row's hip point behind the front row's;
+// top: the lowest drawn roof over the riders' heads along the vehicle [z, height], every level of detail; mid: [reach, the same for heads that stay
+// within that reach of the vehicle's middle]; tops, mids: the same for a style whose roof differs
 const VEHICLE_CABINS = {
   'Maniak car': { floor: 0.27, roof: 1.385, x: [[0.27, 0.86], [0.95, 0.86], [1.0, 0.84], [1.385, 0.72]],
     front: [[0.27, -0.56], [0.69, -0.56], [0.71, -0.28], [0.93, -0.28], [0.96, -0.55], [1.2, -0.14], [1.385, 0.17]],
-    back: [[0.27, 1.02], [0.6, 1.02], [0.62, 1.7], [0.985, 1.85], [1.2, 1.62], [1.385, 1.36]] },
+    back: [[0.27, 1.02], [0.6, 1.02], [0.62, 1.7], [0.985, 1.85], [1.2, 1.62], [1.385, 1.36]],
+    seatBack: [0.298, -0.249, 0.095, 0.62], wheel: [0.5, 0.51, 0.201] },
   Car: { floor: 0.36, roof: 1.395, x: [[0.36, 0.67], [0.97, 0.67], [1.0, 0.66], [1.31, 0.6], [1.4, 0.5]],
-    front: [[0.36, -0.7], [0.97, -0.61], [1.31, -0.39], [1.4, -0.2]], back: [[0.36, 1.3], [0.97, 1.4], [1.31, 1.08], [1.4, 0.7]] },
+    front: [[0.36, -0.7], [0.97, -0.61], [1.31, -0.39], [1.4, -0.2]], back: [[0.36, 1.3], [0.97, 1.4], [1.31, 1.08], [1.4, 0.7]], rear: 0.75,
+    seatBack: [0.275, 0.224, 0.096, 0.674], seatBack2: [0.973, 0.224, 0.095, 0.605], wheel: [0.45, 0.54, 0.157],
+    top: [[-0.55, 1.077], [-0.375, 1.346], [-0.35, 1.362], [-0.175, 1.431], [0, 1.469], [0.55, 1.468], [0.975, 1.375], [1.025, 1.359], [1.05, 1.343], [1.325, 1.058]],
+    mid: [0.23, [[-0.575, 1.057], [-0.55, 1.078], [-0.375, 1.347], [-0.35, 1.362], [-0.075, 1.469], [0.675, 1.469], [1.025, 1.359], [1.05, 1.344], [1.325, 1.059]]],
+    tops: { coupe: [[-0.55, 1.068], [-0.4, 1.279], [-0.375, 1.308], [-0.175, 1.369], [0.1, 1.417], [0.275, 1.417], [1.075, 1.307], [1.325, 1.201]] },
+    mids: { coupe: [0.23, [[-0.575, 1.053], [-0.55, 1.071], [-0.4, 1.282], [-0.375, 1.311], [-0.025, 1.418], [0.425, 1.418], [1.1, 1.31], [1.325, 1.22]]] } },
   'Sports car': { floor: 0.28, roof: 1.335, x: [[0.28, 0.56], [0.36, 0.62], [0.89, 0.65], [0.93, 0.635], [1.25, 0.55], [1.335, 0.42]],
-    front: [[0.28, -0.42], [0.89, -0.3], [1.25, 0.0], [1.335, 0.3]], back: [[0.28, 1.5], [0.89, 1.76], [1.25, 1.1], [1.3, 1.02], [1.335, 0.92]] },
+    front: [[0.28, -0.42], [0.89, -0.3], [1.25, 0.0], [1.335, 0.3]], back: [[0.28, 1.5], [0.89, 1.76], [1.25, 1.1], [1.3, 1.02], [1.335, 0.92]],
+    seatBack: [0.263, 0.224, 0.106, 0.684], wheel: [0.45, 0.54, 0.157],
+    top: [[-0.275, 0.936], [-0.25, 0.955], [-0.025, 1.196], [0, 1.23], [0.025, 1.245], [0.15, 1.286], [0.525, 1.354], [0.55, 1.352], [1.05, 1.24], [1.125, 1.197]],
+    mid: [0.2, [[-0.45, 0.943], [-0.275, 0.942], [-0.25, 0.961], [-0.025, 1.202], [0, 1.236], [0.025, 1.251], [0.325, 1.348], [0.4, 1.359], [0.675, 1.359], [1.1, 1.249], [1.125, 1.236]]] },
   Van: { floor: 0.58, roof: 2.02, x: [[0.58, 0.68], [0.79, 0.69], [0.86, 0.94], [1.9, 0.94], [2.02, 0.86]],
-    front: [[0.58, -1.84], [1.4, -1.84], [1.46, -1.82], [1.9, -1.42], [2.02, -1.12]], back: [[0.58, 2.7], [2.02, 2.6]] },
+    front: [[0.58, -1.84], [1.4, -1.84], [1.46, -1.82], [1.9, -1.42], [2.02, -1.12]], back: [[0.58, 2.7], [2.02, 2.6]],
+    seatBack: [0.329, 0.151, 0.091, 0.649], wheel: [0.45, 0.54, 0.181] },
   Truck: { floor: 0.72, roof: 1.88, x: [[0.72, 0.84], [1.81, 0.82], [1.88, 0.74]],
-    front: [[0.72, -1.22], [1.43, -1.2], [1.81, -0.86], [1.88, -0.68]], back: [[0.72, 0.88], [1.88, 0.86]] },
-  Bus: { floor: 0.55, roof: 2.62, x: [[0.55, 1.1], [2.62, 1.07]], front: [[0.55, -1.9], [1.5, -1.9], [2.62, -1.7]], back: [[0.55, 3.7], [2.62, 3.6]] },
+    front: [[0.72, -1.22], [1.43, -1.2], [1.81, -0.86], [1.88, -0.68]], back: [[0.72, 0.88], [1.88, 0.86]],
+    seatBack: [0.647, 0.151, 0.171, 0.729], wheel: [0.45, 0.54, 0.191],
+    top: [[-0.95, 1.713], [-0.9, 1.768], [-0.875, 1.8], [-0.8, 1.828], [-0.775, 1.878], [-0.65, 1.878], [-0.4, 1.927], [0.625, 1.928]] },
+  Bus: { floor: 0.55, roof: 2.62, x: [[0.55, 1.1], [2.62, 1.07]], front: [[0.55, -1.9], [1.5, -1.9], [2.62, -1.7]], back: [[0.55, 3.7], [2.62, 3.6]],
+    seatBack: [0.199, 0.121, 0.387, 0.913], wheel: [0.45, 0.544, 0.238] },
 }
 VEHICLE_CABINS[VEND.truck.name] = VEHICLE_CABINS.Truck
 const MANIAK_CAR = { row: 'Maniak car', file: 'maniak_car.0b846ec2.glb', lods: [16, 45],
@@ -6271,7 +6309,7 @@ const ASSETS =
 const MODELS = {
   trafficDriver: { ...RIG_CIV, file: RIG_FILES.civ_m_suit },
   maniak: {
-    kind: 'rig', file: RIG_FILES.maniak, anims: [RIG_FILES.maniak_motion, RIG_FILES.maniak_travel, RIG_FILES.anims, RIG_FILES.stagger, RIG_FILES.maniak_strikes, RIG_FILES.maniak_rappel], yaw: Math.PI, gripReach: 0.85,
+    kind: 'rig', file: RIG_FILES.maniak, anims: [RIG_FILES.maniak_motion, RIG_FILES.maniak_travel, RIG_FILES.anims, RIG_FILES.stagger, RIG_FILES.maniak_strikes, RIG_FILES.maniak_rappel], yaw: Math.PI, gripReach: 0.85, sitShoulder: 0.061,
     clips: { idle: 'mk_idle', walk: 'mk_walk', jog: 'mk_travel', run: 'mk_run', sprint: 'mk_sprint', fall: 'mk_fall', crouch: 'smash_charge', crouchRun: 'crouch_walk',
       climb: 'chain_hang', reel: 'chain_reel', rappelHold: 'rappel_hold', rappelHang: 'rappel_hang', rappelClimb: 'rappel_climb', rappelR: 'rappel_step_r', rappelL: 'rappel_step_l', rappelHop: 'rappel_hop', rappelCoil: 'rappel_coil', rappelSwing: 'rappel_swing', dive: 'smash_air', fly: 'mk_fall', drive: 'drive', sit: 'sit', death: 'death',
       leap: 'smash_air', land: 'smash_land', jump: 'mk_jump', hopLand: 'mk_land', hits: ['hit_chest', 'stagger'], stagger: 'stagger', getup: 'getup', aim: 'pistol_idle', shoot: 'pistol_shoot' },
@@ -9303,6 +9341,7 @@ function faustEyesSet(on) {
     for (const [i0, i1] of mesh.userData.eyeRanges) for (let i = i0; i < i1; i += 3) { c.array[i] = FAUST_EYE_COLOR.r; c.array[i + 1] = FAUST_EYE_COLOR.g; c.array[i + 2] = FAUST_EYE_COLOR.b }
     c.needsUpdate = true
   }
+  railArtEyes()
 }
 let FAUST_EYES_FORCE = null
 function faustEyesPoll() {
@@ -19309,7 +19348,7 @@ function faustShopfronts(batch, lot, SG, P) {
   for (const [i, side] of [-1, 1].entries()) {
     const h = cityHash(lot.seed ^ Math.imul(side + 2, 0x9e3779b9)), lit = faustPieceLit(lot.seed, lot.venue, 0, i), cx = SG?.cx?.[i] ?? (x + side * w * 0.45)
     if (!SG?.hasBay?.[i]) faustShopHide(batch, P, SG, i, () => batch.box(faustBox(cx, 2.45, z + d + 0.28, 1.25, 1.85, 0.03), lit ? S.windows[h >>> 8 & 1] : S.dark, lit ? S.glow : 0))
-    if (lit && (h >>> 12) % 3 === 0) batch.box(faustBox(cx, 4.95, z + d + 0.42, 1.1, 0.24, 0.08), S.signs[(h >>> 16) % S.signs.length], S.signGlow)
+    if (lit && (h >>> 12) % 3 === 0) batch.box(faustBox(cx, faustDecoCanopy(lot) ? FAUST_SIGN_CLEAR.box : 4.95, z + d + 0.42, 1.1, 0.24, 0.08), S.signs[(h >>> 16) % S.signs.length], S.signGlow)
   }
 }
 const FAUST_GLASS_STATS = []
@@ -19755,6 +19794,18 @@ function faustNeonWord(g, word, cx, cy, z, hw, col, tall, face = 'deco') {
     }
   }
 }
+const FAUST_SIGN_CLEAR = { under: 4.58, box: 4.66, blade: 4.9, gap: 0.9, hood: 1.84, reach: { venue: 1.3, neon: 1.2, shutter: 1.45, lancet: 0.95 } }
+const faustDecoCanopy = lot => faustArtDeco(lot) && faustDecoStyle(lot).kind % 2 === 0
+function faustShopReach(lot, side) {
+  const R = FAUST_SIGN_CLEAR.reach
+  if (lot.district === 'industrial' || lot.stop) return 0
+  if (lot.venue) return lot.venue === 'liquor' || lot.venue === 'conv' ? R.venue : 0
+  return R[faustShopKind(lot, side)] || 0
+}
+function faustDoorRoom(lot, B, x, hw) {
+  if (!B) return hw
+  return Math.min(hw, ...faustShopSides(lot, B, B.slot).cx.map((c, i) => { const r = faustShopReach(lot, i ? 1 : -1); return r ? Math.abs(c - x) - r - FAUST_SIGN_CLEAR.gap : Infinity }))
+}
 function faustVenueFront(g, lot, SG, P) {
   const { x, z, w, d } = lot, f = z + d + 0.28, liquor = lot.venue === 'liquor', h = cityHash(lot.seed ^ 0x73746f72)
   if (lot.gear) { faustGearFront(g, lot, f, h, SG, P); return }
@@ -19785,8 +19836,9 @@ function faustVenueFront(g, lot, SG, P) {
         if (k) faustNeonWord(g, 'OPEN', cx, 0.96, zb + 0.02, 0.38, 0xff5a3a)
       }
     })
-    faustNeonWord(g, names[k], cx, 4.95, f + 0.25, 1.22, cols[k], true)
-    for (const s of [-1, 1]) g.box(faustBox(cx + s * 1.0, 4.95, f + 0.11, 0.03, 0.03, 0.14), 0x252d37)
+    const low = faustDecoCanopy(lot), sy = low ? FAUST_SIGN_CLEAR.under : 4.95
+    faustNeonWord(g, names[k], cx, sy, f + 0.25, 1.22, cols[k], !low)
+    for (const s of [-1, 1]) g.box(faustBox(cx + s * 1.0, sy, f + 0.11, 0.03, 0.03, 0.14), 0x252d37)
   }
   faustVenueBlade(g, lot, f, liquor ? 0xff3a50 : 0xffb347)
 }
@@ -19819,14 +19871,15 @@ function faustGearFront(g, lot, f, h, SG, P) {
   })
   const name = String(faustGearName().store || '').toUpperCase(), hw = Math.min(w * 0.42, 0.22 * name.length + 0.2)
   if (name) {
-    faustNeonWord(g, name, x, 4.75, f + 0.25, hw, 0xff2a2a, false, 'cond')
-    for (const s of [-1, 1]) g.box(faustBox(x + s * (hw - 0.2), 4.75, f + 0.11, 0.03, 0.03, 0.14), 0x252d37)
+    const gy = faustDecoCanopy(lot) ? FAUST_SIGN_CLEAR.under : 4.75
+    faustNeonWord(g, name, x, gy, f + 0.25, hw, 0xff2a2a, false, 'cond')
+    for (const s of [-1, 1]) g.box(faustBox(x + s * (hw - 0.2), gy, f + 0.11, 0.03, 0.03, 0.14), 0x252d37)
   }
   faustVenueBlade(g, lot, f, 0xff2a2a)
 }
 function faustVenueBlade(g, lot, f, col) {
   const x = lot.x + lot.w * 0.45 + 1.62, zc = f + 0.38, word = lot.gear ? String(faustGearName().blade || '').toUpperCase() : lot.venue === 'liquor' ? 'BAR' : 'OPEN'
-  const T = lot.gear ? 4.75 : 5.25
+  const T = faustDecoCanopy(lot) ? FAUST_SIGN_CLEAR.blade : lot.gear ? 4.75 : 5.25
   g.box(faustBox(x, T, f + 0.15, 0.02, 0.02, 0.15), 0x252d37)
   const cell = Math.min(0.07, (T - 1) / (Math.max(1, word.length) * 6)), h = word.length * 6 * cell
   g.box(faustBox(x, T - h / 2, zc, 0.03, h / 2 + 0.05, 0.2), 0x0b0f16)
@@ -20693,12 +20746,13 @@ function faustSlab(g, p, c, tint, gl) {
   const G = gl ? [gl, gl, gl] : undefined
   if (n[0] * m[0] + n[1] * m[1] + n[2] * m[2] >= 0) { g.tri(p[0], p[1], p[2], tint, undefined, G); g.tri(p[0], p[2], p[3], tint, undefined, G) } else { g.tri(p[0], p[2], p[1], tint, undefined, G); g.tri(p[0], p[3], p[2], tint, undefined, G) }
 }
-function faustTenementKitDraw(g, lot, kit) {
+function faustTenementKitDraw(g, lot, kit, B) {
   const { x, z, w, d, height: H, seed } = lot, f = z + d + 0.25, T = [0xa1a8ae, 0x8c6a5c, 0xc4bdaa, 0x6c5043][kit], SL = 0x515963, L = 0xd6d0b2, G = 0x1b222b, D = FAUST_DECO
   const lamps = () => { for (const sd of [-1, 1]) g.box(faustBox(x + sd * 2.25, 4.05, f + 0.1, 0.12, 0.2, 0.1), D.brass, 1) }
   if (kit === 1) {
-    g.box(faustBox(x, 4.85, f + 0.5, 2.35, 0.1, 0.5), T)
-    for (const sd of [-1, 1]) g.box(faustBox(x + sd * 2.05, 4.4, f + 0.2, 0.1, 0.35, 0.2), T)
+    const hw = Math.max(FAUST_SIGN_CLEAR.hood, faustDoorRoom(lot, B, x, 2.35))
+    g.box(faustBox(x, 4.85, f + 0.5, hw, 0.1, 0.5), T)
+    for (const sd of [-1, 1]) g.box(faustBox(x + sd * (hw - 0.3), 4.4, f + 0.2, 0.1, 0.35, 0.2), T)
     g.box(faustBox(x, 0.06, f + 0.12, 2.05, 0.06, 0.12), 0xa1a8ae)
     lamps()
     for (let i = 0, n = Math.floor(w * 2 / 0.9); i < n; i++) g.box(faustBox(x - w + 0.45 + i * 0.9 + (w * 2 - n * 0.9) / 2, H - 0.75, z + d + 0.21, 0.2, 0.18, 0.21), T)
@@ -20736,14 +20790,15 @@ function faustTenementKitDraw(g, lot, kit) {
   }
   faustTenementColumns(g, lot, kit)
 }
-function faustDecoTenement(g, lot) {
+function faustDecoTenement(g, lot, B) {
   const { x, z, w, d, height: H } = lot, f = z + d + 0.25
   const kit = faustTenementKit(lot)
-  if (kit) return faustTenementKitDraw(g, lot, kit)
-  g.box(faustBox(x, 4.85, f + 0.75, 2.6, 0.06, 0.75), 0x6a7480)
-  g.box(faustBox(x, 4.92, f + 0.75, 2.6, 0.02, 0.75), 0x8b939b)
-  g.box(faustBox(x, 4.7, f + 1.5, 2.6, 0.12, 0.03), 0x8b939b)
-  g.box(faustBox(x, 4.78, f + 0.75, 2.25, 0.015, 0.55), 0xd6d0b2, 0.55)
+  if (kit) return faustTenementKitDraw(g, lot, kit, B)
+  const hw = Math.max(FAUST_SIGN_CLEAR.hood, faustDoorRoom(lot, B, x, 2.6))
+  g.box(faustBox(x, 4.85, f + 0.75, hw, 0.06, 0.75), 0x6a7480)
+  g.box(faustBox(x, 4.92, f + 0.75, hw, 0.02, 0.75), 0x8b939b)
+  g.box(faustBox(x, 4.7, f + 1.5, hw, 0.12, 0.03), 0x8b939b)
+  g.box(faustBox(x, 4.78, f + 0.75, hw - 0.35, 0.015, 0.55), 0xd6d0b2, 0.55)
   const y = H + 0.38, T = 0xa1a8ae
   for (const sx of [-1, 1]) for (const sz of [-1, 1]) {
     const px = x + sx * (w - 0.15), pz = z + sz * (d - 0.15)
@@ -21988,7 +22043,7 @@ function* faustVisualSteps(c) {
     if (district === 'tenement') {
       faustRing(ornament, faustBox(x, H, z, w + 0.55, 0.38, d + 0.55), 0xa1a8ae, 1.25, null, true)
       faustGap(ornament, faustBox(x, 2.4, z + d + 0.15, 2.15, 2.4, 0.15), 0x080f1a, { ...B.door, w: B.door.w + 0.04, h: B.door.h + 0.02 }, 4)
-      faustDecoTenement(ornament, lot)
+      faustDecoTenement(ornament, lot, B)
       faustDecoClub(ornament, lot)
       for (const sg of faustTenementEscapes(lot)) for (let y = 5.8; y < H; y += 4.5) {
         ornament.box(faustBox(x + sg * (w + 1.1), y, z, 1.1, 0.12, 3), 0x283342)
@@ -22200,10 +22255,11 @@ function faustDoorDress(g, lot, B) {
   const lit = lot.venue === 'liquor' || lot.venue === 'conv' ? true : lot.venue === 'club' ? false : faustPieceLit(lot.seed, lot.venue, 0, 0)
   for (const s of [-1, 1]) g.box(faustBox(x + s * (w + 0.07), h / 2, f + 0.06, 0.07, h / 2, 0.06), trim)
   g.box(faustBox(x, h + 0.06, f + 0.06, w + 0.14, 0.06, 0.06), trim)
-  if (!own) {
+  const aw = own || lot.gear ? 0 : faustDoorRoom(lot, B, x, w + 0.5)
+  if (aw >= w + 0.14) {
     const awn = lot.district === 'industrial' ? K.steel : lot.venue || lot.district === 'tenement' ? FAUST_VAR.awnings[hs % FAUST_VAR.awnings.length][0] : K.dark, ay = Math.max(4.52, h + 0.22)
-    g.box(faustBox(x, ay, f + 0.5, w + 0.5, 0.05, 0.5), awn)
-    g.box(faustBox(x, ay - 0.11, f + 1.0, w + 0.5, 0.1, 0.02), awn)
+    g.box(faustBox(x, ay, f + 0.5, aw, 0.05, 0.5), awn)
+    g.box(faustBox(x, ay - 0.11, f + 1.0, aw, 0.1, 0.02), awn)
     g.box(faustBox(x, ay - 0.09, f + 0.5, 0.05, 0.04, 0.05), K.dark)
     g.box(faustBox(x, ay - 0.14, f + 0.5, 0.03, 0.03, 0.03), K.lamp, 2.6)
   }
@@ -23263,14 +23319,16 @@ function* faustFarLightsSteps() {
     band.data[o] = 255; band.data[o + 1] = Math.round(196 + 40 * a); band.data[o + 2] = Math.round(120 + 70 * a); band.data[o + 3] = Math.round(166 * a)
   }
   ctx.putImageData(band, 0, 0)
-  const map = new THREE.CanvasTexture(cv); map.userData.faustOwned = true; map.wrapS = THREE.RepeatWrapping
+  const map = new THREE.CanvasTexture(cv); map.userData.faustOwned = true; map.wrapS = THREE.RepeatWrapping; map.anisotropy = Math.min(8, renderer.capabilities.getMaxAnisotropy())
   const material = new THREE.MeshBasicMaterial({ map, color: 0xffb653, transparent: true, opacity: 0.3, depthWrite: false, blending: THREE.AdditiveBlending })
   material.onBeforeCompile = shader => {
-    shader.vertexShader = 'varying float faustRoadDistance;\n' + shader.vertexShader.replace('#include <project_vertex>', '#include <project_vertex>\n faustRoadDistance = length(mvPosition.xyz);')
-    shader.fragmentShader = 'varying float faustRoadDistance;\n' + shader.fragmentShader.replace('#include <alphamap_fragment>', '#include <alphamap_fragment>\n diffuseColor.a *= smoothstep(170.0, 350.0, faustRoadDistance);')
+    shader.vertexShader = 'varying vec3 faustRoadW;\n' + shader.vertexShader.replace('#include <project_vertex>', '#include <project_vertex>\n faustRoadW = (modelMatrix * vec4(transformed, 1.0)).xyz;')
+    // Far lights stand in for lamps seen far off at a grazing angle. A road is one long strip, so the distance is taken per pixel,
+    // and a steep view from height fades them out.
+    shader.fragmentShader = 'varying vec3 faustRoadW;\n' + shader.fragmentShader.replace('#include <alphamap_fragment>', '#include <alphamap_fragment>\n vec3 faustRoadV = cameraPosition - faustRoadW; float faustRoadD = length(faustRoadV);\n diffuseColor.a *= smoothstep(170.0, 350.0, faustRoadD) * (1.0 - smoothstep(0.17, 0.34, faustRoadV.y / max(faustRoadD, 1.0)));')
   }
   material.userData.inkGroundLight = true
-  material.customProgramCacheKey = () => 'faust-road-light-1'
+  material.customProgramCacheKey = () => 'faust-road-light-1-px'
   const mm = x => Math.round(x * 1000) / 1000, chanRects = faustChannels(F.seed, F.S).rects
   const clipChan = (ax, az, bx, bz) => {
     let spans = [[0, 1]]
@@ -38156,16 +38214,16 @@ function trafficDrawSignals() {
   for(const m of [L.poles,L.lamps]) {m.count=count;m.visible=count>0;if(count){m.instanceMatrix.needsUpdate=true;m.instanceMatrix.clearUpdateRanges?.();m.instanceMatrix.addUpdateRange?.(0,count*16);m.computeBoundingSphere()}}
   if(count&&L.lamps.instanceColor){L.lamps.instanceColor.needsUpdate=true;L.lamps.instanceColor.clearUpdateRanges?.();L.lamps.instanceColor.addUpdateRange?.(0,count*3)}
 }
-// the stand-in is drawn at its model's own size, as street people are; seatTop reaches the top of his hat
-const TRAFFIC_SEAT = { h: 0.56, r: 0.3, seatTop: 0.192 }
-function trafficSeatFit(v, K) {
+// the stand-in is drawn at its model's own size, as street people are; seatTop reaches the top of his hat, crown is the hat's top
+const TRAFFIC_SEAT = { h: 0.56, r: 0.3, seatTop: 0.192, crown: [0.186, 0.064] }
+function trafficSeatFit(v, K, o) {
   const V = vehicleOf(K), C = V && VEHICLE_CABINS[V.name]
   if (!C) return
   if (v.fit?.name !== V.name) {
     const bones = new Map(), s = V.seats[0], T = TRAFFIC_SEAT
     v.inst.traverse(n => { if (n.isBone) bones.set(n.name, n) })
-    v.fit = { name: V.name, R: v.fit?.R || { bones, inst: v.inst }, a: { mesh: v.root, spec: { h: T.h, r: T.r }, seatTop: T.seatTop,
-      cabin: seatCabin(C, s, [s[0], s[1] + 0.06 * 2 * (T.h + T.r), s[2]], true) } }
+    v.fit = { name: V.name, R: v.fit?.R || { bones, inst: v.inst }, a: { mesh: v.root, spec: { h: T.h, r: T.r }, seatTop: T.seatTop, crown: T.crown,
+      cabin: seatCabin(C, s, [s[0], s[1] + 0.06 * 2 * (T.h + T.r), s[2]], true, periodPlan(K, o)?.style) } }
   }
   seatPose(v.fit.a, v.fit.R)
 }
@@ -38208,7 +38266,7 @@ function trafficDrawOne(id, hasDriver, ex, byId, list, t, M) {
     v.inst.position.y = v.restY; v.mixer.setTime(exiting ? Math.max(0, age) : 0); v.lx = NaN
     v.root.position.set(x, y, z); if (exiting) v.root.rotation.set(0, yaw, 0); else v.root.quaternion.set(...o.q); v.root.updateMatrix()
     if (!exiting && v.pelvis) { v.root.updateMatrixWorld(true); v.inst.position.y -= v.root.worldToLocal(v.pelvis.getWorldPosition(v.hip)).y }
-    if (!exiting) { trafficSeatFit(v, OBJECTS[o.k]);
+    if (!exiting) { trafficSeatFit(v, OBJECTS[o.k], o);
       v.seatedName = V.name;
       v.root.updateMatrixWorld(true);
       v.inst.traverse(n => { n.matrixAutoUpdate = false });
@@ -40653,7 +40711,9 @@ function drawSeat(m, c, seat, list) {
   const frame = { ...o, at0: hullAt(o.K) }, fit = seatFit(V.seats[seat[1]], GAME.participant(c.id, c.cid))
   m.position.set(...seatAt(frame, fit))
   if (seated) { const key = V.name + ':' + seat[1] + ':' + fit.join(',')
-    if (seated.cabinKey !== key) { seated.cabinKey = key; seated.cabin = seatCabin(VEHICLE_CABINS[V.name], V.seats[seat[1]], fit, seat[1] === 0) } }
+    if (seated.cabinKey !== key || seated.cabinOf !== o.id) { seated.cabinKey = key; seated.cabinOf = o.id
+      seated.cabin = seatCabin(VEHICLE_CABINS[V.name], V.seats[seat[1]], fit, seat[1] === 0, periodPlan(o.K, o)?.style) }
+    if (seated.cabin) seated.cabin.shared = seat[1] === 1 && driven.has(seat[0]) }
   m.quaternion.set(...o.q)
   if (V.aimY?.[seat[1]]) seatAims.set(m, seatAt(frame, [0, V.aimY[seat[1]], 0]))
   wallTurns.delete(m); wallRolls.delete(m); ceilingTurns.delete(m)
@@ -44958,7 +45018,7 @@ function realSwapFor(R, m, o, inSky = false) {
   if (key.startsWith('sl-skin')) return realOwn(R, realSlSkinMaterial(m, R, o), o, inSky, m)
   if (m instanceof PeriodCarMaterial || key.startsWith('period-car-pbr-')) return realOwn(R, realCarMaterial(m, R), o, inSky, m)
   if (key.startsWith('faust-rail-2')) return realOwn(R, realRailMaterial(m, R), o, inSky, m)
-  if (key.startsWith('faust-rail-art-1')) return realOwn(R, realPosterWallMaterial(m, R), o, inSky, m)
+  if (key.startsWith('faust-rail-art-')) return realOwn(R, realPosterWallMaterial(m, R), o, inSky, m)
   if (key.startsWith('air-haze-')) return realOwn(R, realAirMaterial(m, R), o, true, m)
   if (m.isMeshStandardMaterial && o?.geometry?.type === 'PlaneGeometry' && !m.map && m.color.getHex() === 0x303741) return R.mats.ground
   if (m.isMeshBasicMaterial && !m.map && m.color.getHex() === 0xf1f6ff) return R.mats.lens
@@ -47649,17 +47709,30 @@ function solveTwoBoneIK(upper, lower, end, targetW, poleW) {
   lower.getWorldPosition(reachP[1]); end.getWorldPosition(reachP[2])
   rigReachAim(lower, ikFrom.subVectors(reachP[2], reachP[1]), ikTo.subVectors(reachP[3], reachP[1]))
 }
-const SEAT_POSE = { headTop: 0.105, shoulder: 0.095, roofGap: 0.025, sideGap: 0.03, recline: 0.55, bow: 0.4, drop: 0.1,
-  ankle: 0.12, reach: 0.9, toe: 0.27, grip: 0.15, seat: 0.06 }
+// crown: the head's top [above the Head joint, half-length fore and aft] as shares of the stated height; skin: the room kept under the drawn roof;
+// round, rounds: the back's turn a step and the steps; hold: how far short of its hold a wrist may stay;
+// lap: a passenger's hands on his legs [nearest the knee, nearest the hip, step, the share of the arm they may need, the share under which an arm counts as folded up,
+// furthest down the shin]; thigh, shin: the leg's skin over its line by the way along it, as shares of the stated height; hand: [wrist over that skin, fingertips over it,
+// the hand's length along the leg, its roll on the thigh, how soon past the knee the shin's rule is full, its roll on the shin]; knee: a hand on the knee's top
+// [the thigh's rise (sine) where that starts, where it is full, the wrist ahead of and above the knee joint, the fingers' drop, their turn outward at most];
+// elbow: where the elbow points from the shoulder [out, down, back] for a hand on the thigh, on the knee, on the shin; sitUp: [a step, the steps, how far past upright];
+// row: the second row [an ankle from his middle line, the knees' lift off level, a knee's half width, the feet's turn out, a boot's half width]
+const SEAT_POSE = { headTop: 0.105, shoulder: 0.095, roofGap: 0.025, sideGap: 0.03, recline: 0.55, bow: 0.4, drop: 0.1, crown: [0.092, 0.02], skin: 0.012, round: 0.075, rounds: 6, hold: 0.03,
+  ankle: 0.12, reach: 0.9, toe: 0.27, seat: 0.06, tight: 0.5, slide: 0.3,
+  hip: 0.02, back: 0.1, slab: 0.1, leanBack: [0.1, 0.3], palm: 0.045, armMax: 0.98, turn: 0.35, hunch: 0.35,
+  lap: [0.75, 0.4, 0.05, 0.9, 0.7, 1.6], thigh: [[0.3, 0.0735], [0.45, 0.079], [0.6, 0.078], [0.9, 0.0565], [1, 0.068]], shin: [[0.1, 0.042], [0.3, 0.04], [0.5, 0.032], [0.7, 0.024]],
+  hand: [0.036, 0.024, 0.45, 0.25, 0.2, 0.5], knee: [0.5, 0.643, -0.019, 0.096, 0.27, 0.35], elbow: [[0.5, 0.4, 0.1], [0.7, 0.2, 0.1], [0.6, -0.4, 0]], sitUp: [0.04, 8, -0.08], row: [0.06, 0.8, 0.058, 5.7, 0.05] }
 const SEAT_BONES = ['pelvis', 'spine_01', 'spine_02', 'spine_03', 'neck_01', 'Head', 'clavicle_l', 'clavicle_r', 'upperarm_l', 'lowerarm_l', 'hand_l',
   'upperarm_r', 'lowerarm_r', 'hand_r', 'thigh_l', 'calf_l', 'foot_l', 'thigh_r', 'calf_r', 'foot_r']
 const seatLin = (pts, y) => { if (y <= pts[0][0]) return pts[0][1]
   for (let i = 1; i < pts.length; i++) if (y <= pts[i][0]) { const [a, va] = pts[i - 1], [b, vb] = pts[i]; return va + (vb - va) * (y - a) / (b - a) }
   return pts.at(-1)[1] }
-function seatCabin(C, seat, centre, drives) {
+function seatCabin(C, seat, centre, drives, style) {
   if (!C) return null
   const [x, y, z] = centre
-  return { C, centre, x, y, z, drives, wheel: drives ? [seat[0] - x, seat[1] + 0.45 - y, seat[2] - 0.54 - z] : null }
+  return { C, centre, x, y, z, drives, seat: [seat[0] - x, seat[1] - y, seat[2] - z],
+    top: C.tops?.[style] || C.top || null, mid: C.mids?.[style] || C.mid || null,
+    wheel: drives && C.wheel ? [seat[0] - x, seat[1] + C.wheel[0] - y, seat[2] - C.wheel[1] - z, C.wheel[2]] : null }
 }
 function restoreSeatPose(R) {
   const S = R.seatSaved
@@ -47670,16 +47743,15 @@ function restoreSeatPose(R) {
 function seatPose(a, R) {
   const K = a.cabin
   if (!K || !R.bones.get('pelvis')) return
-  const P = SEAT_POSE, C = K.C, st = 2 * (a.spec.h + a.spec.r)
-  const S = R.seatSaved ||= { bones: SEAT_BONES.map(n => R.bones.get(n)).filter(Boolean).map(b => [b, b.quaternion.clone()]), x: R.inst.position.x, z: R.inst.position.z,
+  const P = SEAT_POSE, C = K.C, st = 2 * (a.spec.h + a.spec.r), I = R.inst.position
+  const S = R.seatSaved ||= { bones: SEAT_BONES.map(n => R.bones.get(n)).filter(Boolean).map(b => [b, b.quaternion.clone()]), x: I.x, z: I.z,
     v: Array.from({ length: 12 }, () => new THREE.Vector3()), q: Array.from({ length: 4 }, () => new THREE.Quaternion()) }
   for (const [b, q] of S.bones) q.copy(b.quaternion)
-  S.x = R.inst.position.x; S.z = R.inst.position.z; S.active = true
+  S.x = I.x; S.z = I.z; S.active = true
+  const m = a.mesh, n = S.bones.length, x0 = I.x, y0 = I.y, z0 = I.z
   const [p0, p1, p2, t, pole, dir, hinge, from, to, axis, A, B] = S.v, [meshQ, parentQ, delta, tmpQ] = S.q
-  const m = a.mesh
   const at = (name, out) => { const b = R.bones.get(name); if (!b) return null; b.getWorldPosition(out); return m.worldToLocal(out) }
   const sync = () => m.updateMatrixWorld(true)
-  sync(); m.getWorldQuaternion(meshQ)
   const turn = (name, xyz, angle) => {
     const b = R.bones.get(name); if (!b || !angle) return
     b.parent.getWorldQuaternion(parentQ)
@@ -47692,46 +47764,189 @@ function seatPose(a, R) {
     m.localToWorld(t.copy(goal)); m.localToWorld(pole.copy(bend))
     limbReach(upper, lower, end, t, pole, 1, 1)
   }
-  const toY = y => y - K.y, toZ = z => z - K.z, X = y => seatLin(C.x, y + K.y), front = y => toZ(seatLin(C.front, y + K.y))
-  at('upperarm_l', A); at('upperarm_r', B)
-  const half = Math.abs(A.x - B.x) / 2 + P.shoulder * st, mid = (A.x + B.x) / 2, side = X((A.y + B.y) / 2) - P.sideGap
-  const lo = -side - K.x + half, hi = side - K.x - half, want = lo <= hi ? clamp(mid, lo, hi) : (lo + hi) / 2
-  if (want !== mid) { R.inst.position.x += want - mid; sync() }
-  const back = y => toZ(seatLin(C.back, y + K.y))
-  at('spine_03', A); const rear = A.z + 1.6 * P.shoulder * st - back(A.y) + P.sideGap
-  if (rear > 0) { R.inst.position.z -= rear; sync() }
-  const top = a.seatTop ?? P.headTop, headTop = () => { at('Head', A); return A.y + top * st }, roof = toY(C.roof - P.roofGap)
-  const headBack = () => A.z + top * st * 0.9 - back(A.y + top * st)
-  let over = headTop() - roof
-  at('pelvis', B); const room = B.y - P.seat * st - toY(C.floor)
-  if (over > 0 && room > 0) { R.inst.position.y -= Math.min(over, P.drop, room); sync() }
-  let lean = 0
-  for (let i = 0; i < 6 && headTop() > roof && lean < P.recline; i++) {
-    at('spine_01', B); const L = Math.max(0.2, A.y - B.y), step = Math.min(P.recline - lean, 0.08, Math.acos(clamp(1 - (headTop() - roof) / L, -1, 1)) + 0.01)
-    turn('spine_01', [1, 0, 0], step * 0.6); turn('spine_02', [1, 0, 0], step * 0.4); sync()
-    headTop()
-    if (headBack() > 0) { turn('spine_02', [1, 0, 0], -step * 0.4); turn('spine_01', [1, 0, 0], -step * 0.6); sync(); break }
-    lean += step
+  // where a hand rests on its leg: the wrist's place, in `to` the way the fingers point, and how steep the thigh is (0 near level, 1 steep).
+  // On a thigh near level the hand lies flat on it, u of the way to the knee: the wrist off the thigh's line by the leg's own thickness there, square to the thigh
+  // on its upper side, the fingers along its top to the knee. On a thigh that rises steeply the hand lies on the knee's top, the fingers level past the knee and
+  // no further out than a set turn; between the two slopes the two places blend. Past the knee (u over 1) the hand lies on the shin the same way, the fingers to the ankle
+  let steep = 0, down = 0, roll = 0
+  const handRest = (s, u, out) => { at('thigh_' + s, p0); at('calf_' + s, p1); dir.subVectors(p1, p0).normalize(); hinge.set(0, 1, 0).addScaledVector(dir, -dir.y).normalize()
+    const w = Math.min(u, 1), v = w + P.hand[2]; steep = clamp((dir.y - P.knee[0]) / (P.knee[1] - P.knee[0]), 0, 1); down = 0; roll = P.hand[3]
+    out.lerpVectors(p0, p1, w).addScaledVector(hinge, (seatLin(P.thigh, w) + P.hand[0]) * st)
+    to.lerpVectors(p0, p1, v).addScaledVector(hinge, (seatLin(P.thigh, v) + P.hand[1]) * st).sub(out).normalize()
+    if (steep > 0) { const lv = Math.hypot(dir.x, dir.z), hx = lv > 1e-3 ? clamp(dir.x / lv, -P.knee[5], P.knee[5]) : 0; from.set(hx, 0, -Math.sqrt(1 - hx * hx))
+      axis.copy(p1).addScaledVector(from, P.knee[2] * st); axis.y += P.knee[3] * st; out.lerp(axis, steep); from.y = -P.knee[4]; to.lerp(from.normalize(), steep).normalize() }
+    if (u > 1) { const k = down = Math.min(1, (u - 1) / P.hand[4]); roll += (P.hand[5] - roll) * k; at('foot_' + s, p0); dir.subVectors(p0, p1).normalize(); hinge.set(0, 1, 0).addScaledVector(dir, -dir.y).normalize()
+      axis.lerpVectors(p1, p0, u - 1).addScaledVector(hinge, (seatLin(P.shin, u - 1) + P.hand[0]) * st); out.lerp(axis, k); to.lerp(dir, k).normalize() }
+    return out }
+  // how far the wrists' places at u are past a share of the arms' length (the worse arm; the other way round for a negative share)
+  const far = (u, share = P.lap[3]) => Math.max(...['l', 'r'].map(s => { at('upperarm_' + s, A); at('lowerarm_' + s, p2); at('hand_' + s, t)
+    return Math.sign(share) * (A.distanceTo(handRest(s, u, B)) - (A.distanceTo(p2) + p2.distanceTo(t)) * Math.abs(share)) }))
+  // the arms: a driver's hands to the wheel, a passenger's to his legs. kept = what a fit found before (the station along the leg, how each hand lay, where each elbow was):
+  // then only the reach is solved, to the same station with each elbow as near its old place as the arm lets it, and each hand is set back to lie as it did
+  const arms = kept => {
+    // a passenger's hands rest on his own legs, both as near the knees as both arms reach; where the knees are so near the shoulders that an arm would fold up,
+    // the hands go on past the knees and down the shins until the arms open
+    let lay = kept ? kept.lay : P.lap[0]
+    if (!K.wheel && !kept) { while (lay > P.lap[1] + 1e-6 && far(lay) > 0) lay -= P.lap[2]
+      while (lay < P.lap[5] - 1e-6 && far(lay, -P.lap[4]) > 0) lay += P.lap[2] }
+    for (const [i, s] of ['l', 'r'].entries()) {
+      const sgn = s === 'l' ? -1 : 1, sh = at('upperarm_' + s, A).clone()
+      let goal
+      if (K.wheel) { goal = B.set(K.wheel[0] + sgn * K.wheel[3], K.wheel[1], K.wheel[2]); goal.addScaledVector(t.subVectors(sh, goal).normalize(), P.palm * st)
+        pole.set(sh.x + sgn * 0.35, sh.y - 0.5, sh.z + 0.1) }
+      else if (kept) { goal = handRest(s, lay, B); pole.copy(kept.elbows[i]) }
+      else { goal = handRest(s, lay, B); const [e0, e1, e2] = P.elbow, e = i => { const v = e0[i] + (e1[i] - e0[i]) * steep; return v + (e2[i] - v) * down }; pole.set(sh.x + sgn * e(0), sh.y - e(1), sh.z + e(2)) }
+      reach('upperarm_' + s, 'lowerarm_' + s, 'hand_' + s, goal.clone(), pole.clone())
+      // the hand lies on the leg: the fingers the way the rest says, the palm down to the leg, rolled a little so the thumb side is the higher
+      const hand = R.bones.get('hand_' + s), tip = R.bones.get('middle_03_' + s), ix = R.bones.get('index_01_' + s), pk = R.bones.get('pinky_01_' + s)
+      if (!K.wheel && kept && hand) { m.getWorldQuaternion(meshQ); hand.parent.getWorldQuaternion(parentQ); hand.quaternion.copy(parentQ.invert()).multiply(meshQ).multiply(kept.hands[i]) }
+      else if (!K.wheel && !kept && hand && tip && ix && pk) {
+        m.getWorldQuaternion(meshQ); to.applyQuaternion(meshQ)
+        hand.getWorldPosition(p2); rigReachAim(hand, from.subVectors(tip.getWorldPosition(t), p2), to)
+        axis.subVectors(tip.getWorldPosition(t), p2).normalize()
+        from.subVectors(ix.getWorldPosition(t), p2).cross(p1.subVectors(pk.getWorldPosition(t), p2)).multiplyScalar(sgn); from.addScaledVector(axis, -from.dot(axis))
+        to.set(0, -1, 0).applyQuaternion(meshQ); to.addScaledVector(axis, -to.dot(axis)).applyAxisAngle(axis, sgn * roll)
+        if (from.lengthSq() > 1e-10 && to.lengthSq() > 1e-10) rigReachAim(hand, from, to)
+      }
+    }
+    sync(); return lay
   }
-  turn('neck_01', [1, 0, 0], -lean * 0.45); sync()
-  for (let i = 0; i < 4 && headTop() > roof; i++) { turn('neck_01', [1, 0, 0], -P.bow / 4); turn('spine_03', [1, 0, 0], -P.bow / 8); sync() }
-  const floor = toY(C.floor) + P.ankle
-  for (const s of ['l', 'r']) {
-    const hip = at('thigh_' + s, A), sgn = s === 'l' ? -1 : 1
-    const z = Math.max(front(floor) + P.toe * st / 1.96, hip.z - P.reach)
-    reach('thigh_' + s, 'calf_' + s, 'foot_' + s, t.set(hip.x + sgn * 0.04, floor, z).clone(), pole.set(hip.x + sgn * 0.12, hip.y + 0.8, hip.z - 0.5).clone())
-    const foot = R.bones.get('foot_' + s), ball = R.bones.get('ball_' + s)
-    if (foot && ball) { foot.getWorldPosition(p0); ball.getWorldPosition(p1); from.subVectors(p1, p0); to.set(0, -0.3, -1).applyQuaternion(meshQ); rigReachAim(foot, from, to) }
-  }
+  // two aboard a tight cabin: the passenger's move to the second row runs on the clock
+  const slide = () => { const goal = K.shared && C.rear && K.tight ? 1 : 0, gone = K.at === undefined ? 0 : clamp((R.drawT - K.at) / 1000, 0, 0.1)
+    K.at = R.drawT; K.u = clamp((K.u ?? goal) + (goal ? gone : -gone) / P.slide, 0, 1) }
+  // the fit is solved once for the clip's pose and kept: for the seat's own place and, where the passenger moves to the second row, for that place too;
+  // the move blends the two. A bone the animation step turned on top this frame (turn lean, hit sway) counts with the turn the clip gave it:
+  // the kept fit then goes on top of this frame's turn and only the arms are solved again
+  const W = K.pose?.from.length === 4 * n ? K.pose : K.pose = { from: new Float64Array(4 * n), R: null, x: NaN, y: NaN, z: NaN, ends: [0, 1].map(() => ({ to: new Float64Array(4 * n), d: [0, 0, 0], lay: 0, hands: [0, 1].map(() => new THREE.Quaternion()), elbows: [0, 1].map(() => new THREE.Vector3()), ok: false })), mid: { lay: 0, hands: [0, 1].map(() => new THREE.Quaternion()), elbows: [0, 1].map(() => new THREE.Vector3()), was: new Float64Array(4 * n) } }
+  const turned = i => R.turnOn?.has(S.bones[i][0]), clip = i => turned(i) ? R.turnQ.get(S.bones[i][0]) : S.bones[i][1]
+  let kept = W.R === R && W.x === x0 && W.z === z0 && Math.abs(W.y - y0) < 1e-4, over = false
+  for (let i = 0; i < n; i++) if (turned(i)) { over = true; break }
+  for (let i = 0; kept && i < n; i++) { const q = clip(i), o = 4 * i; kept = q.x === W.from[o] && q.y === W.from[o + 1] && q.z === W.from[o + 2] && q.w === W.from[o + 3] }
+  if (!kept) { W.ends[0].ok = W.ends[1].ok = false; W.R = R; W.x = x0; W.y = y0; W.z = z0; for (let i = 0; i < n; i++) clip(i).toArray(W.from, 4 * i) }
+  const fit = k => { const E = W.ends[k]; if (E.ok) return E
+    for (let i = 0; i < n; i++) S.bones[i][0].quaternion.fromArray(W.from, 4 * i)
+    I.set(x0, y0, z0); E.lay = solve(k)
+    for (const [i, s] of ['l', 'r'].entries()) { R.bones.get('hand_' + s)?.getWorldQuaternion(E.hands[i]).premultiply(tmpQ.copy(meshQ).invert()); at('lowerarm_' + s, E.elbows[i]) }
+    for (let i = 0; i < n; i++) S.bones[i][0].quaternion.toArray(E.to, 4 * i)
+    E.d[0] = I.x - x0; E.d[1] = I.y - y0; E.d[2] = I.z - z0; E.ok = true; return E }
+  if (K.tight === undefined) fit(K.shared && C.rear ? 1 : 0)
+  slide()
+  const u = K.row = K.u * K.u * (3 - 2 * K.u), E0 = u < 1 ? fit(0) : null, E1 = u > 0 ? fit(1) : null, E = E0 || E1
+  if (E0 && E1) { for (let i = 0; i < n; i++) S.bones[i][0].quaternion.fromArray(E0.to, 4 * i).slerp(tmpQ.fromArray(E1.to, 4 * i), u)
+    I.set(x0 + E0.d[0] + (E1.d[0] - E0.d[0]) * u, y0 + E0.d[1] + (E1.d[1] - E0.d[1]) * u, z0 + E0.d[2] + (E1.d[2] - E0.d[2]) * u) }
+  else { for (let i = 0; i < n; i++) S.bones[i][0].quaternion.fromArray(E.to, 4 * i)
+    I.set(x0 + E.d[0], y0 + E.d[1], z0 + E.d[2]) }
+  if (over) for (let i = 0; i < n; i++) if (turned(i)) S.bones[i][0].quaternion.multiply(tmpQ.fromArray(W.from, 4 * i).invert()).multiply(S.bones[i][1])
   sync()
-  for (const s of ['l', 'r']) {
-    const sgn = s === 'l' ? -1 : 1, sh = at('upperarm_' + s, A).clone()
-    let goal
-    if (K.wheel) goal = B.set(K.wheel[0] + sgn * P.grip, K.wheel[1], K.wheel[2])
-    else { at('calf_' + s, B); goal = B.add(t.set(0, 0.08, 0.06)) }
-    reach('upperarm_' + s, 'lowerarm_' + s, 'hand_' + s, goal.clone(), pole.set(sh.x + sgn * 0.35, sh.y - 0.5, sh.z + 0.1).clone())
+  // a frame with a turn on top: the hands keep their hold on the legs. During the move between the rows the kept things are blended as the two fits are, and the arms
+  // go over to the hold only toward either end of the move: half way they are the blend of the two fits, as in a frame without a turn
+  if (over && E0 && E1) { const M = W.mid; M.lay = E0.lay + (E1.lay - E0.lay) * u; for (const i of [0, 1]) { M.hands[i].copy(E0.hands[i]).slerp(E1.hands[i], u); M.elbows[i].lerpVectors(E0.elbows[i], E1.elbows[i], u) }
+    for (let i = 0; i < n; i++) S.bones[i][0].quaternion.toArray(M.was, 4 * i)
+    arms(M)
+    for (let i = 0; i < n; i++) if (/^(upperarm|lowerarm|hand)_/.test(S.bones[i][0].name)) S.bones[i][0].quaternion.slerp(tmpQ.fromArray(M.was, 4 * i), 1 - (2 * u - 1) ** 4)
+    sync() }
+  else if (over) arms(E)
+  // k: 0 the seat's own place, 1 the second row
+  function solve(k) {
+    sync(); m.getWorldQuaternion(meshQ)
+    const toY = y => y - K.y, toZ = z => z - K.z, X = y => seatLin(C.x, y + K.y), front = y => toZ(seatLin(C.front, y + K.y))
+    at('upperarm_l', A); at('upperarm_r', B)
+    const half = Math.abs(A.x - B.x) / 2 + (MODELS[a.spec.model]?.sitShoulder ?? P.shoulder) * st, mid = (A.x + B.x) / 2, side = X((A.y + B.y) / 2) - P.sideGap
+    const lo = -side - K.x + half, hi = side - K.x - half, want = k && C.rear ? -K.x : lo <= hi ? clamp(mid, lo, hi) : (lo + hi) / 2
+    if (want !== mid) { I.x += want - mid; sync() }
+    K.tight = side - half < P.tight * Math.abs(A.x - B.x) / 2
+    const behind = k ? C.rear : 0
+    const back = y => toZ(seatLin(C.back, y + K.y))
+    // fore and aft: the pelvis to the hip point by the seat point (the second row's when slid back), never through the seat back's face or the cabin's back wall
+    const row = behind ? C.seatBack2 : C.seatBack, hipAt = K.seat[2] + P.hip * st + behind
+    const face = (y, F) => K.seat[2] + F[0] + (y - K.seat[1] - 0.1) * F[1]
+    const through = name => { at(name, A); const h = A.y - K.seat[1]; return row && h >= row[2] && h <= row[3] ? A.z + P.back * st - face(A.y, row) : -Infinity }
+    const edge = () => { if (!row) return -Infinity; at('spine_03', A); at('neck_01', B); const y = K.seat[1] + row[3]
+      return A.y < y && B.y > y ? A.z + (B.z - A.z) * (y - A.y) / (B.y - A.y) + P.back * st - face(y, row) : -Infinity }
+    const seated = () => { at('pelvis', A); let past = A.z - hipAt
+      past = Math.max(past, through('pelvis'), through('spine_03'), through('neck_01'), edge())
+      at('spine_03', A); past = Math.max(past, A.z + 1.6 * P.shoulder * st - back(A.y) + P.sideGap)
+      I.z -= past; sync() }
+    seated()
+    // a passenger rests the trunk on the seat back where there is one, else sits a little reclined
+    if (!K.wheel) for (let i = 0; i < 2; i++) { at('pelvis', A); at('neck_01', B); const now = Math.atan2(B.z - A.z, B.y - A.y); let more = Infinity
+      for (const name of ['spine_03', 'neck_01']) { at(name, B); if (row && B.y - K.seat[1] >= row[2]) more = Math.min(more, (face(Math.min(B.y, K.seat[1] + row[3]), row) - B.z - P.back * st) / Math.max(0.2, A.distanceTo(B))) }
+      turn('pelvis', [1, 0, 0], clamp(now + more, P.leanBack[0], P.leanBack[1]) - now); sync(); seated() }
+    const top = a.seatTop ?? P.headTop, headTop = () => { at('Head', A); return A.y + top * st }, roof = toY(C.roof - P.roofGap)
+    const headBack = () => A.z + top * st * 0.9 - back(A.y + top * st)
+    let over = headTop() - roof
+    at('pelvis', B); const room = B.y - P.seat * st - toY(C.floor)
+    if (over > 0 && room > 0) { I.y -= Math.min(over, P.drop, room); sync() }
+    // a driver leans and turns to the wheel only as far as the hands need: a hand holds the rim with the wrist a palm short of the grip, on the line to its shoulder
+    let fwd = 0, yaw = 0
+    const short = (s, k = P.armMax) => { at('upperarm_' + s, A); at('lowerarm_' + s, B); at('hand_' + s, p0)
+      return A.distanceTo(p1.set(K.wheel[0] + (s === 'l' ? -K.wheel[3] : K.wheel[3]), K.wheel[1], K.wheel[2])) - P.palm * st - (A.distanceTo(B) + B.distanceTo(p0)) * k }
+    if (K.wheel) for (let i = 0; i < 6; i++) {
+      const l = short('l'), r = short('r'); if (Math.max(l, r) <= 0.002) break
+      at('upperarm_l', A); at('upperarm_r', B); const span = Math.max(0.2, A.distanceTo(B))
+      const dy = clamp(yaw + clamp((r - l) / span, -0.12, 0.12), -P.turn, P.turn) - yaw, df = clamp(fwd + clamp(Math.max(0, Math.min(l, r)) / 0.45, 0, 0.12), 0, P.hunch) - fwd
+      if (Math.abs(dy) < 1e-3 && df < 1e-3) break
+      yaw += dy; fwd += df
+      for (const name of ['spine_01', 'spine_02', 'spine_03']) turn(name, [0, 1, 0], dy / 3)
+      turn('pelvis', [1, 0, 0], -df * 0.5); turn('spine_01', [1, 0, 0], -df * 0.2); turn('spine_02', [1, 0, 0], -df * 0.15); turn('spine_03', [1, 0, 0], -df * 0.15); sync()
+      seated()
+    }
+    let lean = 0
+    if (!fwd) for (let i = 0; i < 6 && headTop() > roof && lean < P.recline; i++) {
+      at('spine_01', B); const L = Math.max(0.2, A.y - B.y), step = Math.min(P.recline - lean, 0.08, Math.acos(clamp(1 - (headTop() - roof) / L, -1, 1)) + 0.01)
+      turn('spine_01', [1, 0, 0], step * 0.6); turn('spine_02', [1, 0, 0], step * 0.4); sync()
+      headTop()
+      if (headBack() > 0) { turn('spine_02', [1, 0, 0], -step * 0.4); turn('spine_01', [1, 0, 0], -step * 0.6); sync(); break }
+      lean += step
+    }
+    turn('neck_01', [1, 0, 0], fwd * 0.6 - lean * 0.45); turn('neck_01', [0, 1, 0], -yaw * 0.8); sync()
+    // a wrist the lean left short of its hold with the arm straight: the upper back rounds to the wheel and the neck and the head give the turn back
+    if (K.wheel) for (let i = 0; i < 6 && Math.max(short('l', 1), short('r', 1)) > P.hold; i++) { turn('spine_03', [1, 0, 0], -0.05); turn('neck_01', [1, 0, 0], 0.025); turn('Head', [1, 0, 0], 0.025); sync() }
+    // the last roof step, against the drawn roof over the head. The head's top is three points on the Head joint's own up and fore-aft axes, so a tilt counts.
+    // The pelvis tips back and the upper back rounds by the same turn, so the head sinks and the shoulders stay; the neck and the head give that turn back,
+    // so the face stays up. Where two such steps do not do and the roof rises ahead of the head, the head tips to it, as far as a bow goes
+    const head = R.bones.get('Head'), [ch, cl] = a.crown ?? P.crown
+    at('Head', A); const line = K.mid && Math.abs(A.x + K.x) + cl * st <= K.mid[0] ? K.mid[1] : K.top, roofOver = z => (line ? seatLin(line, z + K.z) : C.roof) - K.y - P.skin
+    const high = () => { at('Head', A); tmpQ.copy(meshQ).invert()
+      dir.setFromMatrixColumn(head.matrixWorld, 1).normalize().multiplyScalar(ch * st).applyQuaternion(tmpQ)
+      hinge.setFromMatrixColumn(head.matrixWorld, 2).normalize().multiplyScalar(cl * st).applyQuaternion(tmpQ)
+      return Math.max(A.y + dir.y - roofOver(A.z + dir.z), A.y + dir.y + hinge.y - roofOver(A.z + dir.z + hinge.z), A.y + dir.y - hinge.y - roofOver(A.z + dir.z - hinge.z)) }
+    for (let i = 0, tips = 0, r = P.round; i < P.rounds && high() > 0; i++) {
+      if (i > 1 && tips < 4 && roofOver(A.z - cl * st) > roofOver(A.z + cl * st)) { tips++; turn('neck_01', [1, 0, 0], -P.bow / 4); turn('spine_03', [1, 0, 0], -P.bow / 8) }
+      else { turn('pelvis', [1, 0, 0], r); turn('spine_02', [1, 0, 0], -r); turn('spine_03', [1, 0, 0], -1.5 * r); turn('neck_01', [1, 0, 0], 0.75 * r); turn('Head', [1, 0, 0], 0.75 * r) }
+      sync(); seated()
+    }
+    seated()
+    const floor = toY(C.floor) + P.ankle
+    const legs = () => { for (const s of ['l', 'r']) {
+      const hip = at('thigh_' + s, A), sgn = s === 'l' ? -1 : 1
+      let z = Math.max(front(floor) + P.toe * st / 1.96, hip.z - P.reach), x = hip.x + sgn * 0.04, toe = 0
+      pole.set(hip.x + sgn * 0.12, hip.y + 0.8, hip.z - 0.5)
+      // on the second row the feet stay behind the first row's seat back: they stand turned out, heels at his own middle line, as far forward as a boot turned
+      // that way has room, and the knees go apart: each knee out on its circle about the line from the hip to the ankle, lifted off level by a set angle,
+      // or by more where the cabin's side is nearer
+      if (behind && C.seatBack) { toe = P.row[3]; const turn = Math.hypot(1, toe)
+        z += Math.max(0, K.seat[2] + C.seatBack[0] + P.slab + (P.toe / turn + P.row[4] * toe / turn) * st / 1.96 - z); x = at('pelvis', B).x + sgn * P.row[0] * st
+        const L1 = hip.distanceTo(at('calf_' + s, B)), L2 = B.distanceTo(at('foot_' + s, p0)), d = clamp(dir.set(x, floor, z).sub(hip).length(), Math.abs(L1 - L2) + 0.001, L1 + L2 - 0.002)
+        dir.normalize(); const along = (L1 * L1 - L2 * L2 + d * d) / (2 * d), r = Math.sqrt(Math.max(0, L1 * L1 - along * along))
+        hinge.set(sgn, 0, 0).addScaledVector(dir, -sgn * dir.x).normalize(); axis.crossVectors(hinge, dir); if (axis.y < 0) axis.negate()
+        const room = X(hip.y + r * 0.5) - P.row[2] * st - sgn * (hip.x + K.x + along * dir.x), c = clamp(Math.min(Math.cos(P.row[1]), room / Math.max(1e-3, r * sgn * hinge.x)), -1, 1)
+        pole.copy(hip).addScaledVector(dir, along).addScaledVector(hinge, r * c).addScaledVector(axis, r * Math.sqrt(1 - c * c)) }
+      reach('thigh_' + s, 'calf_' + s, 'foot_' + s, t.set(x, floor, z).clone(), pole.clone())
+      const foot = R.bones.get('foot_' + s), ball = R.bones.get('ball_' + s)
+      if (foot && ball) { foot.getWorldPosition(p0); ball.getWorldPosition(p1); from.subVectors(p1, p0); to.set(sgn * toe, -0.3 * Math.hypot(1, toe), -1).applyQuaternion(meshQ); rigReachAim(foot, from, to)
+        // a foot turned out is set level again about its own length
+        if (toe) { foot.updateWorldMatrix(true, false); from.setFromMatrixColumn(foot.matrixWorld, 0); axis.set(0, 1, 0).applyQuaternion(meshQ); to.copy(from).addScaledVector(axis, -from.dot(axis)); rigReachAim(foot, from, to) } }
+    }
+    sync() }
+    legs()
+    // a passenger whose hands would not come to his legs with the elbows bent sits more upright, as far as upright and as the roof lets him
+    if (!K.wheel) for (let i = 0; i < P.sitUp[1] && far(P.lap[1]) > 0; i++) { at('pelvis', A); at('neck_01', B); const now = Math.atan2(B.z - A.z, B.y - A.y), step = Math.min(P.sitUp[0], now - P.sitUp[2]); if (step <= 1e-3) break
+      turn('pelvis', [1, 0, 0], -step); sync(); seated()
+      if (high() > 0) { turn('pelvis', [1, 0, 0], step); sync(); seated(); legs(); break }
+      legs() }
+    return arms()
   }
-  sync()
 }
 const STOP_IK = { ground: 0.08, touch: 0.065, ahead: 0.04, margin: 0.18, decel: 38, flightT0: 0.08, trailOff: [0.065, 0.09], leadOff: [0.26, 0.12], reach: 0.965, max: 0.985, lift: [0.045, 0.018], yaw: 0.9, lean: 0.22, coast: 0.25 }
 const stopV = Array.from({ length: 8 }, () => new THREE.Vector3()), stopQ = Array.from({ length: 2 }, () => new THREE.Quaternion())
@@ -47781,12 +47996,12 @@ const AIR_POSE = { takeoff: 0.27, liftVy: 0.6, turn: 0.3, rate: [0.7, 0.5, 1.25]
   land: [0.42, 0.1, -0.1, -0.6, -0.4, -0.12, -0.08, 0.18, 0.22] }
 
 const CAPE_ROWS = [0, 0.1, 0.25, 0.42, 0.52, 0.6, 0.68, 0.78, 0.93], CAPE_COLS = [-1, -0.5, 0, 0.5, 1]
-const CAPE_MAX = [1.7, 1, 1], CAPE_SLACK = 0.01, CAPE_ASIDE = 0.9, CAPE_ASIDE_FOOT = 0.06, CAPE_SWAY = 0.014, CAPE_STRIDE_SW = [0, 0.038, 0.052], CAPE_STRIDE_UP = [0, 0.065, 0.105], CAPE_STRIDE_LAG = 0.95, CAPE_STRIDE_WALK = 0.55, CAPE_SEAT = 0.45, CAPE_HIPS = [0, 0.5, 1]
+const CAPE_MAX = [1.7, 1, 1], CAPE_SLACK = 0.01, CAPE_ASIDE = 0.9, CAPE_ASIDE_FOOT = 0.06, CAPE_SWAY = 0.014, CAPE_STRIDE_SW = [0, 0.038, 0.052], CAPE_STRIDE_UP = [0, 0.065, 0.105], CAPE_STRIDE_LAG = 0.95, CAPE_STRIDE_WALK = 0.55, CAPE_SEAT_AT = [0.28, 0.05, 0.1, 0.18], CAPE_SEAT_FLAT = 0.3, CAPE_SEAT_MIN = 0.15, CAPE_HIPS = [0, 0.5, 1]
 const CAPE_IN = 0.002, CAPE_OUT = 0.006, CAPE_BAND = 0.03, CAPE_LYING = 0.7, CAPE_FOLD = 16
 const CAPE_WALK_BEND = [0.18, 0.24, 0.28], CAPE_RUN_BEND = [0.22, 0.64, 0.68], CAPE_TOP_W = [0.83, 0.83, 0.82], CAPE_RUN_WIDTH = [0.87, 0.88, 0.89], CAPE_OFF_BASE = 0, CAPE_OFF_MAX = 0.012, CAPE_OFF_RUN = 0, CAPE_OFF_RISE = 1.5, CAPE_LIFT_MAX = 0.3, CAPE_LIFT_MIN = 0.05, CAPE_SHIFT_MAX = 0.08, CAPE_KICK = 6, CAPE_W_MAX = 12, CAPE_RUN_HIPS = 0.9, CAPE_RUN_RIPPLE = [0.03, 0.08, 0.14], CAPE_RUN_RATE = 16
 const CAPE_CURL = 0.85, CAPE_MANTLE = [0.32, 0.13, 0.09, 0.17], CAPE_CLAV_KEEP = 0.5, CAPE_FLUTTER = 0.14, CAPE_FLUTTER_RATE = 19, CAPE_SWAVE = 0.20, CAPE_ROOT_REST = -0.30
 const CAPE_SOFT = 0.02, CAPE_SOFT_F = 0.25, CAPE_SOFT_IN = 0.04, CAPE_UP = 0, CAPE_ROOT_UP = 0.16, CAPE_ROOT_PLUMB = 0.227, CAPE_ROOT_LOW = 0.04, CAPE_ROOT_MAX = 1.0, CAPE_ROOT_FALL = 14, CAPE_AIR_IN = 9, CAPE_AIR_FALL = 7, CAPE_AIR_RISE = [0.04, -1.4, -1.2], CAPE_AIR_DROP = [0.12, 0.32, 0.36], CAPE_AIR_STIFF = 3, CAPE_AIR_WIDE = -0.1, CAPE_AIR_FLUTTER = 12, CAPE_AIR_WAVE = [0.04, 0.16, 0.24], CAPE_AIR_TRAIL = [0, 0.045, 0.02], CAPE_AIR_PLUNGE = [0.85, 0.8, 0.75], CAPE_AIR_PLUNGE_FROM = 11, CAPE_AIR_PLUNGE_OVER = 6, CAPE_AIR_FLAP = 19, CAPE_AIR_FLAPW = [0.08, 0.45, 0.6], CAPE_AIR_RIPPLE = 1, CAPE_AIR_RIPPLE_PLUNGE = 2.2, CAPE_AIR_GATHER = [0.2, 0.4, 0.45], CAPE_AIR_HANG = [9, 0.5, 0.3], CAPE_AIR_HANG_PLUNGE = 1.5, CAPE_UNDER = 4, CAPE_UNDER_REAL = 0.2, CAPE_DROOP = 0.9, CAPE_INERT = 0.85, CAPE_LIFT_RATE = 8, CAPE_ASIDE_RATE = 3, CAPE_RIM_CUT = 0.9
-const CAPE_VAULT_STIFF = 3, CAPE_VAULT_FRESH = 0.1, capeBk = new THREE.Vector3(), capeBk2 = new THREE.Vector3()
+const CAPE_VAULT_STIFF = 3, CAPE_VAULT_FRESH = 0.1, capeBk = new THREE.Vector3(), capeBk2 = new THREE.Vector3(), capeSeatP = new THREE.Vector3()
 const CAPE_WALL = 0.06, CAPE_WALL_NEAR = 1.5, CAPE_WALL_EDGE = 1.44, CAPE_WALL_RATE = 30, CAPE_WALL_HARD = 0.005, CAPE_WALL_HOLD = 0.5, CAPE_WALL_SEE = 1.3, CAPE_WALL_IN = 7.5, CAPE_WALL_OUT = 1.0, CAPE_WALL_AHEAD = 0.15, CAPE_WALL_EASE = 42, CAPE_WALL_JERK = 0.012, CAPE_WALL_BACK = 0.65, CAPE_SUB = 0.05, CAPE_SUB_MAX = 5
 const capeP = new THREE.Vector3(), capeX = new THREE.Vector3(), capeY = new THREE.Vector3(), capeM = new THREE.Matrix4(), capeR = new THREE.Quaternion(), capeL3 = new THREE.Matrix3()
 function capePoints(R) {
@@ -47811,6 +48026,7 @@ function capePoints(R) {
     return { D, B, L: new THREE.Vector3().crossVectors(B, D).normalize() }
   })
   const hinges = cape.map(j => capeP.setFromMatrixPosition(capeM.copy(first).multiply(sk.boneInverses[j].clone().invert())).y)
+  M.capeHem = Math.abs(bot - hinges[hinges.length - 1])
   const pts = []
   for (const f of CAPE_ROWS) {
     const aim = top + (bot - top) * f
@@ -72862,7 +73078,8 @@ function vendSigns(g) {
   g.scene.traverse(n => { if (!mat && n.isMesh && n.name.startsWith('v_') && n.material?.map?.image) mat = n.material })
   const img = mat?.map?.image
   if (!img) return
-  const W = img.width, H = img.height, cv = document.createElement('canvas'); cv.width = W; cv.height = H
+  const W = img.width, H = img.height, bitmap = !mat.map.flipY && typeof OffscreenCanvas === 'function'
+  const cv = bitmap ? new OffscreenCanvas(W, H) : document.createElement('canvas'); cv.width = W; cv.height = H
   const c2 = cv.getContext('2d'); c2.drawImage(img, 0, 0)
   const cw = W / 8, ch = cw / 2, paint = ['#9a2a20', '#1f3a5a', '#7a5a14', '#2a4a2a', '#5a1a3a']
   const names = [...VEND_TYPES.filter(t => !t.truck).map(t => t.k), 'lonchera', 'bbq']
@@ -72881,7 +73098,7 @@ function vendSigns(g) {
       c2.restore()
     }
   })
-  const tex = new THREE.CanvasTexture(cv)
+  const tex = new THREE.CanvasTexture(bitmap ? cv.transferToImageBitmap() : cv)
   tex.flipY = mat.map.flipY; tex.colorSpace = mat.map.colorSpace; tex.wrapS = mat.map.wrapS; tex.wrapT = mat.map.wrapT; tex.anisotropy = mat.map.anisotropy
   g.scene.traverse(n => { if (n.isMesh && n.material?.map === mat.map) n.material.map = tex })
 }
@@ -88035,71 +88252,62 @@ const RAIL_HALL_LOOK = [
   { wall: 0x4a4845, base: 0x2e2c2a, trim: 0x5b3f2c, floor: 0x43403b, floor2: 0x34322e, tread: 0x4f4c46, stair: 0x45423d, roof: 0x5a3a26, iron: 0x3a3937, shed: 0x63402b, deck: 0x44413d,
     rail: 0x6f7377, booth: 0x2a2725, bench: 0x2e2a26, pane: 0x161a1c, glow: 0xd6eeff, line: 0x7d7448, sign: 0x15100f } ]
 const RAIL_HALL_FINE = new Set(['stair', 'rail', 'post', 'booth', 'bench', 'landing', 'para', 'paraWall'])
-const RAIL_ART = { size: 1024, tags: 6, posters: 4, tag: [512, 170], poster: [256, 358], tagAspect: 3, posterAspect: 1.4, layers: 2 }
-function railArtUV(tag, i) {
-  const S = RAIL_ART.size, [cw, ch] = tag ? RAIL_ART.tag : RAIL_ART.poster, x = tag ? (i & 1) * cw : i * cw, y = tag ? (i >> 1) * ch : 3 * RAIL_ART.tag[1] + 2, p = 2
+const RAIL_ART = { file: 'rail_art.032d6b79.webp', size: 1024, tags: 6, posters: 6, tag: [512, 170], poster: [256, 256], tagAspect: 3, posterAspect: 1.4, layers: 2 }
+// Tags: 2 columns x 3 rows of 512x170 from the top. Posters: 4 columns of 256x256 from y=512, stored squashed (a wall quad 1.4x as tall
+// as wide restores them); cells 6 and 7 are the red-eye prints of posters 0 and 3. 2 px inset against mip bleed.
+function railArtUV(tag, i, eyes = FAUST_FACE_EYES) {
+  if (!tag && eyes === 'red' && (i === 0 || i === 3)) i = i ? 7 : 6
+  const S = RAIL_ART.size, [cw, ch] = tag ? RAIL_ART.tag : RAIL_ART.poster, x = tag ? (i & 1) * cw : (i & 3) * cw, y = tag ? (i >> 1) * ch : 512 + (i >> 2) * ch, p = 2
   return [(x + p) / S, 1 - (y + ch - p) / S, (x + cw - p) / S, 1 - (y + p) / S]
 }
-// One canvas for every station's graffiti (6 tags) and posters (4): drawn once per rail view, lit like the hall walls (the same lamp
-// hook as railMaterial; poster paper is aged dark in the canvas, tags keep full paint; Realistic swaps it for realPosterWallMaterial, Ink patches it like any standard material).
-function railArtAtlas() {
-  if (typeof document === 'undefined') return null
-  const S = RAIL_ART.size, cv = document.createElement('canvas'); cv.width = cv.height = S
-  const g = cv.getContext('2d'), hand = "'Maniak Hand','Marker Felt','Comic Sans MS',cursive", face = '"Maniak Display", Impact, "Arial Black", sans-serif'
-  const H = (i, k) => (Math.imul(i + 1, 0x9e3779b1) ^ Math.imul(k + 7, 0x85ebca6b)) >>> 8 & 1023
-  const fit = (t, size, max, f, w = '') => { let z = size; g.font = `${w}${z}px ${f}`; while (g.measureText(t).width > max && z > 10) g.font = `${w}${--z}px ${f}`; return z }
-  const tags = TEXT.world.subway.tags, cols = [['#d8342a', '#141012'], ['#e8d23a', '#2a1a4a'], ['#3ad8c8', '#101418'], ['#f2f2f2', '#c22a8a'], ['#8ce03c', '#14201a'], ['#e86a2a', '#1a1010']]
-  for (let i = 0; i < RAIL_ART.tags; i++) {
-    const [cw, ch] = RAIL_ART.tag, x = (i & 1) * cw, y = (i >> 1) * ch, [fill, edge] = cols[i], word = tags[i % tags.length]
-    g.save(); g.beginPath(); g.rect(x, y, cw, ch); g.clip(); g.translate(x + cw / 2, y + ch / 2); g.rotate(((i % 3) - 1) * 0.06)
-    const z = fit(word, 136, cw - 44, hand, '900 '); g.textAlign = 'center'; g.textBaseline = 'middle'; g.lineJoin = 'round'
-    g.lineWidth = Math.max(12, z * 0.24); g.strokeStyle = edge; g.strokeText(word, 0, 0)
-    g.shadowColor = fill; g.shadowBlur = 6; g.fillStyle = fill; g.fillText(word, 0, 0); g.shadowBlur = 0
-    const half = Math.min(cw - 60, g.measureText(word).width) / 2
-    for (let k = 0; k < 7; k++) { const dx = -half + (H(i, k) / 1023) * 2 * half, len = 10 + H(i, k + 20) % 34
-      g.fillStyle = fill; g.fillRect(dx, z * 0.28, 4, len); g.beginPath(); g.arc(dx + 2, z * 0.28 + len, 3.2, 0, 6.2832); g.fill() }
-    if (i >= 4) { g.strokeStyle = 'rgba(255,255,255,0.55)'; g.lineWidth = 3; g.beginPath(); g.moveTo(-half, -z * 0.42); g.lineTo(half, -z * 0.46); g.stroke() }
-    g.restore()
-  }
-  const P = TEXT.world.posters, papers = [['#c9bc9a', '#2a2018', '#8c3a2e'], ['#8c3a2e', '#efe2c4', '#1e1a16'], ['#2e3a52', '#efe0b8', '#c9a24a'], ['#d6cdb4', '#1e1e22', '#2e3a52']]
-  for (let i = 0; i < RAIL_ART.posters; i++) {
-    const [cw, ch] = RAIL_ART.poster, x = i * cw, y = 3 * RAIL_ART.tag[1] + 2, [bg, ink, acc] = papers[i], lines = P.slogans[i % P.slogans.length]
-    g.save(); g.beginPath(); g.rect(x, y, cw, ch); g.clip(); g.translate(x, y)
-    g.fillStyle = bg; g.fillRect(0, 0, cw, ch)
-    g.fillStyle = acc; g.fillRect(0, 0, cw, 46); g.fillRect(0, ch - 22, cw, 22)
-    if (i & 1) { g.beginPath(); g.arc(cw / 2, 132, 58, 0, 6.2832); g.fill(); g.fillStyle = bg; g.beginPath(); g.arc(cw / 2, 132, 38, 0, 6.2832); g.fill() }
-    else { g.beginPath(); g.moveTo(cw / 2, 66); g.lineTo(cw / 2 + 62, 196); g.lineTo(cw / 2 - 62, 196); g.closePath(); g.fill() }
-    g.fillStyle = ink; g.textAlign = 'center'; g.textBaseline = 'middle'
-    lines.forEach((t, k) => { fit(t, 44, cw - 30, face); g.fillText(t, cw / 2, 236 + k * 42) })
-    for (let k = 0; k < 900; k++) { const h = H(i * 977 + k, 3), px = h % cw, py = H(i, k * 5) % ch; g.fillStyle = k & 1 ? 'rgba(0,0,0,0.10)' : 'rgba(255,248,230,0.08)'; g.fillRect(px, py, 2 + k % 3, 2) }
-    const grime = g.createLinearGradient(0, ch * 0.55, 0, ch); grime.addColorStop(0, 'rgba(20,16,12,0)'); grime.addColorStop(1, 'rgba(20,16,12,0.38)'); g.fillStyle = grime; g.fillRect(0, 0, cw, ch)
-    g.globalCompositeOperation = 'destination-out'; g.beginPath()
-    const tear = (x0, y0, x1, y1, n, d) => { g.moveTo(x0, y0); for (let k = 1; k <= n; k++) { const t = k / n; g.lineTo(x0 + (x1 - x0) * t + (H(i, k + d) % 9 - 4), y0 + (y1 - y0) * t + (H(i, k + d + 50) % 9 - 4)) } }
-    if (i !== 2) { tear(cw, 0, cw - 70 - H(i, 9) % 40, 0, 6, 0); g.lineTo(cw, 60 + H(i, 8) % 50); g.closePath() }
-    tear(0, ch, 0, ch - 40 - H(i, 7) % 50, 5, 30); g.lineTo(50 + H(i, 6) % 40, ch); g.closePath(); g.fill()
-    g.globalCompositeOperation = 'source-over'
-    g.fillStyle = '#8a8f94'; for (const [sx, sy] of [[12, 10], [cw - 14, 10], [12, ch - 12]]) g.fillRect(sx, sy, 4, 4)
-    g.globalCompositeOperation = 'source-atop'; g.fillStyle = 'rgba(18,14,10,0.45)'; g.fillRect(0, 0, cw, ch); g.globalCompositeOperation = 'source-over'
-    g.restore()
-  }
-  const map = new THREE.CanvasTexture(cv); map.colorSpace = THREE.SRGBColorSpace; map.anisotropy = 4; map.userData.faustOwned = true
+// The station-hall art atlas (RAIL_ART.file): lit like the hall walls (the same lamp hook as railMaterial; Realistic swaps it for
+// realPosterWallMaterial, Ink patches it like any standard material). Fetched once per page; a failed load builds no art.
+let railArtBlob = null
+function railArtBytes() {
+  const get = base => fetch(base + RAIL_ART.file).then(r => r.ok ? r.blob() : Promise.reject(new Error('HTTP ' + r.status)))
+  return railArtBlob ||= get(RIG_BASE).catch(e => RIG_SITE && !location.href.startsWith(RIG_SITE) ? (assetNote(e, 'railArt'), get(RIG_SITE)) : Promise.reject(e))
+    .catch(e => { railArtBlob = null; throw e })
+}
+function* railArtAtlas(bytes) {
+  if (!bytes || typeof createImageBitmap === 'undefined') return null
+  const bitmap = yield bytes.then(blob => createImageBitmap(blob, { imageOrientation: 'flipY', premultiplyAlpha: 'none' })).catch(e => { reportError('asset', 'railArt', e, 'warn'); return null })
+  if (!bitmap) return null
+  const map = new THREE.Texture(bitmap); map.flipY = false; map.premultiplyAlpha = false; map.colorSpace = THREE.SRGBColorSpace; map.anisotropy = 4; map.userData.faustOwned = true; map.needsUpdate = true
+  map.addEventListener('dispose', () => bitmap.close?.())
+  yield* initTexturePaced(map)
   const mat = new THREE.MeshStandardMaterial({ map, roughness: 0.88, metalness: 0, alphaTest: 0.45, polygonOffset: true, polygonOffsetFactor: -1, polygonOffsetUnits: -4 })
   mat.onBeforeCompile = shader => faustLampHook(shader)
-  mat.customProgramCacheKey = () => 'faust-rail-art-1'
+  mat.customProgramCacheKey = () => 'faust-rail-art-2'
   return { mat }
 }
+const RAIL_ART_EYES = new Set()
+function railArtQuadUV(U, v, tag, cell, eyes) {
+  const [u0, v0, u1, v1] = railArtUV(tag, cell, eyes)
+  U.set([u0, v0, u1, v0, u1, v1, u0, v0, u1, v1, u0, v1], v * 2)
+}
+function railArtEyes() {
+  for (const ref of RAIL_ART_EYES) {
+    const mesh = ref.deref(), uv = mesh?.geometry?.attributes.uv
+    if (!uv) { RAIL_ART_EYES.delete(ref); continue }
+    for (const [v, cell] of mesh.userData.artEyes) railArtQuadUV(uv.array, v, false, cell)
+    uv.needsUpdate = true
+  }
+}
 function railArtMesh(list, mat) {
-  const n = list.length * 6, P = new Float32Array(n * 3), N = new Float32Array(n * 3), U = new Float32Array(n * 2)
+  const n = list.length * 6, P = new Float32Array(n * 3), N = new Float32Array(n * 3), U = new Float32Array(n * 2), eyes = []
   let v = 0
   for (const q of list) {
-    const corner = (i, j) => [q.c[0] + i * q.r[0] + j * q.up[0], q.c[1] + i * q.r[1] + j * q.up[1], q.c[2] + i * q.r[2] + j * q.up[2]], [u0, v0, u1, v1] = q.uv
-    for (const [i, j, uu, vv] of [[-1, -1, u0, v0], [1, -1, u1, v0], [1, 1, u1, v1], [-1, -1, u0, v0], [1, 1, u1, v1], [-1, 1, u0, v1]]) {
-      P.set(corner(i, j), v * 3); N.set(q.n, v * 3); U[v * 2] = uu; U[v * 2 + 1] = vv; v++
+    if (!q.tg && (q.cell === 0 || q.cell === 3)) eyes.push([v, q.cell])
+    railArtQuadUV(U, v, q.tg, q.cell)
+    const corner = (i, j) => [q.c[0] + i * q.r[0] + j * q.up[0], q.c[1] + i * q.r[1] + j * q.up[1], q.c[2] + i * q.r[2] + j * q.up[2]]
+    for (const [i, j] of [[-1, -1], [1, -1], [1, 1], [-1, -1], [1, 1], [-1, 1]]) {
+      P.set(corner(i, j), v * 3); N.set(q.n, v * 3); v++
     }
   }
   const g = new THREE.BufferGeometry()
   g.setAttribute('position', new THREE.BufferAttribute(P, 3)); g.setAttribute('normal', new THREE.BufferAttribute(N, 3)); g.setAttribute('uv', new THREE.BufferAttribute(U, 2)); g.computeBoundingSphere()
   const mesh = new THREE.Mesh(g, mat); mesh.castShadow = false; mesh.receiveShadow = true; mesh.name = 'rail hall art'
+  if (eyes.length) { mesh.userData.artEyes = eyes; RAIL_ART_EYES.add(new WeakRef(mesh)) }
   return mesh
 }
 function railHallBox(g, b) {
@@ -88167,7 +88375,7 @@ function railHallDress(t, geo, art = null) {
     }
     if (art) for (const q of put) {
       const c = W(q.ac, u + n * (0.008 + 0.006 * q.layer), q.yc), cs = Math.cos(q.rot), sn = Math.sin(q.rot)
-      art.push({ c, r: [Rt[0] * cs * q.w / 2, sn * q.w / 2, Rt[2] * cs * q.w / 2], up: [-Rt[0] * sn * q.h / 2, cs * q.h / 2, -Rt[2] * sn * q.h / 2], n: N, uv: railArtUV(q.tg, q.cell) })
+      art.push({ c, r: [Rt[0] * cs * q.w / 2, sn * q.w / 2, Rt[2] * cs * q.w / 2], up: [-Rt[0] * sn * q.h / 2, cs * q.h / 2, -Rt[2] * sn * q.h / 2], n: N, tg: q.tg, cell: q.cell })
     }
   }
   const drum = (k, a, u, y) => { const c = [0x5a2a1c, 0x2f4a3a, 0x3d3d40][rnd() * 3 | 0]; set(k, c, 0.5, 0.6)
@@ -88458,9 +88666,10 @@ function* railBuildPlain(S) {
     for (let i = 0; i < tiles.length; i++) if ((tiles[i].x - cx) ** 2 + (tiles[i].z - cz) ** 2 < nearR2) return true
     return false
   }
-  const signAtlas = railSignAtlas(S), artAtlas = railArtAtlas()
+  const signAtlas = railSignAtlas(S), artBytes = typeof fetch === 'undefined' ? null : railArtBytes()
+  let artAtlas = null, artTried = !artBytes
+  artBytes?.catch(() => {})
   if (signAtlas) view.owned.push(signAtlas.mat)
-  if (artAtlas) view.owned.push(artAtlas.mat)
   let wLook = activeLook || 'plain', wPend = lookPending?.name || '', signWarmed = false, artWarmed = false
   function* warmMats() {
     const probe = new THREE.Group(), pg = railGeo(); pg.set(0x808080, 0, 0.8); pg.box(0, 0, 0, 0.5, 0.5, 0.5); const box = pg.geometry()
@@ -88508,6 +88717,11 @@ function* railBuildPlain(S) {
       if (flick) view.flick.push(mesh); else view.regions.push(mesh)
       if (view.fallback[r.kind]) view.fallback[r.kind].push(mesh)
       yield
+    }
+    if (art.length && !artTried) {
+      artTried = true; artAtlas = yield* railArtAtlas(artBytes)
+      if (railState !== S || !S.view) { if (artAtlas) { artAtlas.mat.map.dispose(); artAtlas.mat.dispose() } return }
+      if (artAtlas) view.owned.push(artAtlas.mat)
     }
     if (artAtlas && art.length) {
       const lk = activeLook || 'plain', pk = lookPending?.name || ''
@@ -89653,7 +89867,7 @@ function hud(key, node, prop, value) {
   else if (prop[0] === '.') node.classList.toggle(prop.slice(1), value)
   else node.style[prop] = value
 }
-const lifts = new Set(), sits = new Map(), carries = new Set()
+const lifts = new Set(), sits = new Map(), carries = new Set(), driven = new Set()
 const WEATHER = {
   slot: 150000, blend: 30000, fade: 10000, dry: 100000, bolt: 5000,
   odds: [['clear', 0.4], ['rain', 0.28], ['storm', 0.12], ['fog', 0.2]],
@@ -90621,6 +90835,7 @@ function draw(dt, t) {
   for (const [s, p] of NET.objSeats) sits.set(p, [s >> 3, s & 7])
   if (isHost) for (const o of SIM.objs) o.riders?.forEach((p, i) => { if (p !== undefined) sits.set(p, [o.id, i, o]) })
   else { const s = seatOf(me); sits.delete(NET.myId); if (s || me.ride) sits.set(NET.myId, s ? [s[0].id, s[1], s[0]] : me.ride) }
+  driven.clear(); for (const s of sits.values()) if (s[1] === 0) driven.add(s[0])
   background.sec('holds')
   const meMesh = avatarFor(NET.myId, looksCid(me), me.cap | 0), fpView = RENDER.firstPerson || rageViewOn(me)
   background.sec('me avatar')
