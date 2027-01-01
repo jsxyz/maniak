@@ -42353,7 +42353,7 @@ function startupWarmRoots(includeFx = true) {
   const vis = []
   scene.traverseVisible(o => { if (o !== scene && o.material) vis.push(o) })
   const rigs = !includeFx && typeof MODELS !== 'undefined' && Object.values(MODELS).some(M => M?.kind === 'rig' && M.proto) ? rigWarmProbe() : null
-  return [{ name: 'visible', userData: {}, children: vis }, faustState?.skyScene, faustState?.skyOccluder, includeFx ? fxWarmed : rigs].filter(Boolean)
+  return [{ name: 'visible', userData: {}, children: vis }, faustState?.skyScene, faustState?.skyOccluder, includeFx ? fxWarmed : rigs, !includeFx && goreStartRoot()].filter(Boolean)
 }
 function bootLookDims(name) {
   const Q = QUALITY[settings.quality] || QUALITY.high
@@ -51073,8 +51073,18 @@ function goreWetMat() {
  diffuseColor.rgb = goreCol;
  diffuseColor.a *= goreA * vGoreK.y;`)
       .replace('#include <emissivemap_fragment>', '#include <emissivemap_fragment>\n totalEmissiveRadiance += goreCol * 0.1 * goreReal * goreA;')
-      .replace('#include <roughnessmap_fragment>', '#include <roughnessmap_fragment>\n roughnessFactor = mix(0.2, 0.6, goreDy) + 0.45 * (1.0 - smoothstep(0.35, 0.85, goreTh)) - 0.12 * vGoreK.z;')
-      .replace('#include <aomap_fragment>', '#include <aomap_fragment>\n vec3 goreSp = mix(goreRim * 1.6, vec3(0.6), 0.25) * (0.35 + 0.25 * smoothstep(0.4, 0.9, goreTh)) * (1.0 + vGoreK.z * (0.8 + 1.2 * goreReal) * (1.0 - goreDy));\n reflectedLight.directSpecular *= goreSp; reflectedLight.indirectSpecular *= goreSp;')
+      .replace('#include <roughnessmap_fragment>', '#include <roughnessmap_fragment>\n roughnessFactor = mix(mix(0.2, 0.6, goreDy) + 0.45 * (1.0 - smoothstep(0.2, 0.6, goreTh)) - 0.12 * vGoreK.z, mix(0.2, 0.6, goreDy) + 0.45 * (1.0 - smoothstep(0.35, 0.85, goreTh)) - 0.12 * vGoreK.z, goreInk);')
+      .replace('#include <aomap_fragment>', `#include <aomap_fragment>
+ vec3 goreSpL = mix(goreRim * 1.6, vec3(0.6), 0.25) * (0.35 + 0.25 * smoothstep(0.4, 0.9, goreTh)) * (1.0 + vGoreK.z * (0.8 + 1.2 * goreReal) * (1.0 - goreDy)), goreDsL = reflectedLight.directSpecular * goreSpL, goreIsL = reflectedLight.indirectSpecular * goreSpL;
+ float goreGl = (0.35 + 0.65 * smoothstep(0.3, 0.7, goreTh)) * (1.0 + vGoreK.z * (0.8 + 1.2 * goreReal) * (1.0 - goreDy)), goreNv = saturate(dot(normal, geometryViewDir));
+ float goreHs = dot(max(reflectedLight.directSpecular, vec3(0.0)), vec3(0.2126, 0.7152, 0.0722)) * goreGl * goreNv / (1.0 + 24.0 * pow(1.0 - goreNv, 5.0));
+ #if NUM_DIR_LIGHTS > 0
+ goreHs *= 1.6 / max(dot(directionalLights[0].color, vec3(0.2126, 0.7152, 0.0722)), 0.2);
+ #endif
+ float goreHx = goreHs * goreHs / (3.0 * 3.0), goreHt = goreHx / (1.0 + goreHx), goreHp = smoothstep(0.42, 0.62, goreHt), goreCut = 0.5 * goreHp * (1.0 - goreInk);
+ reflectedLight.directSpecular = mix(vec3(1.0, 0.94, 0.9) * (0.9 * goreHp * goreHt), goreDsL, goreInk);
+ reflectedLight.directDiffuse *= 1.0 - goreCut; reflectedLight.indirectDiffuse *= 1.0 - goreCut;
+ reflectedLight.indirectSpecular = mix(min(reflectedLight.indirectSpecular * goreGl, vec3(0.08)) * mix(goreRim * 1.6, vec3(0.6), 0.25), goreIsL, goreInk);`)
       .replace('#include <normal_fragment_maps>', `#include <normal_fragment_maps>
  {
   vec3 goreSx = normalize(dFdx(-vViewPosition)), goreSy = normalize(dFdy(-vViewPosition));
@@ -51085,7 +51095,7 @@ function goreWetMat() {
   normal = normalize(abs(goreDet) * normal - goreGr);
  }`)
   }
-  m.customProgramCacheKey = () => 'gore-wet-3'
+  m.customProgramCacheKey = () => 'gore-wet-6'
   return m
 }
 const goreCrackMat = () => goreCrack ||= new THREE.MeshBasicMaterial({ map: goreTex('crack'), transparent: true, depthWrite: false, toneMapped: false, alphaTest: 0.02, polygonOffset: true, polygonOffsetFactor: -2, polygonOffsetUnits: -2 })
@@ -52333,6 +52343,11 @@ function goreWarm() {
     if (K) out.push(limbLook(K))
     return out
   } catch (e) { reportError('gore', 'warm', e, 'warn'); return [] }
+}
+let goreStart = null
+function goreStartRoot() {
+  try { goreStart ||= new THREE.InstancedMesh(goreDecalGeo(1), goreWetMat(), 1) } catch (e) { reportError('gore', 'startRoot', e, 'warn') }
+  return goreStart && { name: 'blood', userData: {}, children: [goreStart] }
 }
 function goreBones(a, R) {
   const m = a.goreMask | 0
