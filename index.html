@@ -27793,6 +27793,8 @@ function subwayFrame(cam) {
       const U = subUnit(plan, w[1]), t = performance.now(), group = yield* subDrawSteps(U)
       Z.stats.maxDrawStepMs = Math.max(Z.stats.maxDrawStepMs, performance.now() - t)
       if (subState !== Z) { group.traverse(n => n.geometry?.dispose()); return }
+      yield* uploadTextures(group)
+      if (subState !== Z) { group.traverse(n => n.geometry?.dispose()); return }
       root.add(group); still(group); Z.drawn.set(key, { group, seen: performance.now(), kind: w[1].kind }); Z.stats.drawn++
     }, { valid: () => subState === Z, priority: () => { const r = w[1].rect, c = camera?.position;
       return c && Math.hypot(Math.max(r[0] - c.x, c.x - r[1], 0), Math.max(r[2] - c.z, c.z - r[3], 0)) < 40 ? 3.5 : 2 } }).catch(e => frameFailed('subway', e)).finally(() => Z.pending.delete(key))
@@ -71976,11 +71978,17 @@ function vendSpillDraw(kit, s) {
   const bk = s.key + (VEND.ds - DS_PROP) * 4294967296, b = dsState?.all?.get(bk)
   if (b) vendSpillPile(kit, s, bk, ((b.info & 1023) - 512) / 10, ((b.info >> 10 & 1023) - 512) / 10)
 }
-let vendEarly = null, vendG0 = null, vendG0Fail = false
+let vendEarly = null, vendEarlyNext = null, vendG0 = null, vendG0Fail = false
 function vendEarlyLoad() {
   if (vendG0 !== null) return
   vendG0 = false; rigLoader()
-  vendFetch().then(g => { if (g) { vendSigns(g); vendG0 = g } else vendG0Fail = true }).catch(() => { vendG0Fail = true })
+  vendFetch().then(g => {
+    if (!g) { vendG0Fail = true; return }
+    vendSigns(g)
+    let set = null
+    return background.run('vend-early-warm', function* () { set = vendEarlySet(g); yield* slPrepStage(set.root, []) }, { gpu: true, priority: slKitPrio })
+      .catch(e => reportError('shader', 'vendEarlyWarm', e, 'warn')).then(() => { vendG0 = g; vendEarlyNext = set })
+  }).catch(() => { vendG0Fail = true })
 }
 function vendStandInMap(geos) {
   const ix = new Map(), c = new THREE.Color(), hexOf = (a, i) => c.setRGB(a[i], a[i + 1], a[i + 2]).getHex()
@@ -72009,9 +72017,8 @@ function vendEarlyBinTick() {
     b.set.map?.dispose(); vendEarlyBin.splice(i, 1)
   }
 }
-function vendEarlyBuild() {
-  vendEarlyFree()
-  const root = new THREE.Group(), ims = new Map(), V = {}, all = [], g = vendG0 || null, need = []
+function vendEarlySet(g) {
+  const root = new THREE.Group(), ims = new Map(), V = {}, all = [], need = []
   for (const t of VEND_TYPES) if (!t.truck) { const im = g && slPart(g, 'v_' + t.k, 32, false); if (im) { ims.set(t.k, im); all.push(im); root.add(im) } else need.push(t) }
   let map = null
   if (need.length) {
@@ -72027,15 +72034,20 @@ function vendEarlyBuild() {
       root.add(im) })
   }
   if (g) for (const [nm, key] of [['v_lonchera', 'lonchera'], ['v_lonchera_wheel', 'loncheraWheel']]) for (const lod of ['', '_lod1']) { const im = slPart(g, nm + lod, 96, false); if (im) { V[key + lod] = im; all.push(im); root.add(im) } }
-  objGroup.add(root); vendEarly = { root, ims, V, all, real: !!g, map }
+  return { root, ims, V, all, map }
+}
+function vendEarlyBuild(set) {
+  vendEarlyFree()
+  vendEarly = set; objGroup.add(set.root)
 }
 function vendEarlyFrame() {
   if (vendEarlyBin.length) vendEarlyBinTick()
   const F = faustState
   if (!F || !LV.faust || renderHeadless || !camera || !objGroup) return
-  if (slKit?.vend) { vendEarlyFree(); return }
+  if (slKit?.vend) { vendEarlyFree(); if (vendEarlyNext) { vendEarlyBin.push({ set: vendEarlyNext, n: 1 }); vendEarlyNext = null } return }
   vendEarlyLoad()
-  if (!vendEarly || (vendG0 && !vendEarly.real)) vendEarlyBuild()
+  if (vendEarlyNext) { vendEarlyBuild(vendEarlyNext); vendEarlyNext = null }
+  else if (!vendEarly) vendEarlyBuild(vendEarlySet(vendG0 || null))
   vendEarly.root.visible = true
   for (const im of vendEarly.all) im.count = 0
   const cx = camera.position.x, cz = camera.position.z, A = F.S * 48, R = VEND.early
