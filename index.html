@@ -58463,7 +58463,7 @@ delete self.window; delete self.document
 { const f = self.fetch; self.fetch = (u, o) => f(typeof u === 'string' ? new URL(u, self.simBase).href : u, o) };
 `
 const simView = () => !!NET.simWorker && !isHost
-const VIEW_GAIN = 0.25, VIEW_GAIN_MS = 6, VIEW_SNAP_MS = 250, VIEW_PAD_MS = 2, VIEW_KEEP = 24, VIEW_AHEAD_MS = 40
+const VIEW_GAIN = 0.25, VIEW_GAIN_MS = 6, VIEW_SNAP_MS = 1000, VIEW_PAD_MS = 2, VIEW_KEEP = 24, VIEW_AHEAD_MS = 40
 const simAsk = (name, ...args) => new Promise(ok => { const id = ++NET.simAskN; NET.simAsks.set(id, ok); NET.simWorker.postMessage(['ask', id, NET.simLocal, name, args]) })
 const SIM_PAGE_CMDS = new Set(['shadercheck', 'sound', 'go', 'drive', 'motion'])
 const simRuns = (name, rest) => { const C = commandOf(name); return !!C && (String(C.help).startsWith('host only') && !SIM_PAGE_CMDS.has(name) || name === 'seed' && !!rest) }
@@ -59180,6 +59180,19 @@ function viewPose(c, v) {
   c.ceil = v.anim === 4 && !!C?.climb && !C.wallRun && ceilAbove(v.x, v.y, v.z, C.r, 0.1)
   c.wy = v.anim === 4 && C?.wallRun ? wallYawAt(v.x, v.y, v.z, C.h + C.r + 0.4) : undefined
 }
+// The lead samples taken while the Worker sends nothing measure its silence, not the delivery delay, and would hold the drawn clock back for the whole window after it catches up: a silence over FRAME_STARVED_MS takes no samples, and when the Worker is heard again the samples since its last row are dropped.
+let viewQuietSnap = 0, viewQuietAt = 0
+function viewQuiet(t) {
+  const a = NET.viewLeads
+  if (NET.snapLastT !== viewQuietSnap) {
+    if (viewQuietAt && t - viewQuietAt > FRAME_STARVED_MS) {
+      let i = a.length - 2
+      while (i > 0 && a[i - 2] > viewQuietAt) i -= 2
+      a.splice(i, a.length - 2 - i)
+    }
+    viewQuietSnap = NET.snapLastT; viewQuietAt = t
+  } else if (t - viewQuietAt > FRAME_STARVED_MS) a.length -= 2
+}
 const viewLeadTop = []
 function viewLeadPick() {
   const a = NET.viewLeads, n = a.length >> 1, m = n - Math.floor((n - 1) * 0.95), top = viewLeadTop
@@ -59207,7 +59220,11 @@ function viewClock(r, t) {
   if (!NET.buf.length || !NET.snapLastT) return r + step
   NET.viewLeads.push(t, t - NET.snapLastT)
   while (NET.viewLeads[0] < t - 2000) NET.viewLeads.splice(0, 2)
-  const want = t - viewLeadPick() - VIEW_PAD_MS, gap = want - r - step
+  viewQuiet(t)
+  const lead = viewLeadPick()
+  if (lead === undefined) return r + step
+  // A lead that changed is met by slewing the drawn clock at a bounded share of real time, never by stepping it back; only a gap too large to slew (a reset) is set at once.
+  const want = t - lead - VIEW_PAD_MS, gap = want - r - step
   if (Math.abs(gap) > VIEW_SNAP_MS) return want
   const most = Math.min(VIEW_GAIN * step, VIEW_GAIN_MS)
   return r + step + clamp(gap * (1 - Math.exp(-step / 1000 * SYNC_RATE)), -most, most)
@@ -89721,7 +89738,7 @@ function draw(dt, t) {
     if (simView()) NET.renderT = viewClock(NET.renderT, t)
     else {
     NET.renderT += dt * 1000
-    if (NET.buf.length) NET.renderT += ((t - NET.offBase - NET.interpD) - NET.renderT) * (1 - Math.exp(-dt * SYNC_RATE))
+    if (NET.buf.length) NET.renderT += Math.max(-VIEW_GAIN * dt * 1000, ((t - NET.offBase - NET.interpD) - NET.renderT) * (1 - Math.exp(-dt * SYNC_RATE)))
     }
     // The Worker host's own page runs no sim: it loads the carriers near its player itself and keeps them at the drawn pose.
     drawCarrierPrev = simView() ? NaN : carrierT
