@@ -3734,8 +3734,8 @@ const rigStrike = (M, name) => !!M.strikes?.test(name) || !!M.strikesLow && Obje
 const rigStrikeClip = (M, a, name) => a.strikeLow && M.strikesLow?.[name] && rigClip(M, M.strikesLow[name]) || rigClip(M, name)
 const RIG_WIND_FADE_MS = 150
 const rigWindOn = (o, t, c, ct0) => !!(o?.wind && o.clip === c && Math.abs(overCt(o, t) - ct0) < 0.03)
-const rigFrom = (M, o, t, next) => !o || o.hit || !M.boxGuard && !rigStrike(M, o.clip.name) && !(o.wind && o.clip === next) ? null : t - o.at < 90 ? o.from || null :
-  { clip: o.clip, ct: o.wind || M.boxGuard && o.knots ? overCt(o, t) : Math.min(o.clip.duration, o.clock ?? o.t0 + (t - o.at) / 1000 * (o.speed || 1)) }
+const rigFrom = (M, o, t, next) => !o || o.hit || !M.boxGuard && !rigStrike(M, o.clip.name) && !o.wind ? null : t - o.at < 90 ? o.from || null :
+  { clip: o.clip, w: o.drawnW ?? 1, ct: o.wind || M.boxGuard && o.knots ? overCt(o, t) : Math.min(o.clip.duration, o.clock ?? o.t0 + (t - o.at) / 1000 * (o.speed || 1)) }
 function rigStopState(R) {
   return R.stopState ||= {
     active: false, px: NaN, pz: NaN, fv: 0,
@@ -4079,7 +4079,9 @@ function rigAnimate(a, want, dt, t) {
     R.plantPh = ph
   } else R.plantPh = undefined
   const HG = GUNS[a.heldGun], upper = hold === 'lift' ? rigClip(M, K.lift) : a.held?.visible && !(a.dying >= 0) && !down && !stag && !M.dances ? rigClip(M, M.aims?.[HG?.grip] ?? M.aims?.[HG?.name] ?? K.aim) : null
-  if (upper) rigPose(R, upper, (t / 1000) % upper.duration, 1, RIG_UPPER)
+  if (a.botId && hold !== 'lift') { R.aimW = a.dying >= 0 || down ? 0 : clamp((R.aimW ?? (upper ? 1 : 0)) + (upper ? dt || 0 : -(dt || 0)) / 0.15, 0, 1); if (upper) R.aimC = upper }
+  const aimC = upper || (a.botId && hold !== 'lift' && R.aimW > 0 ? R.aimC : null)
+  if (aimC) rigPose(R, aimC, (t / 1000) % aimC.duration, a.botId && hold !== 'lift' ? R.aimW : 1, RIG_UPPER)
   if (M.boxGuard && R.name === K.idle && R.base && !(a.dying >= 0)) { const c = rigClip(M, K.idle); if (c) rigPose(R, c, R.base.time, R.base.getEffectiveWeight(), null) }
   const boxRun = M.boxGuard && !(a.dying >= 0) && (R.name === K.walk || R.name === K.run || R.name === K.sprint) ? rigClip(M, K.idle) : null
   R.boxArms = M.boxGuard ? clamp((R.boxArms || 0) + (boxRun ? dt : -dt) / 0.15, 0, 1) : 0
@@ -4120,10 +4122,11 @@ function rigAnimate(a, want, dt, t) {
     R.saySeen = a.sayAt; const clip = rigClip(M, M.demand)
     if (clip && !(R.over && !R.over.hit && !R.over.settle)) R.over = { clip, t0: 0, at: t, speed: 1 }
   }
-  if (!down && !(stag && K.recover) && a.struckAt !== undefined && a.struckAt !== R.struckSeen && t - a.struckAt < 200 && K.hits && !(R.over && !R.over.hit && !R.over.settle)) {
+  if (stag && a.botId && R.over?.wind && !R.over.cut) { R.over.cut = true; R.over.until = Math.min(R.over.until, t + RIG_WIND_FADE_MS) }
+  if (!down && !(stag && K.recover) && a.struckAt !== undefined && a.struckAt !== R.struckSeen && t - a.struckAt < 200 && K.hits && !(R.over && !R.over.hit && !R.over.settle && !R.over.cut)) {
     R.struckSeen = a.struckAt
-    const pick = stag ? K.hits[0] : K.hits[(R.hitN = (R.hitN || 0) + 1) % K.hits.length], clip = rigClip(M, pick), st = clip?.name === 'stagger'
-    if (clip) R.over = { clip, t0: st ? 0.05 : 0.04, at: t, until: st ? t + 360 : undefined, hit: true, snap: true, w: a.spec.poise ? (stag || a.struckDmg >= 15 ? 0.85 : 0.7) : 0.9, speed: a.spec.poise ? 1.3 : 1.25 }
+    const pick = stag ? K.hits[0] : K.hits[(R.hitN = (R.hitN || 0) + 1) % K.hits.length], clip = rigClip(M, pick), st = clip?.name === 'stagger', cut = R.over?.cut ? R.over : null
+    if (clip) R.over = { clip, t0: st ? 0.05 : 0.04, at: t, until: st ? t + 360 : undefined, hit: true, snap: !cut, from: cut ? { clip: cut.clip, ct: overCt(cut, t), w: cut.drawnW ?? 1 } : undefined, w: a.spec.poise ? (stag || a.struckDmg >= 15 ? 0.85 : 0.7) : 0.9, speed: a.spec.poise ? 1.3 : 1.25 }
   }
   if (a.whistleAt !== undefined && a.whistleAt !== R.whistleSeen && t - a.whistleAt < 600 && !(a.dying >= 0)) {
     R.whistleSeen = a.whistleAt; const clip = rigClip(M, MANIAK_CAR.whistle.clip); if (clip) R.over = { clip, t0: Math.max(0, (t - a.whistleAt) / 1000), at: t }
@@ -4148,9 +4151,9 @@ function rigAnimate(a, want, dt, t) {
     else {
       if (o.blow && a.strikeStage !== 3 && t - o.at > 140 && (a.v || 0) > 1.2) o.cutAt ??= t
       const w = o.w ?? 1, out = Math.min(1, d > 0 ? (d - ct) / 0.15 : 1, o.until !== undefined ? (o.until - t) / 150 : 1, o.cutAt !== undefined ? Math.max(0, 1 - (t - o.cutAt) / 110) : 1)
-      if (o.from && t - o.at < (o.blow ? 40 : 90)) draw(o.from.clip, o.from.ct, 1, 0)
+      if (o.from && t - o.at < (o.blow ? 40 : 90)) draw(o.from.clip, o.from.ct, o.from.w ?? 1, 0)
       overW = w * Math.min(1, o.snap ? 1 : (t - o.at) / (o.ramp || (o.from ? 90 : 60)), out)
-      draw(o.clip, ct, overW, w * out)
+      draw(o.clip, ct, overW, w * out); o.drawnW = overW
     }
   } else if (a.dying >= 0) R.over = null
   if (M.posture) {
@@ -33919,9 +33922,9 @@ const BACKSWING_GUN = gunNamed('Backswing'), GUARD_GUN = gunNamed('Guard'), REEL
 function guardThink(b, spec, tgt, dist, los, toYaw, dt) {
   const ai = b.ai, P = GUARD, g = ai.gd ||= { up: false, cue: 0, broken: 0, counter: 0, swing: P.swing[0] }
   g.up = false
-  if (b.kdT > 0) return null
+  if (b.kdT > 0) { g.atk = 0; g.atkOn = false; return null }
   if (g.broken > 0) { g.broken -= dt; return null }
-  if ((!los || dist > P.near) && !ai.pin) return null
+  if ((!los || dist > P.near) && !ai.pin) { g.atk = 0; g.atkOn = false; return null }
   const yaw = roleFace(b, toYaw, dt, 1, GUARD.rate), G = GUNS[gunNamed([spec.atk].flat()[0])]
   if (g.counter > 0 && (g.counter -= dt) <= 0) g.swing = 0
   if (g.atkOn) {
@@ -46234,8 +46237,11 @@ function* bodySteps(M, id, cid, key, C) {
 function avatarFor(id, cid, cap, body) {
   const a = avatars.get(id) || (botCorpseDue.size ? botCorpseHand(id, cid) : undefined)
   if (a && a.cid === cid) { const M = modelFor(id, cid); if (a.src === M && a.model === (M.kind === 'built' || !!M.proto)) { updateCap(a, cap, id); return a.mesh } }
-  return drain(avatarSteps(id, cid, cap, body))
+  const was = avatars.get(id), mesh = drain(avatarSteps(id, cid, cap, body)), b = avatars.get(id)
+  if (was && b && b !== was && was.cid === cid) for (const k of AVATAR_CUES) if (was[k] !== undefined && b[k] === undefined) b[k] = was[k]
+  return mesh
 }
+const AVATAR_CUES = ['chargeAt', 'chargeGun', 'strikeLow', 'strikePitch', 'fightAt', 'shotAt', 'shotGun', 'strikeStage', 'strikeStep', 'strikeAt3', 'assistYaw', 'assistAt']
 function* avatarSteps(id, cid, cap, body) {
   const M = modelFor(id, cid)
   const prof = profOf(id, cid)
@@ -48049,9 +48055,15 @@ function heldGun(id, state, t) {
   return GUNS[a?.shotGun]?.heldMs > t - a.shotAt ? a.shotGun : Number.isInteger(state.gun) && GUNS[state.gun] ? state.gun : handsOf(GAME.participant(id, a.cid))
 }
 const leanQ = [new THREE.Quaternion(), new THREE.Quaternion()], leanV = new THREE.Vector3()
-function leanHeld(a, held, G, t) {
+function leanHeld(a, held, G, t, bot) {
   const R = a.rig, o = R.over, ct = o && (o.clock ?? o.t0 + (t - o.at) / 1000 * (o.speed || 1))
-  const w = 1 - (o && !o.hit && ct < o.clip.duration ? clamp(Math.min((t - o.at) / 60, (o.clip.duration - ct) / 0.15), 0, 1) : 0)
+  let s = o && !o.hit && ct < o.clip.duration ? clamp(Math.min((t - o.at) / 60, (o.clip.duration - ct) / 0.15), 0, 1) : 0
+  if (bot) {
+    if (o !== a.leanO) { a.leanO = o; a.leanS0 = a.leanS ?? 0; a.leanAt = t }
+    s = !o || o.hit ? Math.max(0, a.leanS0 - (t - a.leanAt) / 90) : ct < o.clip.duration ? Math.min(Math.max(s, a.leanS0), clamp(Math.min((o.clip.duration - ct) / 0.15, o.until !== undefined ? (o.until - t) / 150 : 1), 0, 1)) : 0
+    a.leanS = s
+  }
+  const w = 1 - s
   if (w <= 0) return
   R.inst.getWorldQuaternion(leanQ[0])
   held.quaternion.premultiply(leanQ[1].setFromAxisAngle(leanV.set(0, 0, 1).applyQuaternion(leanQ[0]), G.lean[1] * w))
@@ -48171,7 +48183,7 @@ function drawHeld(id, state, t, view = null, fade = 1) {
     if (view || !(a.socket?.rest && a.rig?.M.punches?.[G.punch])) held.rotateZ(-Math.sin(Math.min(1, age / 300) * Math.PI))
   }
   else held.rotateX(kick * 0.10)
-  if (G.lean && !view && a.rig && !a.rig.M.gripAs) leanHeld(a, held, G, t)
+  if (G.lean && !view && a.rig && !a.rig.M.gripAs) leanHeld(a, held, G, t, id >= BOT_ID0)
   if (G.offGrip !== undefined && !view && a.rig) offHand(a, held, G)
   if (held.userData.paired && !view) {
     const other = held.children[1]
@@ -51741,6 +51753,7 @@ GORE.codes[6] = f => { if (!isHost && Number.isInteger(f[12]) && f[12] >= 0) GOR
 GORE.codes[7] = f => goreVehQueue(Number.isInteger(f[12]) ? f[12] : undefined, f[0], f[1], f[2], f[3], f[5], f[10])
 GAME.gore = GORE
 function hostFx(f) { if (isHost) tracers.push(f); if (!NET.serving) fxEvent(f) }
+const chargeLate = new Map()
 function addTracers(list, t) {
   list = goreIntake(list, t)
   if (list.some(f => f[7] === 6 || f[7] === 7)) list = boomTake(list, liveTracers)
@@ -51780,6 +51793,7 @@ function addTracers(list, t) {
     } else slash = null
     if(f[7]===10){chainImpactBurst(f,t);continue}
     const a = avatars.get(f[8])
+    if (!a && f[9] === 1 && G && (G.charge === 'palms' || G.hayWind || G.wind) && !(f[7] === 4 || f[7] === 5 || f[7] === 6 || f[7] === 9 || f[7] === 12 || G.mount)) { for (const [k, v] of chargeLate) if (t - v.at > 2000) chargeLate.delete(k); chargeLate.set(f[8], { at: f.firedAt ?? t, gun: f[6], low: f[10] === 1, pitch: G.hayWind ? Math.asin(clamp(f[4] - f[1], -1, 1)) : undefined }); continue }
     if (!a || f[7] === 4 || f[7] === 5 || f[7] === 6 || f[7] === 9 || f[7] === 12 || G?.mount) continue
     a.fightAt = f.firedAt ?? t
     if (f[9] === 1) {
@@ -65167,6 +65181,7 @@ const looksCid = c => looksCidOf(c.cid, c.disguised)
 function lockInput(c, inp) {
   if (c.smk > 0 || c.kdT > 0.18) return { ...inp, f: 0, r: 0, j: false, fire: false, alt: false, descend: false, sprint: false, use: false, grip: false, sw: false, sh: false }
   if (isFaustBoss(c) && (c.stagT > 0 || (c.faustRecUntil || 0) > (tickAt || now()))) return { ...inp, f: 0, r: 0, j: false, fire: false, alt: false, descend: false, sprint: false, use: false, grip: false, sw: false, sh: false, yaw: c.yaw, pitch: 0 }
+  if (c.id >= BOT_ID0 && c.stagT > 0 && GUNS[c.gun]?.windup && (inp.fire || inp.alt)) return { ...inp, fire: false, alt: false }
   if (c.chgT > 0) return { ...inp, fire: false, alt: false, descend: false }
   return inp
 }
@@ -89813,6 +89828,7 @@ function draw(dt, t) {
   for (const o of others) try {
     live.add(o.id)
     const m = avatarFor(o.id, o.cid, o.cap | 0)
+    if (chargeLate.size && chargeLate.has(o.id)) { const L = chargeLate.get(o.id), a = avatars.get(o.id); chargeLate.delete(o.id); if (a && t - L.at < 2000) { a.chargeAt = L.at; a.chargeGun = L.gun; a.strikeLow = L.low; a.fightAt = L.at; if (L.pitch !== undefined) a.strikePitch = L.pitch } }
     background.acc('avatarFor')
     bodyState(o.id, o, t)
     background.acc('bodyState')
@@ -89831,7 +89847,7 @@ function draw(dt, t) {
     avatars.get(o.id).chainState = o.chainNet;
     avatars.get(o.id).hayAge = o.hayAge || 0;
     avatars.get(o.id).kdT = o.kdT || 0;
-    avatars.get(o.id).stagT = o.stagT || 0
+    avatars.get(o.id).stagT = o.stagT || 0; avatars.get(o.id).botId = o.id >= BOT_ID0
     const ticks = isHost ? tickSamples.get(o.id) || [] : undefined
     m.rotation.y = GAME.view.faceYaw(o.id, o, o.anim || 0, false, t, dt, false, ticks)
     const rpo = rappelYaw(o.chainNet)
