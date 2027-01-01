@@ -26161,57 +26161,126 @@ function* bufferSlicesPaced(calls) {
     }
   }
 }
-const texPacing = new WeakSet()
+const texPacing = new WeakSet(), texSlices = new Map(), TEX_SLICE_STATS = { opened: 0, done: 0, cutoffs: 0, resends: 0, dropped: 0, joins: 0 }
+function texLevelClamp(glTex, max) {
+  const gl = renderer?.getContext()
+  if (!gl || !glSliceHooks || gl.isContextLost() || !gl.isTexture(glTex)) return
+  const unbind = glSliceHooks.bind(glTex)
+  try { gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAX_LEVEL, max) } finally { unbind() }
+}
+function texMipsBuild(glTex) {
+  const gl = renderer?.getContext()
+  if (!gl || !glSliceHooks || gl.isContextLost() || !gl.isTexture(glTex)) return
+  const unbind = glSliceHooks.bind(glTex)
+  try { gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAX_LEVEL, 1000); gl.generateMipmap(gl.TEXTURE_2D) } finally { unbind() }
+}
+function texSliceDrop(texture, gone = false) {
+  const S = texSlices.get(texture)
+  if (!S) return
+  texSlices.delete(texture); texPacing.delete(texture); texture.removeEventListener('dispose', S.onDispose)
+  for (const c of S.calls) c.bm?.then(b => b?.close())
+  if (!gone && S.mips) for (const c of S.calls) if (!c.mipsDone) texMipsBuild(c.glTex)
+}
+function texSliceOpen(texture) { return texSlices.has(texture) }
+function texSliceResend() {
+  if (![...texSlices.values()].some(S => !S.runners)) return
+  background.run('tex-resend', function* () {
+    for (const [t, S] of [...texSlices]) if (texSlices.get(t) === S && !S.runners) { TEX_SLICE_STATS.resends++; yield* initTexturePaced(t) }
+  }, { gpu: true, priority: 2.6 })
+    .catch(e => reportError('gpu', 'texResend', e, 'warn'))
+    .finally(() => { if ([...texSlices.values()].some(S => !S.runners)) setTimeout(texSliceResend, 1000) })
+}
+function texSliceStats() {
+  return { v: 1, ...TEX_SLICE_STATS, open: [...texSlices].map(([t, S]) => ({ name: t.name || '', uuid: t.uuid, rows: S.calls.map(c => [c.next, c.h]), mips: S.mips, mipsDone: S.calls.map(c => !!c.mipsDone), runners: S.runners, fails: S.fails, age: Math.round(realNow() - S.at) })) }
+}
 function* initTexturePaced(texture) {
-  if (texPacing.has(texture)) { while (texPacing.has(texture)) yield 'frame'; return }
+  if (texSlices.has(texture)) { yield* texSliceSteps(texture, texSlices.get(texture)); return }
+  if (texPacing.has(texture)) { while (texPacing.has(texture) && !texSlices.has(texture)) yield 'frame'; if (texSlices.has(texture)) yield* texSliceSteps(texture, texSlices.get(texture)); return }
   texPacing.add(texture)
-  try { yield* initTexturePacedRun(texture) } finally { texPacing.delete(texture) }
+  let S = null
+  try { S = yield* initTexturePacedRun(texture) } finally { if (!S) texPacing.delete(texture) }
+  if (S) yield* texSliceSteps(texture, S)
 }
 function* initTexturePacedRun(texture) {
-  if (!renderer || graphics.state === 'lost') return
+  if (!renderer || graphics.state === 'lost') return null
   const prop = renderer.properties.get(texture)
-  if (prop.__webglInit && prop.__version === texture.version) return
+  if (prop.__webglInit && prop.__version === texture.version) return null
   const gl = renderer.getContext(), img = texture.image, w = img?.width || 0, h = img?.height || 0, bytes = w * h * 4
   const sliceable = glSliceHooks && gl instanceof WebGL2RenderingContext && bytes >= 2097152 && !texture.flipY && !texture.premultiplyAlpha && !texture.isDataTexture && !texture.isDataArrayTexture && !texture.isCompressedTexture && !Array.isArray(img)
   if (!sliceable) {
     const paceTex = !loadRush() || background.yielding
     if (paceTex) for (let k = 0; k < 180 && (!background.gate.open || !background.uploadSlot(bytes)); k++) yield 'frame'
-    if (graphics.state === 'lost' || gl.isContextLost()) return
+    if (graphics.state === 'lost' || gl.isContextLost()) return null
     renderer.initTexture(texture)
     if (paceTex && bytes >= 262144) yield 'frame'
     else if (background.over(8)) yield
-    return
+    return null
   }
   glSliceHooks.begin()
   let cap = null
   try { renderer.initTexture(texture) } finally { cap = glSliceHooks.end() }
-  for (const c of cap?.calls || []) {
-    let src = c.src, bm = null
-    if (typeof createImageBitmap === 'function' && !(src instanceof ImageBitmap)) { bm = yield createImageBitmap(src, { premultiplyAlpha: 'none', colorSpaceConversion: 'none' }).catch(() => null); if (bm) src = bm }
-    const cw = src.width, ch = src.height, step = Math.max(1, Math.floor(Math.min(2097152, background.uploadCapKB * 1024) / (cw * 4)))
-    try { for (let y = 0; y < ch; y += step) {
-      const rows = Math.min(step, ch - y)
-      for (let k = 0; k < 180 && (!background.gate.open || !background.uploadSlot(cw * rows * 4)); k++) yield 'frame'
-      if (graphics.state === 'lost' || gl.isContextLost()) return
-      const unbind = glSliceHooks.bind(c.glTex), U = glSliceHooks.unpack
-      const fy = U[gl.UNPACK_FLIP_Y_WEBGL] || 0, pa = U[gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL] || 0
-      if (fy) gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, 0)
-      if (pa) gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, 0)
-      gl.pixelStorei(gl.UNPACK_SKIP_ROWS, y)
-      try { gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, y, cw, rows, c.format, c.type, src) } finally {
-        gl.pixelStorei(gl.UNPACK_SKIP_ROWS, 0)
-        if (fy) gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, fy)
-        if (pa) gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, pa)
-        unbind()
+  const calls = (cap?.calls || []).map(c => ({ ...c, h: c.src.height, next: 0, mipsDone: false }))
+  if (!calls.length) return null
+  const S = { calls, mips: !!cap.mips, runners: 0, fails: 0, ver: texture.version, at: realNow(), onDispose: () => { TEX_SLICE_STATS.dropped++; texSliceDrop(texture, true) } }
+  texSlices.set(texture, S); texture.addEventListener('dispose', S.onDispose); TEX_SLICE_STATS.opened++
+  if (S.mips) for (const c of calls) texLevelClamp(c.glTex, 0)
+  return S
+}
+function* texSliceSteps(texture, S) {
+  const gl = renderer?.getContext()
+  if (!gl) return
+  if (S.runners) TEX_SLICE_STATS.joins++
+  S.runners++
+  const stale = () => texSlices.get(texture) !== S
+  const lost = () => graphics.state === 'lost' || gl.isContextLost()
+  const moved = () => texture.version !== S.ver || renderer.properties.get(texture).__version !== S.ver
+  try {
+    for (const c of S.calls) {
+      if (c.next < c.h) {
+        if (!c.bm && typeof createImageBitmap === 'function' && !(c.src instanceof ImageBitmap)) c.bm = createImageBitmap(c.src, { premultiplyAlpha: 'none', colorSpaceConversion: 'none' }).catch(() => null)
+        const src = (c.bm ? yield c.bm : null) || c.src
+        if (stale()) return
+        {
+          const cw = src.width, step = Math.max(1, Math.floor(Math.min(2097152, background.uploadCapKB * 1024) / (cw * 4)))
+          while (c.next < c.h) {
+            for (let k = 0; k < 180 && (!background.gate.open || !background.uploadSlot(cw * Math.min(step, c.h - c.next) * 4)); k++) yield 'frame'
+            if (stale()) return
+            if (lost() || moved()) { TEX_SLICE_STATS.dropped++; texSliceDrop(texture, lost()); return }
+            if (c.next >= c.h) break
+            const y = c.next, rows = Math.min(step, c.h - y)
+            c.next = y + rows
+            const unbind = glSliceHooks.bind(c.glTex), U = glSliceHooks.unpack
+            const fy = U[gl.UNPACK_FLIP_Y_WEBGL] || 0, pa = U[gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL] || 0
+            if (fy) gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, 0)
+            if (pa) gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, 0)
+            gl.pixelStorei(gl.UNPACK_SKIP_ROWS, y)
+            try { gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, y, cw, rows, c.format, c.type, src) } catch (e) { if (c.next === y + rows) c.next = y; S.fails++; throw e } finally {
+              gl.pixelStorei(gl.UNPACK_SKIP_ROWS, 0)
+              if (fy) gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, fy)
+              if (pa) gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, pa)
+              unbind()
+            }
+            yield 'frame'
+          }
+        }
       }
-      yield 'frame'
-    } } finally { bm?.close() }
-    if (cap.mips) {
-      for (let k = 0; k < 180 && !background.gate.open; k++) yield 'frame'
-      if (graphics.state === 'lost' || gl.isContextLost()) return
-      const unbind = glSliceHooks.bind(c.glTex)
-      try { gl.generateMipmap(gl.TEXTURE_2D) } finally { unbind() }
-      yield 'frame'
+      if (S.mips && !c.mipsDone) {
+        for (let k = 0; k < 180 && !background.gate.open; k++) yield 'frame'
+        if (stale()) return
+        if (lost() || moved()) { TEX_SLICE_STATS.dropped++; texSliceDrop(texture, lost()); return }
+        if (c.mipsDone) continue
+        c.mipsDone = true
+        const unbind = glSliceHooks.bind(c.glTex)
+        try { gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAX_LEVEL, 1000); gl.generateMipmap(gl.TEXTURE_2D) } catch (e) { c.mipsDone = false; S.fails++; throw e } finally { unbind() }
+        yield 'frame'
+      }
+    }
+    if (!stale() && S.calls.every(c => c.next >= c.h && (!S.mips || c.mipsDone))) { TEX_SLICE_STATS.done++; texSliceDrop(texture) }
+  } finally {
+    S.runners--
+    if (!stale() && !S.runners) {
+      if (S.fails >= 3) { TEX_SLICE_STATS.dropped++; reportError('gpu', 'texSlice', new Error('upload failed 3 times: ' + (texture.name || texture.uuid)), 'warn'); texSliceDrop(texture) }
+      else { TEX_SLICE_STATS.cutoffs++; texSliceResend() }
     }
   }
 }
@@ -31263,7 +31332,7 @@ function* uploadTextures(root, preNodes = null) {
       if (m.uniforms) for (const u of Object.values(m.uniforms)) { const v = u?.value; if (v?.isTexture && !v.isRenderTargetTexture && !seen.has(v)) { seen.add(v); textures.push(v) } }
     }
   }
-  for (const texture of textures) { const p = renderer.properties.get(texture); if (!p.__webglInit || p.__version !== texture.version) yield* initTexturePaced(texture) }
+  for (const texture of textures) { const p = renderer.properties.get(texture); if (!p.__webglInit || p.__version !== texture.version || texSliceOpen(texture)) yield* initTexturePaced(texture) }
 }
 const sceneLights = target => { const lights = []; target.traverseVisible(o => { if (o.isLight) lights.push(o) }); return lights }
 const warmedPrograms = new Set(), warmedShadows = new Set()
@@ -58500,6 +58569,7 @@ Object.defineProperty(globalThis, 'gameHooks', { value: Object.freeze({
   players: () => SIM && isHost ? [...SIM.players.values()].map(c => ({ ...hookWho(c), kills: c.kills | 0, hp: Math.round(c.hp), dead: c.dead > 0, x: r2(c.x), y: r2(c.y), z: r2(c.z), yaw: Math.round((c.yaw ?? 0) * 1000) / 1000 })) : NET.simWorker && NET.simInfo ? NET.simInfo.players : [],
   rigTex: () => rigTexStats(),
   swapPrep: () => swapPrepStats(),
+  texSlices: () => texSliceStats(),
   models: () => ({ ...modelDiag, files: Object.fromEntries(modelDiag.files), rigs: Object.fromEntries(modelDiag.rigs), cars: periodFleet && { ready: !!periodFleet.ready, failed: !!periodFleet.failed }, street: slKitJob && { done: !!slKitJob.done, core: !!slKit, bodiesDone: !!slKit?.bodiesDone, failed: !!slKitJob.failed, timing: slKitJob.timing || null }, gpu: modelGpu() }),
   renderInfo: n => ({ frames: infoLog.slice(-(n || 60)), geometries: renderer?.info.memory.geometries, textures: renderer?.info.memory.textures, memory: memReport() }),
   sceneSplit: n => sceneSplit(n),
