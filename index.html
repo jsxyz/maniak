@@ -30745,6 +30745,39 @@ const LOAD_PLANS = {
   host: [['layout', 1], ['statics', 0.5], ['objects', 0.5], ['blocks', 5], ['floors', 1], ['chars', 20], ['textures', 3], ['streets', 2], ['chars', 2], ['textures', 1], ['enter', 4]],
   join: [['connect', 2], ['layout', 1], ['statics', 0.5], ['objects', 0.5], ['blocks', 5], ['floors', 1], ['chars', 20], ['textures', 3], ['enter', 4]] }
 const LOAD_WAIT_MS = 15000
+const START_WARM_CAP_MS = 60000, START_WARM_RIG_R = 150
+const startWarm = { t0: 0, done: true, active: false, capped: false, pend: '', ms: 0, rigs: 0 }
+function startWarmRun() {
+  if (!ENV.isPage || renderHeadless || NET.serving || startWarm.active || !document.body.classList.contains('starting')) return
+  Object.assign(startWarm, { t0: realNow(), done: false, active: true, capped: false, pend: 'start', ms: 0, rigs: 0 })
+  const until = startWarm.t0 + START_WARM_CAP_MS
+  background.run('start-warm', function* () {
+    const wait = function* (what, idle) { while (!idle() && realNow() < until) { startWarm.pend = what; yield 'frame' } }
+    { const me0 = VIEW.self(), near = new Set(['zealot'])
+      if (me0) for (const c of VIEW.actors()) { let m = null; try { m = GAME.participantOf(c)?.model || null } catch (e) {} if (m && (c.x - me0.x) ** 2 + (c.z - me0.z) ** 2 <= START_WARM_RIG_R * START_WARM_RIG_R) near.add(m) }
+      for (const m of near) if (MODELS[m]?.kind === 'rig' && !MODELS[m].proto && rigsLater.some(r => r[0] === m)) { rigEnsure(m); startWarm.rigs++ } }
+    if (!extrasQueued) { extrasQueued = true; mcLoad(); periodLoad(); weaponKitLoad() }
+    slLoadKit()
+    yield 'frame'
+    const t1 = realNow(), busy = k => /^(rig:|rig-warm:|street-kit|vend-early-warm|weapons|maniak-car|period|fest-kit|head)/.test(k)
+    yield* wait('rigs', () => ![...modelDiag.rigs.values()].some(v => v === 'fetching' || v === 'building'))
+    yield* wait('car', () => !!mcWarmProbes || !mcLoading || realNow() - t1 > 10000)
+    yield* wait('period', () => !periodFleet?.loading || periodFleet.ready || periodFleet.failed)
+    yield* wait('street kit', () => !slKitJob || slKitJob.done || slKitJob.failed)
+    yield* wait('warms', () => !background.pending.some(busy))
+    const cells = background.pending.filter(k => k.startsWith('city:'))
+    yield* wait('city cells', () => !cells.some(k => background.pending.includes(k)))
+    startWarm.pend = 'first draws'
+    yield* firstDrawSteps([scene, ...warmProbeRoots()])
+  }, { gpu: true, priority: 3 }).catch(e => frameFailed('start warm', e))
+    .finally(() => { Object.assign(startWarm, { done: true, active: false, ms: Math.round(realNow() - startWarm.t0) }); if (!startWarm.capped) startWarm.pend = '' })
+}
+function startWarmOk(t) {
+  if (startWarm.done) return true
+  if (t - startWarm.t0 < START_WARM_CAP_MS) return false
+  if (!startWarm.capped) { startWarm.capped = true; if (loadUI.log.length < 300) loadUI.log.push([Math.round(t - loadUI.t0), loadUI.mode, 'start-warm cap', startWarm.pend, Math.round(loadUI.frac * 1000) / 10]) }
+  return true
+}
 const loadUI = { timer: 0, t0: 0, kind: '', mode: '', at: -1, frac: 0, play: 0, wait: 0, gh: -1, calm: 0, end: 0, key: '', log: [] }
 const loadStepOf = p => !p ? '' : p === 'level compile' ? 'layout' : p === 'level statics' ? 'statics' : p === 'level objects' ? 'objects' : p === 'level world' ? 'blocks'
   : p === 'floors' ? 'floors' : p === 'menu upload' ? 'textures' : /^(compile draw|look|open)$/.test(p) ? 'enter' : p === 'characters' || /^warm \w+ skinned |^compile /.test(p) ? 'chars'
@@ -30790,7 +30823,7 @@ function loadTick() {
   else if (cur === 'blocks') { const b = loadBlocks(); if (b?.[1]) { inner = b[0] / b[1]; count = loadN('blocks', b[0], b[1]) } }
   else if (cur === 'chars' && modelDiag.rigs.size) { const n = [...modelDiag.rigs.values()].filter(v => v !== 'fetching' && v !== 'building').length; inner = n / modelDiag.rigs.size; count = loadN('rigs', n, modelDiag.rigs.size) }
   if (ready) { L.calm = gateHits === L.gh ? L.calm + 1 : 0; L.gh = gateHits; inner = Math.min(1, L.calm) }
-  if (ready && (L.calm >= 1 || t - L.play >= 3000) && (t - L.play > DESTRUCT.loadHold || dsLoadOk()) || !ready && L.wait && t - L.wait > LOAD_WAIT_MS) { inner = 1; L.end = t; INSPECT_SINK?.mark('playable') }
+  if (ready && startWarmOk(t) && (L.calm >= 1 || t - L.play >= 3000) && (t - L.play > DESTRUCT.loadHold || dsLoadOk()) || !ready && L.wait && t - L.wait > LOAD_WAIT_MS) { inner = 1; L.end = t; INSPECT_SINK?.mark('playable') }
   let sum = 0, done = 0
   for (let i = 0; i < plan.length; i++) { sum += plan[i][1]; if (i < L.at) done += plan[i][1] }
   L.frac = L.end ? 1 : Math.max(L.frac, (done + plan[Math.max(L.at, 0)][1] * Math.min(inner, 1)) / sum)
@@ -40104,7 +40137,7 @@ function onRigLoaded(M, gltf, anims, priority = 2, key = M.file) {
     modelDiag.ownBuiltMs = Math.round(performance.now())
     background.run('rig-warm:' + key, function* () {
       const baseLook = activeLook || settings.look || 'plain'
-      yield* uploadTextures(root); yield* warmSceneSteps(baseLook, [root])
+      yield* uploadTextures(root); yield* firstDrawSteps([root], baseLook)
       if (lookPending?.name && lookPending.name !== baseLook) yield* warmSceneSteps(lookPending.name, [root])
     }, { gpu: true, priority: 3.2 })
       .catch(e => frameFailed('model warm-up', e))
@@ -40117,7 +40150,7 @@ function onRigLoaded(M, gltf, anims, priority = 2, key = M.file) {
   yield* uploadTextures(root)
   M.proto = root; const probe = rigWarmProbe(M); M.proto = null
   const baseLook = activeLook || settings.look || 'plain'
-  yield* warmSceneSteps(baseLook, [root, probe])
+  yield* firstDrawSteps([root, probe], baseLook)
   if (lookPending?.name && lookPending.name !== baseLook) yield* warmSceneSteps(lookPending.name, [root, probe])
   M.proto = root
   rebuildAvatars()
@@ -59456,6 +59489,7 @@ function beginPlay() {
   if (rejoinTry) { rejoinStop(); show('endmodal') }
   if (!isHost) setStatus('')
   if (ENV.isPage && !startingGame && !loadUI.timer) { document.body.classList.remove('starting'); INSPECT_SINK?.mark('playable') }
+  if (ENV.isPage && document.body.classList.contains('starting')) startWarmRun()
   played = true; if (ENV.isPage) jitTip()
   lastRecvAt = now()
   NET.kickedBy = null; NET.droppedWhy = null
@@ -69955,7 +69989,7 @@ function slPart(g, name, cap, metal) {
   im.userData.at = node.getWorldPosition(new THREE.Vector3())
   return im
 }
-const slKitPrio = () => loadRush() ? -0.2 : !slKit && NET.phase === 'playing' && !startingGame && !landingBusy() ? 2.15 : 0.45
+const slKitPrio = () => loadRush() && !startWarm.active ? -0.2 : !slKit && NET.phase === 'playing' && !startingGame && !landingBusy() ? 2.15 : 0.45
 function* slTimeGen(gen, box, key) {
   let r, v, err = false
   for (;;) {
@@ -69971,7 +70005,7 @@ function* slPrepStage(grp, texs) {
   yield* uploadTextures(grp)
   for (const tx of texs) if (tx) yield* initTexturePaced(tx)
   const lk = activeLook || 'plain'
-  yield* warmSceneSteps(lk, [grp])
+  yield* firstDrawSteps([grp], lk)
   const pend = lookPending?.name
   if (pend && pend !== lk) yield* warmSceneSteps(pend, [grp])
   const cur = activeLook || 'plain'
