@@ -30113,7 +30113,7 @@ function geoWarmMatFor(g) {
     m = new THREE.RawShaderMaterial({ glslVersion: THREE.GLSL3, depthTest: false, depthWrite: false,
       vertexShader: 'precision highp float;\n' + decl + '\nvoid main() { float s = ' + sum + '; gl_Position = vec4(s * 1e-30, 0.0, 0.0, 1.0); }',
       fragmentShader: 'precision lowp float;\nout vec4 outColor;\nvoid main() { outColor = vec4(0.0); }' })
-    m.userData.geoWarm = true; m.userData.geoWarmFresh = true
+    m.userData.geoWarm = true; m.userData.geoWarmFresh = true; m.name = 'geoWarm ' + key
     geoWarmMats.set(key, m)
   }
   return m
@@ -30125,7 +30125,7 @@ function geoWarmPartMatGet() {
   geoWarmPartMat = new THREE.RawShaderMaterial({ glslVersion: THREE.GLSL3, depthTest: false, depthWrite: false,
     vertexShader: 'precision highp float;\nin vec4 a;\nvoid main() { gl_Position = vec4(a.x * 1e-30, 0.0, 0.0, 1.0); }',
     fragmentShader: 'precision lowp float;\nout vec4 outColor;\nvoid main() { outColor = vec4(0.0); }' })
-  geoWarmPartMat.userData.geoWarm = true; geoWarmPartMat.userData.geoWarmFresh = true
+  geoWarmPartMat.userData.geoWarm = true; geoWarmPartMat.userData.geoWarmFresh = true; geoWarmPartMat.name = 'geoWarm part'
   return geoWarmPartMat
 }
 function geoWarmDraw(mesh) {
@@ -30144,10 +30144,14 @@ let geoRushFrame = -1, geoRushKB = 0
 const geoRushSlot = bytes => { const fr = pageLife.frames, kb = bytes / 1024; if (geoRushFrame !== fr) { geoRushFrame = fr; geoRushKB = 0 } if (geoRushKB && geoRushKB + kb > 8192) return false; geoRushKB += kb; return true }
 const geoWarmPace = () => { const f = background.frames(5); return f.length > 1 ? (f[f.length - 1].t - f[0].t) / (f.length - 1) : 0 }
 let geoToken = 0
-function* geoWarmPrimeSteps() {
+function geoWarmRegister(roots) {
+  if (!GEO_WARM.on || renderHeadless || !renderer || !(renderer.getContext() instanceof WebGL2RenderingContext)) return
+  for (const r of roots) r?.traverse?.(o => { if (o.isMesh && !o.isInstancedMesh && o.geometry?.attributes.position) geoWarmMatFor(o.geometry) })
+}
+function* geoWarmPrimeSteps(scan = true) {
   if (!GEO_WARM.on || renderHeadless || !renderer || !rawRender || graphics.state === 'lost' || !(renderer.getContext() instanceof WebGL2RenderingContext) || !renderer.compileAsync) return
   if (!geoWarmScene) geoWarmScene = new THREE.Scene(); if (!geoWarmCam) geoWarmCam = new THREE.PerspectiveCamera(); if (!geoWarmTarget) geoWarmTarget = new THREE.WebGLRenderTarget(1, 1)
-  scene?.traverse(o => { if (o.isMesh && !o.isInstancedMesh && o.geometry?.attributes.position) geoWarmMatFor(o.geometry) })
+  if (scan) scene?.traverse(o => { if (o.isMesh && !o.isInstancedMesh && o.geometry?.attributes.position) geoWarmMatFor(o.geometry) })
   for (const spec of [[['position', 3], ['normal', 3], ['uv', 2], ['periodFadeRange', 2]], [['position', 3], ['normal', 3], ['color', 3], ['faustGlow', 1], ['realBox', 3], ['realBoxY', 3]], [['position', 3], ['normal', 3], ['color', 3], ['uv', 2], ['realBox', 3], ['realBoxY', 3]]]) {
     const g = new THREE.BufferGeometry()
     for (const [k, n] of spec) g.setAttribute(k, new THREE.BufferAttribute(new Float32Array(3 * n), n))
@@ -30773,6 +30777,7 @@ function startWarmRun() {
     yield* wait('warms', () => !background.pending.some(busy))
     const cells = background.pending.filter(k => k.startsWith('city:'))
     yield* wait('city cells', () => !cells.some(k => background.pending.includes(k)))
+    startWarm.pend = 'geometry warm'; geoWarmRegister([scene, ...warmProbeRoots()]); yield* geoWarmPrimeSteps(false)
     startWarm.pend = 'first draws'
     yield* firstDrawSteps([scene, ...warmProbeRoots()])
   }, { gpu: true, priority: 3 }).catch(e => frameFailed('start warm', e))
@@ -40143,7 +40148,7 @@ function onRigLoaded(M, gltf, anims, priority = 2, key = M.file) {
     modelDiag.ownBuiltMs = Math.round(performance.now())
     background.run('rig-warm:' + key, function* () {
       const baseLook = activeLook || settings.look || 'plain'
-      yield* uploadTextures(root); yield* firstDrawSteps([root], baseLook)
+      yield* uploadTextures(root); geoWarmRegister([root]); yield* geoWarmPrimeSteps(false); yield* firstDrawSteps([root], baseLook)
       if (lookPending?.name && lookPending.name !== baseLook) yield* warmSceneSteps(lookPending.name, [root])
     }, { gpu: true, priority: 3.2 })
       .catch(e => frameFailed('model warm-up', e))
@@ -40154,6 +40159,7 @@ function onRigLoaded(M, gltf, anims, priority = 2, key = M.file) {
   if (!root) return
   inkPrepare(root)
   yield* uploadTextures(root)
+  geoWarmRegister([root]); yield* geoWarmPrimeSteps(false)
   M.proto = root; const probe = rigWarmProbe(M); M.proto = null
   const baseLook = activeLook || settings.look || 'plain'
   yield* firstDrawSteps([root, probe], baseLook)
