@@ -3735,6 +3735,66 @@ const rigStrike = (M, name) => !!M.strikes?.test(name) || !!M.strikesLow && Obje
 const rigStrikeClip = (M, a, name) => a.strikeLow && M.strikesLow?.[name] && rigClip(M, M.strikesLow[name]) || rigClip(M, name)
 const RIG_WIND_FADE_MS = 150
 const rigWindOn = (o, t, c, ct0) => !!(o?.wind && o.clip === c && Math.abs(overCt(o, t) - ct0) < 0.03)
+const RIG_CONTACT = { bat_swing: 0.32, freak_attack: 0.6, knife_b: 0.24, knife_a: 0.23, hook: 0.26, cross: 0.27, perf_stab_a: 0.17, perf_stab_b: 0.2, knife_lunge: 0.42 }
+const rigContact = G => G?.wind && G.strike?.[0] === G.wind[0] && G.wind[3] !== undefined ? RIG_CONTACT[G.wind[0]] : undefined
+function rigHitLag(f, t) {
+  const a = f[8] >= BOT_ID0 && f[9] !== 1 && avatars.get(f[8]), G = GUNS[f[6]], R = a?.rig, M = R?.M
+  if (!M?.punches || M.boxGuard || !G?.melee || G.combo || rigContact(G) !== undefined && rigClip(M, G.strike[0])) return 0
+  const list = G.strike && rigClip(M, G.strike[0]) ? [G.strike] : M.punches[G.punch] || M.punches.melee
+  if (!list?.length) return 0
+  const [n, t0, sp] = list[t - (R.comboAt ?? -Infinity) > 900 ? 0 : (R.combo + 1) % list.length], c = RIG_CONTACT[n]
+  return c === undefined || !rigClip(M, n) ? 0 : Math.max(0, c - t0) / (sp ?? (G.punch === 'jab' ? 1.5 : 1.15)) * 1000
+}
+const fxLater = []
+function rigHitDefer(list, t) {
+  let lag = null
+  for (const f of list) if (!f.lagged && f[9] !== 1 && f[7] !== 11 && f[8] >= BOT_ID0 && GUNS[f[6]]?.melee) {
+    const k = f[8] + ':' + f[6]; if (!(lag ||= new Map()).has(k)) lag.set(k, rigHitLag(f, t)) }
+  if (!lag || ![...lag.values()].some(v => v > 20)) return list
+  const guns = new Map(), keep = [], shot = new Set(), hits = []
+  for (const [k, v] of lag) if (v > 20) guns.set(+k.split(':')[1], v)
+  for (const f of list) { const v = f[7] !== 11 && f[9] !== 1 && lag.get(f[8] + ':' + f[6]); if (v > 20) hits.push([f[3], f[5], v]) }
+  const goreLag = f => { let m; for (const [x, z, v] of hits) if (Math.hypot(f[0] - x, f[2] - z) < 1.5) m = Math.max(m ?? 0, v); return m }
+  for (const f of list) {
+    const v = f[7] === 11 ? guns.get(f[6]) ?? goreLag(f) : f[9] !== 1 && lag.get(f[8] + ':' + f[6])
+    if (!(v > 20)) { keep.push(f); continue }
+    f.lagged = true; fxLater.push([t + v, f])
+    const a = f[7] !== 11 && avatars.get(f[8])
+    if (a && ![3, 4, 5, 6, 9, 12, 15].includes(f[7]) && f[11] !== 1 && !shot.has(a)) {
+      shot.add(a); a.fightAt = a.shotAt = f.firedAt ?? t; a.shotGun = f[6]; a.strikeLow = f[10] === 1 }
+  }
+  keep.ft = list.ft
+  return keep
+}
+function fxLaterDue(t) {
+  if (!fxLater.length) return
+  const due = []
+  for (let i = 0; i < fxLater.length;) if (fxLater[i][0] <= t) due.push(fxLater.splice(i, 1)[0][1]); else i++
+  if (due.length) addTracers(due, t)
+}
+function hitHoldFor(p, r, t) {
+  let ms = 0
+  const near = f => f[8] >= BOT_ID0 && f[9] !== 1 && f[7] !== 11 && GUNS[f[6]]?.melee && Math.hypot(f[3] - p.x, f[5] - p.z) < r
+  for (const [d, f] of fxLater) if (near(f)) ms = Math.max(ms, d - t)
+  if (isHost) { for (const f of tracers) if (near(f)) ms = Math.max(ms, rigHitLag(f, t)) }
+  else for (const e of NET.fxWait) for (const f of e.fx) if (near(f)) ms = Math.max(ms, e.t - NET.renderT + rigHitLag(f, t))
+  return ms
+}
+const hpHold = { v: null, cid: null, until: 0 }
+function hpDrawn(me, t) {
+  const S = hpHold, ms = S.v !== null && me.cid === S.cid && me.hp < S.v ? hitHoldFor(me, 3, t) : 0
+  if (ms > 0) S.until = Math.max(S.until, t + ms)
+  if (!(t < S.until) || me.cid !== S.cid || !(me.hp < S.v)) { S.v = me.hp; S.until = 0 }
+  S.cid = me.cid
+  return S.v
+}
+function rigWindKnots(G, d, s, A, go) {
+  const [, w0, w1, w2, , mid = []] = G.wind, c = rigContact(G), due = s - TICK
+  const K = [[0, w0], [A, w1], ...mid.map(([u, v]) => [A + u * go, v])]
+  if (c === undefined) return [...K, [due, w2]]
+  const sp = G.strike[2] ?? 1, top = due - Math.max(0, c - w2) / sp
+  return [...K.filter(k => k[0] < top).map(([u, v]) => [u, Math.min(v, c)]), ...(c > w2 ? [[top, w2]] : []), [due, c], [due + (d - c) / sp, d]]
+}
 const rigFrom = (M, o, t, next) => !o || o.hit || !M.boxGuard && !rigStrike(M, o.clip.name) && !o.wind ? null : t - o.at < 90 ? o.from || null :
   { clip: o.clip, w: o.drawnW ?? 1, ct: o.wind || M.boxGuard && o.knots ? overCt(o, t) : Math.min(o.clip.duration, o.clock ?? o.t0 + (t - o.at) / 1000 * (o.speed || 1)) }
 function rigStopState(R) {
@@ -4101,8 +4161,8 @@ function rigAnimate(a, want, dt, t) {
   if (wind?.wind && a.chargeAt !== R.windSeen && t - a.chargeAt < 1000) {
     R.windSeen = a.chargeAt
     const [n, w0, w1, w2, go, mid = []] = M.boxGuard && wind.wind[0] === 'guard' ? BOX_WIND : wind.wind, clip = rigClip(M, n), s = wind.windS ?? wind.windup, A = s - TICK - go
-    if (clip) R.over = { clip, wind: true, t0: w0, at: a.chargeAt, speed: (w1 - w0) / s, stop: w2 ?? w1, until: a.chargeAt + s * 1000 + (wind.windHold ?? 0.7) * 1000 + RIG_WIND_FADE_MS, from: rigFrom(M, R.over, t),
-      knots: w2 === undefined ? null : [[0, w0], [A, w1], ...mid.map(([u, c]) => [A + u * go, c]), [s - TICK, w2]] }
+    if (clip) R.over = { clip, wind: true, t0: w0, at: a.chargeAt, speed: (w1 - w0) / s, stop: a.rigBot && rigContact(wind) !== undefined ? clip.duration : w2 ?? w1, until: a.chargeAt + s * 1000 + (wind.windHold ?? 0.7) * 1000 + RIG_WIND_FADE_MS, from: rigFrom(M, R.over, t),
+      knots: w2 === undefined ? null : M.boxGuard && wind.wind[0] === 'guard' || !(a.rigBot) ? [[0, w0], [A, w1], ...mid.map(([u, c]) => [A + u * go, c]), [s - TICK, w2]] : rigWindKnots(wind, clip.duration, s, A, go) }
   }
   const G = GUNS[a.shotGun], list = G && (G.strike && rigClip(M, G.strike[0]) ? [G.strike] : M.punches[G.punch] || G.melee && M.punches.melee)
   if (list && a.shotAt !== undefined && a.shotAt !== R.shotSeen && t - a.shotAt < 400) {
@@ -4110,7 +4170,9 @@ function rigAnimate(a, want, dt, t) {
     if (t - (R.comboAt ?? -Infinity) > 900) R.combo = -1
     R.comboAt = t
     const blow = M.punches.rise && G.combo ? PUNCHES[a.strikeStage || 0] : null
-    const [clipName, t0, speed] = blow ? [blow.clip, 0, 1] : list[(R.combo = (R.combo + 1) % list.length)], clip = rigStrikeClip(M, a, clipName)
+    const [clipName, s0, speed] = blow ? [blow.clip, 0, 1] : list[(R.combo = (R.combo + 1) % list.length)], clip = rigStrikeClip(M, a, clipName)
+    const cHit = !blow && a.rigBot && list[0] === G.strike ? rigContact(G) : undefined, cw = cHit !== undefined && R.over?.wind && R.over.clip === clip ? overCt(R.over, t) : -1
+    const t0 = cHit === undefined ? s0 : cw >= cHit - 0.03 ? Math.max(cHit, cw) : cHit
     if (HAY.free && !G.hayWind && a.hayAge > HAY.free) R.hayCut = a.hayAge
     if (clip && !(G.hayWind && [HAY.clip, M.strikesLow?.[HAY.clip]].includes(R.over?.clip.name))) R.over = { clip, t0: M.boxGuard && BOX_STRIKE[clipName] || t0, at: blow ? Math.max(a.shotAt, t - 50) : t, until: M.boxGuard && clipName === 'hook' ? t + 240 : undefined, knots: blow?.knots, blow: !!blow, ramp: blow ? 40 : undefined, full: G.punch === 'slam', speed: speed ?? (G.punch === 'jab' ? 1.5 : 1.15),
       from: M.boxGuard || rigStrike(M, clipName) || R.over?.wind && R.over.clip === clip && !rigWindOn(R.over, t, clip, t0) ? rigFrom(M, R.over, t, clip) : null, snap: rigWindOn(R.over, t, clip, t0) }
@@ -5336,7 +5398,13 @@ function rigShown(id, dead) {
     if (!modelDiag.rigs.has(rName)) rigEnsure(rName)
     if (modelDiag.rigs.get(rName) !== 'failed') return a.spec?.side === 'freaks' && !(dead > 0)
   }
-  if (a?.rig) { a.dying = dead > 0 ? RESPAWN_S - dead : -1; if (!(dead > 0)) a.limp = false }
+  if (a?.rig) {
+    const el = dead > 0 ? RESPAWN_S - dead : -1
+    if (!(dead > 0)) a.deathAt = undefined
+    else if (a.deathAt === undefined) a.deathAt = el + (el < 0.3 && a.mesh ? hitHoldFor(a.mesh.position, 2.5, now()) / 1000 : 0)
+    a.dying = dead > 0 && el >= a.deathAt ? el - a.deathAt : -1
+    if (!(dead > 0)) a.limp = false
+  }
   if (dead > 0 && ((a?.goreMask | 0) & 12) === 12) return false
   return !(dead > 0) || !!a?.rig && a.dying < (a.rig.M.deathShow ?? RESPAWN_S)
 }
@@ -46263,6 +46331,7 @@ function* avatarSteps(id, cid, cap, body) {
   if (id >= 0 && !body && ready && !offPlay() && ready.a.cid === cid && ready.proto === M.proto) {
     prepReady.delete(key)
     avatars.set(id, ready.a)
+    ready.a.rigBot = id >= BOT_ID0
     avatarGroup.add(ready.a.mesh)
     ready.a.raging = undefined
     updateCap(ready.a, cap, id)
@@ -46323,7 +46392,7 @@ function* avatarSteps(id, cid, cap, body) {
   mesh.traverse(n => { if (n.material && !Array.isArray(n.material) && !n.material.userData.ghostDither && !n.material.userData.faustEye) ghostMaterial(n.material, n) })
   avatarGroup.add(mesh)
   mesh.traverse(cullSkin)
-  avatars.set(id, { mesh, cid, src: M, spec: C, stand: standOf(C), mixer, actions, prof, drop, walkDrop, sprintDrop, ankle, turned, anim: -1, fast: false, v: 0, model: built || !!M.proto,
+  avatars.set(id, { rigBot: id >= BOT_ID0, mesh, cid, src: M, spec: C, stand: standOf(C), mixer, actions, prof, drop, walkDrop, sprintDrop, ankle, turned, anim: -1, fast: false, v: 0, model: built || !!M.proto,
     ...built && { height: 2 * (C.h + C.r), animate: M.animate, built: builtParts(mesh) }, ...rig && { rig, animate: rigAnimate, dying: -1 } })
   updateCap(avatars.get(id), cap, id)
   const F = COSTUMES[C.costume]?.form
@@ -51758,7 +51827,7 @@ GAME.gore = GORE
 function hostFx(f) { if (isHost) tracers.push(f); if (!NET.serving) fxEvent(f) }
 const chargeLate = new Map()
 function addTracers(list, t) {
-  list = goreIntake(list, t)
+  list = goreIntake(rigHitDefer(list, t), t)
   if (list.some(f => f[7] === 6 || f[7] === 7)) list = boomTake(list, liveTracers)
   queueScars(list)
   for (const f of list) if (f[7] === 6 && [0, 2, 4].every(i => Number.isFinite(f[i]))) scarAt([f[0], f[4], f[2], 0, 1, 0], f[3] <= BOOM_SMALL ? 'pram' : 'blast', f[11] | 0)
@@ -51797,7 +51866,7 @@ function addTracers(list, t) {
     if(f[7]===10){chainImpactBurst(f,t);continue}
     const a = avatars.get(f[8])
     if (!a && f[9] === 1 && G && (G.charge === 'palms' || G.hayWind || G.wind) && !(f[7] === 4 || f[7] === 5 || f[7] === 6 || f[7] === 9 || f[7] === 12 || G.mount)) { for (const [k, v] of chargeLate) if (t - v.at > 2000) chargeLate.delete(k); chargeLate.set(f[8], { at: f.firedAt ?? t, gun: f[6], low: f[10] === 1, pitch: G.hayWind ? Math.asin(clamp(f[4] - f[1], -1, 1)) : undefined }); continue }
-    if (!a || f[7] === 4 || f[7] === 5 || f[7] === 6 || f[7] === 9 || f[7] === 12 || G?.mount) continue
+    if (!a || f.lagged || f[7] === 4 || f[7] === 5 || f[7] === 6 || f[7] === 9 || f[7] === 12 || G?.mount) continue
     a.fightAt = f.firedAt ?? t
     if (f[9] === 1) {
       if (G && (G.charge === 'palms' || G.hayWind || G.wind)) { a.chargeAt = f.firedAt ?? t; a.chargeGun = f[6]; a.strikeLow = f[10] === 1; if (G.hayWind) a.strikePitch = Math.asin(clamp(f[4] - f[1], -1, 1)) }
@@ -53339,6 +53408,7 @@ function boomRank() {
 }
 function drawTracers(t, me, others, viewId) {
   let profF = profT()
+  fxLaterDue(t)
   smashDustReset()
   if (camera) camera.updateMatrixWorld()
   if (fxQ) { fxQ.R.update(fxQ.t === null ? 0 : Math.min(0.1, Math.max(0, t - fxQ.t) / 1000)); fxQ.t = t }
@@ -54887,7 +54957,7 @@ function sfxFx(list, only) {
           if (!G.melee && sfxPlay(G.name + ' rack', at, cat, mine ? 0.8 : 1, Math.min(0.45, G.rate * 0.6))) started++
           if (G.melee) for (let n = i; n < j; n++) if (marksHit(list[n])) {
             const h = list[n]
-            if (sfxPlay(G.name + ' hit', mine ? null : { x: h[3], y: h[4], z: h[5] }, cat, 1)) started++
+            if (sfxPlay(G.name + ' hit', mine ? null : { x: h[3], y: h[4], z: h[5] }, cat, 1, rigHitLag(h, now()) / 1000)) started++
             break
           }
         }
@@ -54910,7 +54980,7 @@ function sfxFrame(me, others, t, objects = []) {
     const limit = fragLimit
     sfxJet(!fresh && alive && !!C.jet && !!input.j && !me.jLock && me.fuel > 0, who)
     if (!fresh) {
-      if (!alive && was) you('die', who)
+      if (!alive && was) sfxPlay('die', null, 'you', 1, hitHoldFor(me, 3, t) / 1000, 0, who)
       else if (alive && !was) you('spawn', who)
       else if (alive && same) {
         if (me.hp < s.hp - 0.5) {
@@ -55004,7 +55074,7 @@ function sfxFrame(me, others, t, objects = []) {
 function sfxHurt(d, C, t) {
   sfxSeen.hurtAt = t
   sfxSeen.owed = 0
-  sfxPlay('hurt', null, 'you', clamp(0.25 + 2.5 * d / C.hp, 0.25, 1), 0, 0, C.name)
+  sfxPlay('hurt', null, 'you', clamp(0.25 + 2.5 * d / C.hp, 0.25, 1), sfxSeen.me ? hitHoldFor(sfxSeen.me, 3, t) / 1000 : 0, 0, C.name)
 }
 
 function sfxJet(on, who) {
@@ -59448,7 +59518,7 @@ function clearSession() {
   NET.roster.clear(); rosterSeen = 0
   try { if (NET.peer) NET.peer.destroy() } catch (e) { reportError('net', 'clearPeerDestroy', e, 'expected') }
   NET.peer = null
-  NET.buf.length = 0; NET.snapPk = []; NET.snapTw = null; NET.pkAt = NET.twAt = 0; tracers = []; liveTracers = []; NET.fxWait = []
+  NET.buf.length = 0; NET.snapPk = []; NET.snapTw = null; NET.pkAt = NET.twAt = 0; tracers = []; liveTracers = []; NET.fxWait = []; fxLater.length = 0
   NET.tracks.clear()
   NET.sendRing.length = 0
   GAME.lifecycle.sessionEnd()
@@ -90306,7 +90376,7 @@ function touchCanUse(me, others) {
 
 function drawHud(me, others, t) {
   const FC = CHARS[me.cid]
-  const frac = clamp(me.hp / CHARS[me.cid].hp, 0, 1)
+  const frac = clamp(hpDrawn(me, t) / CHARS[me.cid].hp, 0, 1)
   const hage = t - hitSeenAt
   const ff = FC.jet ? clamp((me.fuel || 0) / FC.jet.fuel, 0, 1) : 0
   const nm = (NET.roster.get(NET.myId) || {}).name || NET.myName
