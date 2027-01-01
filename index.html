@@ -66131,7 +66131,9 @@ function* slCellSteps(ci, cj) {
       }
       return out
     }
-    for (let i = 0; i < n && k < 88; i++) {
+    const life = slPlazaLife(cell, P, cx, cz, rMin, pFree, pLoop, rng, id, k, body, tint, n)
+    k = life.k
+    for (let i = life.used; i < n && k < 88; i++) {
       if (performance.now() - yt.t > SL_STEP_MS && (yield* slCellPause(st, key, yt))) return st.cells.get(key) || null
       const band = i % 3, m = 3 + (rng() * 3 | 0), a0 = rng() * 6.283, pts0 = []
       const [lo, hi] = band === 0 ? [rMin, Math.max(rMin + 4, 21)] : band === 1 ? [21, 32] : [31, R0]
@@ -66150,7 +66152,7 @@ function* slCellSteps(ci, cj) {
         continue
       }
       const rr = rng()
-      if (P.plaza && (i === 0 || i === 5 || band === 2 && rr < 0.12)) {
+      if (P.plaza && (i === life.used || i === life.used + 5 || band === 2 && rr < 0.12)) {
         const p = pts[0], yaw = Math.atan2(cx - p[0], cz - p[1]), hm = slLoop(pts, STREET.walk[0], 0)
         cell.agents.push({ id: id(k++), kind: SL_K.vendor, arch: rng() < 0.5 ? 'hawker' : 'vendor', body: body('vendor'), tint: tint(), x: p[0], z: p[1], yaw, clip: 'talk', ph: rng(), home: hm })
         continue
@@ -66161,12 +66163,14 @@ function* slCellSteps(ci, cj) {
       const kd = jog ? SL_K.jogger : rng() < STREET.share.pram ? SL_K.pram : rng() < STREET.share.dog ? SL_K.walker : SL_K.ped, bd = body(jog ? 'jogger' : undefined)
       cell.agents.push({ id: id(k++), kind: kd, body: kd === SL_K.pram && (bd < 3 || bd > 4) ? 3 + (bd & 1) : bd, tint: tint(), route: R })
     }
-    for (let f = 0; f < (P.plaza ? 3 : 1); f++) cell.flocks.push(slFlock(cell, fid(48 + f), cx + (rng() - 0.5) * 60, cz + (rng() - 0.5) * 60, 8 + (rng() * 12 | 0), rng))
+    for (let f = 0; f < (P.plaza ? 3 : 1); f++) { const x = cx + (rng() - 0.5) * 60, z = cz + (rng() - 0.5) * 60, fd = !f && life.feed; cell.flocks.push(slFlock(cell, fid(48 + f), fd ? fd[0] : x, fd ? fd[1] : z, 8 + (rng() * 12 | 0), rng)) }
     if (performance.now() - yt.t > SL_STEP_MS && (yield* slCellPause(st, key, yt))) return st.cells.get(key) || null
     return slKeep(cell)
   }
   const junc = (P.net ? !faustStreets(seed, S).slant(X, Z) : Z - X !== 384) && slJunction(X, Z), corners = junc && slJunctionCorners(X, Z, near)
-  for (let i = 0; i < n && k < 88; i++) {
+  const f0 = P.plaza && (P.features || [])[0], plazaLife = f0 ? slPlazaLife(cell, P, f0.x, f0.z, 10.5, slPlazaFree(cell, near), null, rng, id, k, body, tint, Math.round(n * PLAZA_LIFE.ringShare)) : null
+  if (plazaLife) k = plazaLife.k
+  for (let i = plazaLife ? plazaLife.used : 0; i < n && k < 88; i++) {
     if (performance.now() - yt.t > SL_STEP_MS && (yield* slCellPause(st, key, yt))) return st.cells.get(key) || null
     const ring = cell.rings[rng() * cell.rings.length | 0], pts = ring.pts, r = rng()
     const tw = tint(), b = body()
@@ -66239,6 +66243,71 @@ function* slCellSteps(ci, cj) {
   slPrison(cell, P, ci, cj)
   if (performance.now() - yt.t > SL_STEP_MS && (yield* slCellPause(st, key, yt))) return st.cells.get(key) || null
   return slKeep(cell)
+}
+const PLAZA_LIFE = { groups: [2, 3], ring: 0.8, size: [3, 4], talk: ['talk', 'talk', 'idle', 'arms_folded', 'phone'], buskR: [18, 22], buskSide: 4.5,
+  crowd: [5, 7], crowdR: [2.3, 2.9], crowdArc: 1.25, cheer: ['patron_cheer', 'patron_cheer', 'patron_cheer', 'patron_cheer', 'idle'], dances: ['dance_charleston', 'dance_lindy', 'dance_charleston_fancy'],
+  feed: 2.4, tries: 6, cross: 3, edge: 39, drunk: 0.7, drunkV: 0.6, cap: 86, search: [0, 0.8, 1.6, 2.4, 3.2], arcTry: [0, 0.3, -0.3, 0.6, -0.6, 0.9, -0.9], snap: 0.9, gap: 0.8, ringShare: 0.3, etoileMax: 24 }
+function slPlazaFree(cell, near, ok) {
+  const X = cell.X, Z = cell.Z, B = near.solids.concat(near.halls || [], near.bodies || [], cell.lots || []).filter(b => b[2] > X - 4 && b[0] < X + 100 && b[3] > Z - 4 && b[1] < Z + 100)
+  return (x, z, pad = 0.6) => {
+    for (const r of PLAZA_LIFE.search) for (let a = 0, na = r ? 8 : 1; a < na; a++) {
+      const px = x + Math.cos(a * 0.785) * r, pz = z + Math.sin(a * 0.785) * r
+      if (px > X + 2 && px < X + 94 && pz > Z + 2 && pz < Z + 94 && !B.some(b => slPointGap(px, pz, b) < pad) && !slMemRoad(px, pz) && (!ok || ok(px, pz))) return [px, pz]
+    }
+    return null
+  }
+}
+function slPlazaLife(cell, P, cx, cz, rMin, free, loop, rng, id, k, body, tint, n) {
+  const L = PLAZA_LIFE, k0 = k, cap = Math.min(L.cap, k + n), pick = a => a[rng() * a.length | 0], out = { k, used: 0, feed: null }
+  const away = (x, z) => { const a = Math.atan2(z - cz, x - cx); return slLoop([[x, z], [cx + Math.cos(a) * L.edge, cz + Math.sin(a) * L.edge]], STREET.walk[0], 0) }
+  const add = a => { if (k < cap) { cell.agents.push({ id: id(k++), tint: tint(), ph: rng(), home: away(a.x, a.z), ...a }); return true } return false }
+  const face = (x, z, tx, tz) => Math.atan2(tx - x, tz - z), taken = []
+  {
+    const ax = rng() * 4 | 0, ux = [1, 0, -1, 0][ax], uz = [0, 1, 0, -1][ax], r = L.buskR[0] + rng() * (L.buskR[1] - L.buskR[0]), sd = rng() < 0.5 ? -1 : 1
+    const bp = free(cx + ux * r - uz * sd * L.buskSide, cz + uz * r + ux * sd * L.buskSide, 2.6), [bx, bz] = bp || [0, 0], by = face(bx, bz, cx, cz)
+    if (bp) taken.push([bx, bz, L.crowdR[1] + 0.6])
+    if (bp && add({ kind: SL_K.idle, body: 3 + (rng() < 0.5 ? 0 : 1), x: bx, z: bz, yaw: by, clip: pick(L.dances), prop: null }))
+      for (let j = 0, nc = L.crowd[0] + (rng() * (L.crowd[1] - L.crowd[0] + 1) | 0), placed = []; j < nc; j++) {
+        const aj = by + (nc > 1 ? j / (nc - 1) - 0.5 : 0) * 2 * L.crowdArc + (rng() - 0.5) * 0.15, rr = L.crowdR[0] + rng() * (L.crowdR[1] - L.crowdR[0])
+        let q = null
+        for (const d of L.arcTry) { const tx = bx + Math.sin(aj + d) * rr, tz = bz + Math.cos(aj + d) * rr, p = free(tx, tz, 0.5); if (p && Math.hypot(p[0] - tx, p[1] - tz) < L.snap && placed.every(c => Math.hypot(c[0] - p[0], c[1] - p[1]) >= L.gap)) { q = p; break } }
+        if (!q) continue
+        placed.push(q)
+        const [x, z] = q
+        add({ kind: SL_K.idle, body: body(), x, z, yaw: face(x, z, bx, bz), clip: pick(L.cheer) })
+      }
+  }
+  for (let g = 0, ng = L.groups[0] + (rng() * (L.groups[1] - L.groups[0] + 1) | 0); g < ng; g++) {
+    let gx = 0, gz = 0, ok = false
+    for (let t = 0; t < L.tries && !ok; t++) { const a = rng() * 6.283, r = rMin + 2.5 + rng() * 7; const q = free(cx + Math.cos(a) * r, cz + Math.sin(a) * r, 1.6); if (!q) continue; [gx, gz] = q; ok = taken.every(q => Math.hypot(q[0] - gx, q[1] - gz) > q[2] + L.ring + 0.6) }
+    if (!ok) continue
+    taken.push([gx, gz, L.ring + 0.6])
+    const m = L.size[0] + (rng() * (L.size[1] - L.size[0] + 1) | 0), a0 = rng() * 6.283
+    for (let j = 0; j < m; j++) {
+      const aj = a0 + j * 6.283 / m + (rng() - 0.5) * 0.4, q = free(gx + Math.cos(aj) * L.ring, gz + Math.sin(aj) * L.ring, 0.5); if (!q) continue
+      const [x, z] = q
+      add({ kind: SL_K.idle, body: body(), x, z, yaw: face(x, z, gx, gz), clip: pick(L.talk) })
+    }
+  }
+  for (const f of P.features || []) if (f.k === 'news') {
+    const q = free(...faustFeatAt(f, 1.9, 0.7), 0.5); if (!q) continue
+    const [x, z] = q
+    add({ kind: SL_K.vendor, arch: 'hawker', body: body('vendor'), x, z, yaw: face(x, z, cx, cz), clip: 'talk' })
+  }
+  const sitter = cell.agents.find(a => a.clip === 'sit' && Math.hypot(a.x - cx, a.z - cz) < 40)
+  if (sitter) out.feed = [sitter.x + Math.sin(sitter.yaw) * L.feed, sitter.z + Math.cos(sitter.yaw) * L.feed]
+  if (loop && rng() < L.drunk) {
+    const a0 = rng() * 6.283, pts = [0, 1, 2, 3].map(j => free(cx + Math.cos(a0 + j * 1.57) * (rMin + 4 + rng() * 6), cz + Math.sin(a0 + j * 1.57) * (rMin + 4 + rng() * 6)))
+    if (k < cap) cell.agents.push({ id: id(k++), kind: SL_K.vagrant, arch: 'vagrant', body: body('vagrant'), tint: tint(), route: slLoop(loop(pts), L.drunkV + rng() * 0.15, 0, null, -rng() * 3e5) })
+  }
+  for (let j = 0; loop && j < L.cross && k < cap; j++) {
+    const a = (rng() * 4 | 0) * 1.5708 + (rng() - 0.5) * 0.5, s = rng() < 0.5 ? 1 : -1, R = rMin + 2.5
+    const pts = [[cx + Math.cos(a) * L.edge, cz + Math.sin(a) * L.edge], [cx - Math.sin(a) * s * R, cz + Math.cos(a) * s * R], [cx - Math.cos(a) * L.edge, cz - Math.sin(a) * L.edge], [cx + Math.sin(a) * s * R, cz - Math.cos(a) * s * R]].map(p => free(p[0], p[1]))
+    const v = STREET.walk[0] + rng() * (STREET.walk[1] - STREET.walk[0])
+    cell.agents.push({ id: id(k++), kind: SL_K.ped, body: body(), tint: tint(), route: slLoop(loop(rng() < 0.5 ? pts : pts.slice().reverse()), v, 0, null, -rng() * 3e5) })
+  }
+  out.k = k; out.used = k - k0
+  return out
 }
 function slVendPopulate(cell) {
   const st = slState, P = slPlan(cell.ci, cell.cj), chunk = cell.ci * st.S + cell.cj
@@ -66437,7 +66506,8 @@ function slEtoilePopulate(cell, P, gx, gz, near, rng, id, fid, body, tint, n0) {
     for (const [px, pz] of [[d, s], [d, -s], [s, d], [-s, d]]) if (okPt(px, pz)) cands.push([px, pz])
   }
   if (!cands.length) return
-  const target = Math.min(82, Math.max(n0, 62))
+  const target = Math.min(82, Math.max(n0, 62)), f0 = bigFeats[0], life = f0 ? slPlazaLife(cell, P, f0.x, f0.z, 10.5, slPlazaFree(cell, near, okPt), null, rng, id, k, body, tint, Math.min(PLAZA_LIFE.etoileMax, target - k)) : null
+  if (life) k = life.k
   let bikes = 0
   for (let guard = 0; guard < 240 && k < target; guard++) {
     const p0 = cands[rng() * cands.length | 0], nearPts = cands.filter(q => { const d = Math.hypot(q[0] - p0[0], q[1] - p0[1]); return d > 14 && d < 58 && okSeg(p0, q) })
@@ -66465,7 +66535,7 @@ function slEtoilePopulate(cell, P, gx, gz, near, rng, id, fid, body, tint, n0) {
     const kd = rng() < STREET.share.pram ? SL_K.pram : rng() < STREET.share.dog ? SL_K.walker : SL_K.ped, bd = body()
     cell.agents.push({ id: id(k++), kind: kd, body: kd === SL_K.pram && (bd < 3 || bd > 4) ? 3 + (bd & 1) : bd, tint: tint(), route: slLoop(pts, kd === SL_K.pram ? STREET.pram : v, 0, null, -rng() * 3e5) })
   }
-  for (let f = 0; f < 3; f++) { const p = cands[rng() * cands.length | 0]; cell.flocks.push(slFlock(cell, fid(48 + f), p[0], p[1], 8 + (rng() * 10 | 0), rng)) }
+  for (let f = 0; f < 3; f++) { const p = cands[rng() * cands.length | 0], fd = !f && life?.feed; cell.flocks.push(slFlock(cell, fid(48 + f), fd ? fd[0] : p[0], fd ? fd[1] : p[1], 8 + (rng() * 10 | 0), rng)) }
 }
 const SL_VENUE_ID = 0x2000000
 const VENUE_SPILL = { id: 0x6400000, club: { line: [5, 9] }, boxing: { line: [4, 7] }, liquor: { loiter: [1, 3], drink: 0.6 }, conv: { loiter: [1, 2], drink: 0 },
