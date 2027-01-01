@@ -23697,7 +23697,7 @@ function faustFieldsFrame() {
     let placed = false
     try {
     yield
-    { const fm = new THREE.Mesh(g, f.mesh.material), stale = () => { const q = String(f.at || '0 0').split(' '), d = camera ? Math.max(Math.abs(camera.position.x - (parseFloat(q[0]) || 0)), Math.abs(camera.position.z - (parseFloat(q[1]) || 0))) / S : 0; return d > 1 ? d : 0 }
+    { const fm = new THREE.Mesh(g, f.mesh.material), stale = () => { const q = String(f.at || '0 0').split(' '), d = camera ? Math.max(Math.abs(camera.position.x - (parseFloat(q[0]) || 0)), Math.abs(camera.position.z - (parseFloat(q[1]) || 0))) / S : 0; return d > 1 ? d : background.fastCam ? 1 : 0 }
       if (GEO_WARM.on && !renderHeadless && rawRender) yield* geometryWarm(fm, [fm], 0, false, false, stale); else { const bytes = geometryBytes(fm); for (let t = 0; t < 30 && !background.uploadSlot(bytes, stale); t++) yield 'frame' } }
     { const old = f.mesh.geometry; f.mesh.geometry = g; old.dispose(); f.at = cx + ' ' + cz + ready; placed = true; f.buildS += ((realNow() - t) / 1000 - f.buildS) * 0.5 }
     yield 'frame'
@@ -30845,7 +30845,7 @@ const background = (() => {
   const livePlay = () => typeof NET.phase !== 'undefined' && NET.phase === 'playing' && !(typeof startingGame !== 'undefined' && startingGame) && !(landingBusy()) && !(loadRush())
   const uploadCapKB = () => (peerPlaying() || !loadRush() && !ENV.focused()) ? UPLOAD_AWAY_KB : livePlay() ? UPLOAD_LIVE_KB : UPLOAD_KB
   const gpuEvent = e => { gpuLog.push({ t: Math.round(performance.now()), i: frameNo + 1, ...e }); if (gpuLog.length > 3000) gpuLog.shift() }
-  const UPLOAD_KB = 4096, UPLOAD_LIVE_KB = 1024, LOAD_AWAY_MS = 20, UPLOAD_AWAY_KB = 256, PEND_YIELD_MAX = 1, PEND_MAX = 8, LEASE_MS = 800, GPU_PHASE = /warm|upload|shadow|menu hold|^compile draw/, YIELD_DUTY = 10, YIELD_MIN_MS = 16, YIELD_SIB_DUTY = 2, YIELD_SIB_MAX_MS = 50, SIB_BATCH = 3, PLAY_BATCH = 4
+  const UPLOAD_KB = 4096, UPLOAD_LIVE_KB = 1024, LOAD_AWAY_MS = 20, UPLOAD_AWAY_KB = 256, PEND_YIELD_MAX = 1, PEND_MAX = 8, LEASE_MS = 800, GPU_PHASE = /warm|upload|shadow|menu hold|^compile draw/, YIELD_DUTY = 10, YIELD_MIN_MS = 16, YIELD_SIB_DUTY = 2, YIELD_SIB_MAX_MS = 50, SIB_BATCH = 3, PLAY_BATCH = 4, UP_HOLD_FRAMES = 6
   let strict = false
   const leases = new Map()
   const leaseBusy = () => { const n = realNow(); for (const [k, u] of leases) if (u <= n) leases.delete(k); return leases.size > 0 }
@@ -31111,8 +31111,15 @@ const background = (() => {
       if (gpuOpen.skipKB) gpuOpen.skipKB = Math.round(gpuOpen.skipKB)
       if (gpuOpen.bgLinks || gpuOpen.bgKB >= 256 || gpuOpen.cells) { if (gateFrame <= signaledFrame) gateAt = realNow(); gateFrame = i }
       gpuLast = gpuOpen; gpuOpen = { ...gpuNone }; frameNo = i; planKB = Math.max(0, planKB - uploadCapKB())
-      if (upReserve) { const r = upRow(upReserve.tag); r.lapsed++; r.from = -1; upReserve = null }
-      if (upClaim) { upReserve = { u: upClaim.u, kb: Math.min(upClaim.kb, uploadCapKB()), tag: upClaim.tag }; upClaim = null }
+      if (upReserve && !(upReserve.job && jobs.get(upReserve.job.key) === upReserve.job && i - upReserve.last < UP_HOLD_FRAMES)) { const r = upRow(upReserve.tag); r.lapsed++; r.from = -1; upReserve = null }
+      if (upClaim) {
+        const same = !!upReserve && upReserve.job === upClaim.job
+        if (!upReserve || same || upClaim.u > upReserve.u) {
+          if (upReserve && !same) { const r = upRow(upReserve.tag); r.lapsed++; r.from = -1 }
+          upReserve = { u: upClaim.u, kb: Math.min(upClaim.kb, uploadCapKB()), tag: upClaim.tag, job: upClaim.job, last: same ? upReserve.last : i, used: same ? upReserve.used : -1 }
+        }
+        upClaim = null
+      }
       if (frameLog.length > 900) frameLog.shift()
       if (open.parts.length) open.parts = []
       if (open.steps.length) open.steps = []
@@ -31131,10 +31138,10 @@ const background = (() => {
     signaled(i) { fenceOn = true; if (i > signaledFrame) signaledFrame = i },
     get gate() { return { frame: gateFrame, signaled: signaledFrame, open: !fenceOn || signaledFrame >= gateFrame || realNow() - gateAt >= 100 } },
     uploadSlot(bytes, urgency = 0) {
-      const u = typeof urgency === 'function' ? +urgency() || 0 : +urgency || 0, kb = bytes / 1024, cap = uploadCapKB(), mine = !!upReserve && u > 0 && u >= upReserve.u, held = upReserve && !mine ? upReserve.kb : 0
-      const ok = paceOff() || !gpuPause && !(current && (gpuOpen.bgKB || 0) > 0 && camFast()) && !((planKB || held) && planKB + held + kb > cap)
-      if (ok) { planKB += kb; if (u > 0) { const r = upRow(upTag()); if (mine) { r.granted++; upReserve = null } if (r.from >= 0) { r.maxWaitFrames = Math.max(r.maxWaitFrames, frameNo - r.from); r.from = -1 } } return true }
-      if (u > 0) { const t = upTag(), r = upRow(t); r.made++; if (r.from < 0) r.from = frameNo; if (!upClaim || u > upClaim.u) upClaim = { u, kb, tag: t } }
+      const u = typeof urgency === 'function' ? +urgency() || 0 : +urgency || 0, kb = bytes / 1024, cap = uploadCapKB(), mine = !!upReserve && (upReserve.job ? upReserve.job === current : u > 0 && u >= upReserve.u), held = upReserve && !mine ? upReserve.kb : 0, first = mine && upReserve.used !== frameNo
+      const ok = paceOff() || !gpuPause && !(current && (gpuOpen.bgKB || 0) > 0 && camFast()) && (first || !((planKB || held) && planKB + held + kb > cap))
+      if (ok) { planKB += kb; if (u > 0 || mine) { const r = upRow(mine ? upReserve.tag : upTag()); if (mine) { r.granted++; upReserve.used = upReserve.last = frameNo } if (r.from >= 0) { r.maxWaitFrames = Math.max(r.maxWaitFrames, frameNo - r.from); r.from = -1 } } return true }
+      if (u > 0) { const t = upTag(), r = upRow(t); r.made++; if (r.from < 0) r.from = frameNo; if (!upClaim || u > upClaim.u) upClaim = { u, kb, tag: t, job: current } }
       return false
     },
     get uploadClaims() { const o = {}; for (const [k, r] of Object.entries(upClaims)) o[k] = { made: r.made, granted: r.granted, lapsed: r.lapsed, maxWaitFrames: r.maxWaitFrames }; return o },
