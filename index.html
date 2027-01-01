@@ -36491,7 +36491,7 @@ const trafficK = () => Math.max(0, TRAFFIC.scale ?? 1)
 const trafficRemote = new Map(), trafficViews = new Map()
 const trafficKey = (x, z) => x + ':' + z
 function trafficReset() {
-  trafficState = { cells: new Set(), occlusion: new Map(), queue: [], warm: '', nodes: new Map(), edges: [], cars: new Map(), locks: new Map(), spawn: 0, serial: 0,
+  trafficState = { cells: new Set(), occlusion: new Map(), queue: [], warm: '', nodes: new Map(), edges: [], cars: new Map(), locks: new Map(), lockQ: new Map(), spawn: 0, serial: 0,
     playerAt: new Map(), seedLeft: 0, seedWho: new Set(),
     stats: { ticks: 0, ms: 0, maxMs: 0, spawned: 0, retired: 0, carjacks: 0, distance: 0 }, departures: [] }
   trafficRemote.clear()
@@ -36740,14 +36740,17 @@ function trafficWalkersBlock(e, n) {
   }
   return false
 }
-function trafficOlderWaiting(o, e) {
-  for (const p of trafficState.cars.values()) {
-    const a = p.traffic
-    if (p === o || !p.V || !a || a.urgent || a.path || a.lock || !a.next || a.edge.to !== e.to || a.wait < o.traffic.wait + 0.2) continue
-    const n = a.edge, left = n.length - ((p.x - n.from.x) * n.dx + (p.z - n.from.z) * n.dz)
-    if (left > trafficStop(n) + p.V.l / 2 + 2 || trafficSignalled(n.to) && trafficSignal(n.to.x, n.to.z, n.dx ? 'x' : 'z') !== 'green') continue
-    if (!trafficExitBlocked(p, a.next) && !trafficYieldBlocked(p, n, a.next) && !trafficWalkersBlock(n, a.next)) return true
-  }
+function trafficQueueGo(o, a, J, free) {
+  const Q = trafficState.lockQ, now = trafficClock()
+  let q = Q.get(J.key)
+  if (!q) Q.set(J.key, q = [])
+  for (let i = q.length - 1; i >= 0; i--) { const c = trafficState.cars.get(q[i]), p = c?.traffic; if (!p || p.lock || p.path || p.urgent || p.edge.to !== J || p.edge.length - ((c.x - p.edge.from.x) * p.edge.dx + (c.z - p.edge.from.z) * p.edge.dz) > trafficStop(p.edge) + c.V.l / 2 + 8) q.splice(i, 1) }
+  const i = q.indexOf(o.id)
+  if (i < 0) q.push(o.id)
+  if (i !== 0 && q[0] !== o.id) { a.qHead = null; return false }
+  if (free !== false) { a.qHead = now; return free === true }
+  a.qHead ??= now
+  if (now - a.qHead > ROUND.queueSkip && q.length > 1) { q.push(q.shift()); a.qHead = null; a.qBack = (a.qBack || 0) + 1 }
   return false
 }
 const trafficPart = { rays: 0, round: 0, scan: 0, sl: 0 }
@@ -36834,8 +36837,8 @@ function trafficThink(o, dt, people) {
     const owner = trafficState.locks.get(key), green = !trafficSignalled(junction) || trafficSignal(junction.x, junction.z, e.dx ? 'x' : 'z') === 'green'
     const stopLine = trafficStop(e)
     let xb = null
-    const crossing = trafficJunction(junction), blockedExit = !a.urgent && crossing && a.next && (o.kin ? left < stopLine + o.V.l / 2 + 4 && trafficYieldBlocked(o, e, a.next) : (xb = trafficExitBlocked(o, a.next)) || trafficYieldBlocked(o, e, a.next) || trafficWalkersBlock(e, a.next)
-      || green && owner === undefined && !a.lock && trafficOlderWaiting(o, e))
+    const crossing = trafficJunction(junction), blockedExit = !a.urgent && crossing && a.next && (o.kin ? left < stopLine + o.V.l / 2 + 4 && trafficYieldBlocked(o, e, a.next) : (xb = trafficExitBlocked(o, a.next)) || trafficYieldBlocked(o, e, a.next) || trafficWalkersBlock(e, a.next))
+    const turn = a.urgent || !crossing || !a.next || a.lock || !green || left >= stopLine + o.V.l / 2 + 4 || trafficQueueGo(o, a, junction, owner !== undefined && owner !== o.id ? null : !blockedExit)
     const xa = blockedExit && xb && !o.kin && speed < 0.3 && speedOf(xb) < 0.3 ? xb.traffic : null, tie = !!xa && xa.holdId === o.id
     a.exitBy = blockedExit && xb ? xb.id : -1
     if (!tie) { a.exitRev = 0; a.exitNo = false }
@@ -36847,7 +36850,7 @@ function trafficThink(o, dt, people) {
       const alt = trafficOtherExit(a, n => !trafficExitBlocked(o, n))
       if (alt) { a.next = alt; return trafficThink(o, 0, people) }
     }
-    if ((!a.next && !a.goal) || (!a.urgent && crossing && !a.lock && (!green || owner !== undefined && owner !== o.id || blockedExit))) stop = Math.min(stop, Math.max(0, left - stopLine - o.V.l / 2))
+    if ((!a.next && !a.goal) || (!a.urgent && crossing && !a.lock && (!green || owner !== undefined && owner !== o.id || blockedExit || !turn))) stop = Math.min(stop, Math.max(0, left - stopLine - o.V.l / 2))
     else if (!a.urgent && crossing && a.next && left < stopLine + o.V.l / 2 + 2 && !a.lock) { trafficState.locks.set(key, o.id); a.lock = key }
     if ((a.lock || a.urgent && crossing && a.next) && left < trafficTrim(e) + 1) { trafficTurnFree(o, a); trafficTurn(a); return trafficThink(o, 0, people) }
   }
@@ -37306,7 +37309,7 @@ function trafficKinGate(o, a, e, along) {
     return null
   }
   const green = !trafficSignalled(n) || trafficSignal(n.x, n.z, e.dx ? 'x' : 'z') === 'green'
-  if (trafficState.locks.get(key) === undefined && (past || green && left < line + 2) && !trafficYieldBlocked(o, e, a.next)) { trafficState.locks.set(key, o.id); a.lock = key; return Infinity }
+  if ((past || green && left < line + 2) && trafficQueueGo(o, a, n, trafficState.locks.get(key) !== undefined ? null : past || !trafficYieldBlocked(o, e, a.next))) { trafficState.locks.set(key, o.id); a.lock = key; return Infinity }
   return past ? along : e.length - line
 }
 function trafficKinStep(o, a, dt, lane) {
@@ -37917,7 +37920,7 @@ TRAFFIC.kinCool = 6; TRAFFIC.fire = 4; TRAFFIC.firePad = 1.2
 TRAFFIC.fire = 4; TRAFFIC.firePad = 1.2
 TRAFFIC.firePad = 1.2
 TRAFFIC.density.suburb = 48
-const ROUND = { sat: 8, stuck: 10, margin: 0.45, ahead: 25, keep: 15, back: 6, exit: 5, clear: 0.3, cut: 0.1, lock: 15, lockStall: 10, lockFar: 40,
+const ROUND = { sat: 8, stuck: 10, margin: 0.45, ahead: 25, keep: 15, back: 6, exit: 5, clear: 0.3, cut: 0.1, lock: 15, lockStall: 10, lockFar: 40, queueSkip: 2,
   unstick: { back: 3, mutual: 1, drop: 7, retry: 12, rev: 4, dodge: 8, tries: 3, last: 30 } }
 const kinMaskSolid = G_STATIC | RAY_GROUP
 function kinOn(o, a) {
