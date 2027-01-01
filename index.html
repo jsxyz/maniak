@@ -23742,7 +23742,7 @@ function* faustBuildWorldSteps() {
   railBuild()
 }
 const faustIn = { open: new Map(), drawn: new Map(), plans: new Map(), ramps: [], queue: [], rays: new Set(), broken: new Map(), brokenWins: new Map(), mats: null, doors: null, doorsDirty: true,
-  mode: 0, camera: null, frame: -1, job: null, ground: null, warm: false,
+  mode: 0, camera: null, hold: { pend: undefined, since: 0 }, frame: -1, job: null, ground: null, warm: false,
   stats: { opened: 0, closed: 0, storeysBuilt: 0, maxOpenMs: 0, maxStoreyMs: 0, maxDrawStepMs: 0, drawnStoreys: 0, calls: 0, triangles: 0, brokenSets: 0, maxBrokenMs: 0 } }
 function faustInVault(c, mx, vy, mz) {
   if (!faustIn.broken.size || vy > 1 || mx * mx + mz * mz < 9) return vy
@@ -25111,7 +25111,7 @@ function faustInteriorFrame(cam) {
       if (Math.max(Math.abs(p.x - B.x) - B.w, Math.abs(p.z - B.z) - B.d) > 40) continue
       const ks = want.get(id) || want.set(id, new Set()).get(id)
       for (const w of inBrokenWindows(B)) ks.add(w.k) }
-    faustIn.camera = at && (at.inside || at.k === -1) ? at : null
+    faustIn.camera = inHostFrame(me)
     for (const D of [...faustIn.drawn.values()]) {
       const ks = want.get(D.B.id)
       if (!ks) { if (!D.keep || last - D.keep > 2000) inUndraw(D) }
@@ -25142,8 +25142,9 @@ function faustInteriorFrame(cam) {
     inDoorsFrame(); inCurtainsFrame(); if (faustIn.broken.size || faustIn.plugs?.count || FAUST_OPEN.n) inPlugsFrame()
     const wet = cam.position.y < -1.2 && GAME.faustland.water?.at?.(cam.position.x, cam.position.z, faustCamWater), open = wet && cam.position.y > faustCamWater.floor
     const liftCam = faustLiftCamHit(cam.position)
-    const mode = faustIn.camera && faustIn.camera.k >= 3 && faustIn.camera.inside || liftCam && (liftCam.st.moving || liftCam.st.open < 0.72 && liftCam.cabY - liftCam.LG.baseY > 2.5) || cam.position.y < -1.2 && !open && !subMouthCam ? 1 : 0
-    const hostB = liftCam ? liftCam.rec.B : faustIn.camera?.inside ? faustIn.camera.B : null
+    const host = faustIn.camera?.inside && inPlateBy(faustIn.camera.B, faustIn.camera.k, p.x, p.z, faustIn.mode ? IN_HOST.view : 0) ? faustIn.camera : null
+    const mode = host && host.k >= 3 || liftCam && (liftCam.st.moving || liftCam.st.open < 0.72 && liftCam.cabY - liftCam.LG.baseY > 2.5) || cam.position.y < -1.2 && !open && !subMouthCam ? 1 : 0
+    const hostB = liftCam ? liftCam.rec.B : host ? host.B : null
     const skyHide = hostB && (mode || !faustState.chunks.get(faustKey(hostB.ci, hostB.cj))?.visual) ? hostB.id : null
     const prevHide = faustIn.skyHide
     faustIn.skyHide = skyHide
@@ -26245,7 +26246,7 @@ function inReset() {
   faustIn.frame = -1; faustIn.lampKey = null
   if (faustIn.tierCaps) { faustIn.tierCaps.removeFromParent(); faustIn.tierCaps.geometry.dispose(); faustIn.tierCaps = null }
   faustIn.skyHide = null; faustIn.tierCapsId = null; faustIn.lidsOff = null
-  faustIn.plans.clear(); faustIn.ramps = []; faustIn.queue = []; faustIn.rays.clear(); faustIn.broken.clear(); faustIn.brokenWins.clear(); faustIn.mode = 0; faustIn.camera = null; faustIn.job = null; faustIn.doorsDirty = true
+  faustIn.plans.clear(); faustIn.ramps = []; faustIn.queue = []; faustIn.rays.clear(); faustIn.broken.clear(); faustIn.brokenWins.clear(); faustIn.mode = 0; faustIn.camera = null; faustIn.hold = { pend: undefined, since: 0 }; faustIn.job = null; faustIn.doorsDirty = true
 }
 function faustRoofLidsFrame() {
   const off = faustIn.lidsOff ||= new Map()
@@ -26304,12 +26305,28 @@ function inAt(x, y, z) {
     const l = lots[li], ly = y - (l.baseY || 0)
     if (Math.abs(x - l.x) < l.w && Math.abs(z - l.z) < l.d && ly > -1 && ly < l.height + 5.2) {
       const id = ci + ' ' + cj + ' ' + li, B = inBuilding(id), k = inStoreyIndex(B, ly)
-      return { B, k: k >= B.storeys.length ? -1 : k, inside: k >= 0 && k < B.storeys.length && inPlate(B, k, x, z) }
+      return { B, k: k >= B.storeys.length ? -1 : k, inside: k >= 0 && k < B.storeys.length && inPlate(B, k, x, z), by: l.baseY || 0 }
     }
   }
   return null
 }
 const inPlate = (B, k, x, z) => { const P = B.storeys[k].plate; return x > P.x0 - 0.05 && x < P.x1 + 0.05 && z > P.z0 - 0.05 && z < P.z1 + 0.05 }
+const IN_HOST = { enter: 0.4, exit: 0.8, dwell: 250, view: 1.5 }
+const inPlateBy = (B, k, x, z, m) => { const P = B.storeys[k].plate; return x > P.x0 - m && x < P.x1 + m && z > P.z0 - m && z < P.z1 + m }
+function inHostOf(B, by, x, fy, z, m) {
+  const ly = fy - by, n = B.storeys.length, k = inStoreyIndex(B, ly)
+  if (k >= 0 && k < n) return inPlateBy(B, k, x, z, m) ? { B, k, inside: true, by } : null
+  return ly > inStoreyY(B, n) - 0.5 && ly < B.H + 5.2 && inPlateBy(B, n - 1, x, z, m) ? { B, k: -1, inside: false, by } : null
+}
+function inHostFrame(me) {
+  const H = faustIn.hold, t = performance.now()
+  if (!me) { H.pend = undefined; return null }
+  const fy = me.y - me.h - me.r, cur = faustIn.camera, a = inAt(me.x, fy, me.z)
+  const now = cur && inHostOf(cur.B, cur.by, me.x, fy, me.z, IN_HOST.exit) || a && inHostOf(a.B, a.by, me.x, fy, me.z, -IN_HOST.enter)
+  if ((now?.B || null) === (cur?.B || null)) { H.pend = undefined; return now }
+  if (H.pend !== (now?.B || null)) { H.pend = now?.B || null; H.since = t }
+  return t - H.since >= IN_HOST.dwell ? (H.pend = undefined, now) : cur
+}
 function inNearBack(l, x, z, r) {
   const r2 = r * r, b = l.backDoors
   if (b) for (let i = 0; i < b.length; i++) { const q = b[i]; if ((q.x - x) * (q.x - x) + (q.z - z) * (q.z - z) < r2) return true }
@@ -55941,7 +55958,7 @@ function worldHums(list, dt) {
     const pit = LV.faust && ringSite(), pd = pit?.door, pf = pit?.ring?.floorY
     if (pd && Array.isArray(pd.out) && Array.isArray(pit.room) && Number.isFinite(pd.out[0] + pd.out[1] + pd.x + pd.z + pf) && Math.hypot(pd.out[0] - E.x, pd.out[1] - E.z) < 60) humOn('ironpit' + pit.id, 'Iron Pit door', ringIn(pit.room, E.x, E.z) ? null : { x: pd.x, y: pf + 1.4, z: pd.z }, 0.9)
     const W = HUM.wind, up = clamp((E.y - W.lo) / (W.hi - W.lo), 0, 1), R = rainState
-    if (up > 0) humOn('wind', 'Wind', null, up ** 0.7 * (0.6 + 0.4 * clamp(weather.wind || 0, 0, 1)) * (1 - 0.85 * (faustIn?.camera ? 1 : R?.indoor || 0)))
+    if (up > 0) humOn('wind', 'Wind', null, up ** 0.7 * (0.6 + 0.4 * clamp(weather.wind || 0, 0, 1)) * (1 - 0.85 * (faustIn?.camera?.inside ? 1 : R?.indoor || 0)))
     if (railState?.cars && ms - humTrainAt > HUM.train.every) {
       humTrainAt = ms
       const T = isHost ? drawnT() : NET.renderT, p = {}, mid = (RAIL.car.n - 1) >> 1
@@ -90315,7 +90332,7 @@ function weatherCover(dt) {
     try {
       const up = staticRay(c.x, c.y + 0.3, c.z, 0, 1, 0, 30), around = [[2, 0], [-2, 0], [0, 2], [0, -2]].map(([ox, oz]) => staticRay(c.x + ox, c.y + 0.3, c.z + oz, 0, 1, 0, 30))
       const all = [up, ...around], under = up < 29.5, covered = all.filter(v => v < 29.5).length / 5, roofed = all.filter(v => v < ROOM.ceil - 0.01).length >= 4
-      let room = !!faustIn?.camera || subCamIn || faustBuildingIndoor(c.x, c.y, c.z) || skyLairIndoor(c.x, c.y, c.z) || faustPortIndoor(c.x, c.y, c.z) || airCabinIndoor(c.x, c.y, c.z) || (!!LV.faust && !!faustState && c.y < FAUST_SEW.ceil + 0.5 && faustSewUnitsNear(faustSewers(faustState.seed, faustState.S), c.x, c.z, 0.5).length > 0)
+      let room = !!faustIn?.camera?.inside || subCamIn || faustBuildingIndoor(c.x, c.y, c.z) || skyLairIndoor(c.x, c.y, c.z) || faustPortIndoor(c.x, c.y, c.z) || airCabinIndoor(c.x, c.y, c.z) || (!!LV.faust && !!faustState && c.y < FAUST_SEW.ceil + 0.5 && faustSewUnitsNear(faustSewers(faustState.seed, faustState.S), c.x, c.z, 0.5).length > 0)
       if (under || room) {
         const W = R.wall, y = c.y, K = ROOM.ray
         W[0] = staticRay(c.x, y, c.z, 1, 0, 0, K); W[1] = staticRay(c.x, y, c.z, -1, 0, 0, K); W[2] = staticRay(c.x, y, c.z, 0, 0, 1, K); W[3] = staticRay(c.x, y, c.z, 0, 0, -1, K)
