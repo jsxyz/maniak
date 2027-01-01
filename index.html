@@ -44216,7 +44216,8 @@ function realSkyHeadMaterial(orig, R) {
   return m
 }
 function realPosterWallMaterial(orig, R) {
-  const m = new THREE.MeshStandardMaterial({ map: orig.map, color: 0xb8b2a8, roughness: 0.78, metalness: 0.02 })
+  const m = new THREE.MeshStandardMaterial({ map: orig.map, color: 0xb8b2a8, roughness: 0.78, metalness: 0.02, alphaTest: orig.alphaTest || 0,
+    polygonOffset: !!orig.polygonOffset, polygonOffsetFactor: orig.polygonOffsetFactor || 0, polygonOffsetUnits: orig.polygonOffsetUnits || 0 })
   m.userData = { isRealSwap: true, syncMap: true }
   m.onBeforeCompile = shader => {
     faustLampHook(shader, 'pbr')
@@ -44777,6 +44778,7 @@ function realSwapFor(R, m, o, inSky = false) {
   if (key.startsWith('sl-skin')) return realOwn(R, realSlSkinMaterial(m, R, o), o, inSky, m)
   if (m instanceof PeriodCarMaterial || key.startsWith('period-car-pbr-')) return realOwn(R, realCarMaterial(m, R), o, inSky, m)
   if (key.startsWith('faust-rail-2')) return realOwn(R, realRailMaterial(m, R), o, inSky, m)
+  if (key.startsWith('faust-rail-art-1')) return realOwn(R, realPosterWallMaterial(m, R), o, inSky, m)
   if (key.startsWith('air-haze-')) return realOwn(R, realAirMaterial(m, R), o, true, m)
   if (m.isMeshStandardMaterial && o?.geometry?.type === 'PlaneGeometry' && !m.map && m.color.getHex() === 0x303741) return R.mats.ground
   if (m.isMeshBasicMaterial && !m.map && m.color.getHex() === 0xf1f6ff) return R.mats.lens
@@ -87666,7 +87668,73 @@ const RAIL_HALL_LOOK = [
   { wall: 0x4a4845, base: 0x2e2c2a, trim: 0x5b3f2c, floor: 0x43403b, floor2: 0x34322e, tread: 0x4f4c46, stair: 0x45423d, roof: 0x5a3a26, iron: 0x3a3937, shed: 0x63402b, deck: 0x44413d,
     rail: 0x6f7377, booth: 0x2a2725, bench: 0x2e2a26, pane: 0x161a1c, glow: 0xd6eeff, line: 0x7d7448, sign: 0x15100f } ]
 const RAIL_HALL_FINE = new Set(['stair', 'rail', 'post', 'booth', 'bench', 'landing', 'para'])
-const RAIL_HALL_TAG = [0xd23c8c, 0x3cc8d2, 0xe0c43c, 0x8ce03c, 0xe8e2d6, 0xd2503c]
+const RAIL_ART = { size: 1024, tags: 6, posters: 4, tag: [512, 170], poster: [256, 358], tagAspect: 3, posterAspect: 1.4, layers: 2 }
+function railArtUV(tag, i) {
+  const S = RAIL_ART.size, [cw, ch] = tag ? RAIL_ART.tag : RAIL_ART.poster, x = tag ? (i & 1) * cw : i * cw, y = tag ? (i >> 1) * ch : 3 * RAIL_ART.tag[1] + 2, p = 2
+  return [(x + p) / S, 1 - (y + ch - p) / S, (x + cw - p) / S, 1 - (y + p) / S]
+}
+// One canvas for every station's graffiti (6 tags) and posters (4): drawn once per rail view, lit like the hall walls (the same lamp
+// hook as railMaterial; poster paper is aged dark in the canvas, tags keep full paint; Realistic swaps it for realPosterWallMaterial, Ink patches it like any standard material).
+function railArtAtlas() {
+  if (typeof document === 'undefined') return null
+  const S = RAIL_ART.size, cv = document.createElement('canvas'); cv.width = cv.height = S
+  const g = cv.getContext('2d'), hand = "'Maniak Hand','Marker Felt','Comic Sans MS',cursive", face = '"Maniak Display", Impact, "Arial Black", sans-serif'
+  const H = (i, k) => (Math.imul(i + 1, 0x9e3779b1) ^ Math.imul(k + 7, 0x85ebca6b)) >>> 8 & 1023
+  const fit = (t, size, max, f, w = '') => { let z = size; g.font = `${w}${z}px ${f}`; while (g.measureText(t).width > max && z > 10) g.font = `${w}${--z}px ${f}`; return z }
+  const tags = TEXT.world.subway.tags, cols = [['#d8342a', '#141012'], ['#e8d23a', '#2a1a4a'], ['#3ad8c8', '#101418'], ['#f2f2f2', '#c22a8a'], ['#8ce03c', '#14201a'], ['#e86a2a', '#1a1010']]
+  for (let i = 0; i < RAIL_ART.tags; i++) {
+    const [cw, ch] = RAIL_ART.tag, x = (i & 1) * cw, y = (i >> 1) * ch, [fill, edge] = cols[i], word = tags[i % tags.length]
+    g.save(); g.beginPath(); g.rect(x, y, cw, ch); g.clip(); g.translate(x + cw / 2, y + ch / 2); g.rotate(((i % 3) - 1) * 0.06)
+    const z = fit(word, 136, cw - 44, hand, '900 '); g.textAlign = 'center'; g.textBaseline = 'middle'; g.lineJoin = 'round'
+    g.lineWidth = Math.max(12, z * 0.24); g.strokeStyle = edge; g.strokeText(word, 0, 0)
+    g.shadowColor = fill; g.shadowBlur = 6; g.fillStyle = fill; g.fillText(word, 0, 0); g.shadowBlur = 0
+    const half = Math.min(cw - 60, g.measureText(word).width) / 2
+    for (let k = 0; k < 7; k++) { const dx = -half + (H(i, k) / 1023) * 2 * half, len = 10 + H(i, k + 20) % 34
+      g.fillStyle = fill; g.fillRect(dx, z * 0.28, 4, len); g.beginPath(); g.arc(dx + 2, z * 0.28 + len, 3.2, 0, 6.2832); g.fill() }
+    if (i >= 4) { g.strokeStyle = 'rgba(255,255,255,0.55)'; g.lineWidth = 3; g.beginPath(); g.moveTo(-half, -z * 0.42); g.lineTo(half, -z * 0.46); g.stroke() }
+    g.restore()
+  }
+  const P = TEXT.world.posters, papers = [['#c9bc9a', '#2a2018', '#8c3a2e'], ['#8c3a2e', '#efe2c4', '#1e1a16'], ['#2e3a52', '#efe0b8', '#c9a24a'], ['#d6cdb4', '#1e1e22', '#2e3a52']]
+  for (let i = 0; i < RAIL_ART.posters; i++) {
+    const [cw, ch] = RAIL_ART.poster, x = i * cw, y = 3 * RAIL_ART.tag[1] + 2, [bg, ink, acc] = papers[i], lines = P.slogans[i % P.slogans.length]
+    g.save(); g.beginPath(); g.rect(x, y, cw, ch); g.clip(); g.translate(x, y)
+    g.fillStyle = bg; g.fillRect(0, 0, cw, ch)
+    g.fillStyle = acc; g.fillRect(0, 0, cw, 46); g.fillRect(0, ch - 22, cw, 22)
+    if (i & 1) { g.beginPath(); g.arc(cw / 2, 132, 58, 0, 6.2832); g.fill(); g.fillStyle = bg; g.beginPath(); g.arc(cw / 2, 132, 38, 0, 6.2832); g.fill() }
+    else { g.beginPath(); g.moveTo(cw / 2, 66); g.lineTo(cw / 2 + 62, 196); g.lineTo(cw / 2 - 62, 196); g.closePath(); g.fill() }
+    g.fillStyle = ink; g.textAlign = 'center'; g.textBaseline = 'middle'
+    lines.forEach((t, k) => { fit(t, 44, cw - 30, face); g.fillText(t, cw / 2, 236 + k * 42) })
+    for (let k = 0; k < 900; k++) { const h = H(i * 977 + k, 3), px = h % cw, py = H(i, k * 5) % ch; g.fillStyle = k & 1 ? 'rgba(0,0,0,0.10)' : 'rgba(255,248,230,0.08)'; g.fillRect(px, py, 2 + k % 3, 2) }
+    const grime = g.createLinearGradient(0, ch * 0.55, 0, ch); grime.addColorStop(0, 'rgba(20,16,12,0)'); grime.addColorStop(1, 'rgba(20,16,12,0.38)'); g.fillStyle = grime; g.fillRect(0, 0, cw, ch)
+    g.globalCompositeOperation = 'destination-out'; g.beginPath()
+    const tear = (x0, y0, x1, y1, n, d) => { g.moveTo(x0, y0); for (let k = 1; k <= n; k++) { const t = k / n; g.lineTo(x0 + (x1 - x0) * t + (H(i, k + d) % 9 - 4), y0 + (y1 - y0) * t + (H(i, k + d + 50) % 9 - 4)) } }
+    if (i !== 2) { tear(cw, 0, cw - 70 - H(i, 9) % 40, 0, 6, 0); g.lineTo(cw, 60 + H(i, 8) % 50); g.closePath() }
+    tear(0, ch, 0, ch - 40 - H(i, 7) % 50, 5, 30); g.lineTo(50 + H(i, 6) % 40, ch); g.closePath(); g.fill()
+    g.globalCompositeOperation = 'source-over'
+    g.fillStyle = '#8a8f94'; for (const [sx, sy] of [[12, 10], [cw - 14, 10], [12, ch - 12]]) g.fillRect(sx, sy, 4, 4)
+    g.globalCompositeOperation = 'source-atop'; g.fillStyle = 'rgba(18,14,10,0.45)'; g.fillRect(0, 0, cw, ch); g.globalCompositeOperation = 'source-over'
+    g.restore()
+  }
+  const map = new THREE.CanvasTexture(cv); map.colorSpace = THREE.SRGBColorSpace; map.anisotropy = 4; map.userData.faustOwned = true
+  const mat = new THREE.MeshStandardMaterial({ map, roughness: 0.88, metalness: 0, alphaTest: 0.45, polygonOffset: true, polygonOffsetFactor: -1, polygonOffsetUnits: -4 })
+  mat.onBeforeCompile = shader => faustLampHook(shader)
+  mat.customProgramCacheKey = () => 'faust-rail-art-1'
+  return { mat }
+}
+function railArtMesh(list, mat) {
+  const n = list.length * 6, P = new Float32Array(n * 3), N = new Float32Array(n * 3), U = new Float32Array(n * 2)
+  let v = 0
+  for (const q of list) {
+    const corner = (i, j) => [q.c[0] + i * q.r[0] + j * q.up[0], q.c[1] + i * q.r[1] + j * q.up[1], q.c[2] + i * q.r[2] + j * q.up[2]], [u0, v0, u1, v1] = q.uv
+    for (const [i, j, uu, vv] of [[-1, -1, u0, v0], [1, -1, u1, v0], [1, 1, u1, v1], [-1, -1, u0, v0], [1, 1, u1, v1], [-1, 1, u0, v1]]) {
+      P.set(corner(i, j), v * 3); N.set(q.n, v * 3); U[v * 2] = uu; U[v * 2 + 1] = vv; v++
+    }
+  }
+  const g = new THREE.BufferGeometry()
+  g.setAttribute('position', new THREE.BufferAttribute(P, 3)); g.setAttribute('normal', new THREE.BufferAttribute(N, 3)); g.setAttribute('uv', new THREE.BufferAttribute(U, 2)); g.computeBoundingSphere()
+  const mesh = new THREE.Mesh(g, mat); mesh.castShadow = false; mesh.receiveShadow = true; mesh.name = 'rail hall art'
+  return mesh
+}
 function railHallBox(g, b) {
   const L = RAIL_HALL_LOOK[b.rt] || RAIL_HALL_LOOK[1], p = b.rail
   if (p === 'stair' || p === 'landing') {
@@ -87680,7 +87748,7 @@ function railHallBox(g, b) {
   if (p === 'deck') { g.set(L.trim, 1, 0.3); g.box(b.cx, b.cy - b.ey - 0.04, b.cz, b.ex + 0.02, 0.04, b.ez + 0.02) }
   if (p === 'para') { g.set(L.trim, 1, 0.3); g.box(b.cx, b.cy + b.ey + 0.03, b.cz, b.ex + 0.03, 0.03, b.ez + 0.03) }
 }
-function railHallDress(t, geo) {
+function railHallDress(t, geo, art = null) {
   const K = RAIL, C = K.plat, V = K.hall, H = railHall(t), L = RAIL_HALL_LOOK[H.tier], { d, m, mz, tier } = H, rnd = genRng(faustMix(0x48414c4c, t.id, Math.round(t.p)))
   const W = (a, u, y) => t.dir === 'z' ? [t.c + u, y, t.p + a] : [t.p + a, y, t.c + u], WN = (a, u, y) => t.dir === 'z' ? [u, y, a] : [a, y, u]
   const [cx, , cz] = W(0, 0, 0), g = { plain: geo(cx, cz, 'plain'), fine: geo(cx, cz, 'fine'), glass: geo(cx, cz, 'glass'), flick: tier === 2 ? geo(cx, cz, 'flick:' + t.id) : null }
@@ -87713,11 +87781,28 @@ function railHallDress(t, geo) {
     set('fine', 0x2b2d2f, 0.6, 0.5); box('fine', a0, a1, u - 0.09, u + 0.09, y + 0.05, y + 0.1)
     if (k === 'dead') { set('fine', 0x6d7276, 0, 0.4); box('fine', a0 + 0.05, a1 - 0.05, u - 0.04, u + 0.04, y - 0.03, y + 0.05) }
     else { set(k === 'flick' ? 'flick' : 'fine', 0xe6f6ff, 0, 0.3, 3, L.glow); box(k === 'flick' ? 'flick' : 'fine', a0 + 0.05, a1 - 0.05, u - 0.04, u + 0.04, y - 0.03, y + 0.05) } }
-  const tag = (k, a0, a1, u, y0, y1, n) => { for (let i = 0; i < 3; i++) { const c = RAIL_HALL_TAG[rnd() * RAIL_HALL_TAG.length | 0], w0 = a0 + (a1 - a0) * rnd() * 0.5, w1 = w0 + (a1 - a0) * (0.25 + rnd() * 0.5), h0 = y0 + (y1 - y0) * rnd() * 0.4, h1 = h0 + (y1 - y0) * (0.3 + rnd() * 0.5)
-    set(k, c, 0, 0.6);
-    face(k, [w0, u + n * 0.012 * (i + 1), h0], [Math.min(a1, w1), u + n * 0.012 * (i + 1), h0 + (rnd() - 0.5) * 0.4], [Math.min(a1, w1), u + n * 0.012 * (i + 1), Math.min(y1, h1)], [w0, u + n * 0.012 * (i + 1), Math.min(y1, h1) + (rnd() - 0.5) * 0.3], [0, n, 0]) } }
-  const poster = (k, a, u, y, n) => { const w = 0.6 + rnd() * 0.3, h = w * 1.4, sk = (rnd() - 0.5) * 0.12, c = [0xb8ab8c, 0x8c3a2e, 0x2e3a52, 0xc9c0a8][rnd() * 4 | 0]
-    set(k, c, 0, 0.9); face(k, [a - w / 2, u + n * 0.015, y], [a + w / 2, u + n * 0.015, y + sk], [a + w / 2, u + n * 0.015, y + h + sk], [a - w / 2 + 0.12, u + n * 0.015, y + h - 0.1], [0, n, 0]) }
+  // Graffiti and posters: textured quads (railArtAtlas) on solid wall only. keep: [a0, a1, y0, y1] openings and fixtures on that
+  // wall face; a piece goes where it clears every one, and at most RAIL_ART.layers pieces ever overlap on one spot.
+  const wallArt = (u, n, a0, a1, y0, y1, keep, np, nt) => {
+    const put = [], N = WN(0, n, 0), Rt = [N[2], 0, -N[0]]
+    for (let i = 0; i < np + nt; i++) {
+      const tg = i >= np, cell = rnd() * (tg ? RAIL_ART.tags : RAIL_ART.posters) | 0, w = tg ? 1.2 + rnd() * 0.8 : 0.6 + rnd() * 0.25, h = tg ? w / RAIL_ART.tagAspect : w * RAIL_ART.posterAspect
+      const rot = (rnd() - 0.5) * (tg ? 0.16 : 0.07), ha = (w * Math.abs(Math.cos(rot)) + h * Math.abs(Math.sin(rot))) / 2, hy = (w * Math.abs(Math.sin(rot)) + h * Math.abs(Math.cos(rot))) / 2
+      if (a1 - a0 < 2 * ha || y1 - y0 < 2 * hy) continue
+      for (let k = 0; k < 8; k++) {
+        const ac = a0 + ha + rnd() * (a1 - a0 - 2 * ha), yc = y0 + hy + rnd() * (y1 - y0 - 2 * hy), r = [ac - ha, ac + ha, yc - hy, yc + hy]
+        const hit = q => r[1] > q[0] && r[0] < q[1] && r[3] > q[2] && r[2] < q[3]
+        if (keep.some(hit)) continue
+        const layer = put.reduce((l, q) => hit(q.r) ? Math.max(l, q.layer + 1) : l, 0)
+        if (layer >= RAIL_ART.layers) continue
+        put.push({ r, layer, ac, yc, w, h, rot, tg, cell }); break
+      }
+    }
+    if (art) for (const q of put) {
+      const c = W(q.ac, u + n * (0.008 + 0.006 * q.layer), q.yc), cs = Math.cos(q.rot), sn = Math.sin(q.rot)
+      art.push({ c, r: [Rt[0] * cs * q.w / 2, sn * q.w / 2, Rt[2] * cs * q.w / 2], up: [-Rt[0] * sn * q.h / 2, cs * q.h / 2, -Rt[2] * sn * q.h / 2], n: N, uv: railArtUV(q.tg, q.cell) })
+    }
+  }
   const drum = (k, a, u, y) => { const c = [0x5a2a1c, 0x2f4a3a, 0x3d3d40][rnd() * 3 | 0]; set(k, c, 0.5, 0.6)
     for (let i = 0; i < 8; i++) { const q0 = i / 8 * Math.PI * 2, q1 = (i + 1) / 8 * Math.PI * 2, P = (q, yy) => [a + Math.cos(q) * 0.3, u + Math.sin(q) * 0.3, yy]
       face(k, P(q0, y), P(q1, y), P(q1, y + 0.9), P(q0, y + 0.9), [Math.cos((q0 + q1) / 2), Math.sin((q0 + q1) / 2), 0]); face(k, [a, u, y + 0.9], P(q0, y + 0.9), P(q1, y + 0.9), P(q1, y + 0.9), [0, 0, 1]) } }
@@ -87760,10 +87845,11 @@ function railHallDress(t, geo) {
         box('fine', a - 0.25, a + 0.25, U(C.outer - 0.12), U(C.outer), d + 2.9, d + 3.4);
         set('fine', 0xcfe6ff, 0, 0.3, 2.6, L.glow);
         box('fine', a - 0.18, a + 0.18, U(C.outer - 0.16), U(C.outer - 0.12), d + 2.95, d + 3.35) }
-      for (let i = 0; i < 3; i++) tag('fine', -20 + rnd() * 30, -12 + rnd() * 30, U(C.outer), d + 0.2, d + 2.4, -s)
-      for (let i = 0; i < 4; i++) poster('fine', -20 + rnd() * 40, U(C.outer), d + 1.1 + rnd() * 0.6, -s)
+      const shedKeep = [[o0 - 0.4, o1 + 0.4, d - 1, d + 6]]
+      for (let a = -20; a <= 20; a += 4) shedKeep.push([a - 1.0, a + 1.0, d + 1.45, d + 5.2])
+      wallArt(U(C.outer), -s, -C.half + 0.5, C.half - 0.5, d + 0.2, d + 2.9, shedKeep, 3, 3)
       for (let i = 0; i < 3; i++) { const a = -20 + rnd() * 40; if (a < o0 - 1 || a > o1 + 1) rnd() < 0.5 ? drum('fine', a, U(C.outer - 0.7), d) : trash('fine', a, U(C.outer - 0.6), d) }
-      for (let i = 0; i < 3; i++) tag('plain', -20 + rnd() * 30, -14 + rnd() * 30, U(V.shed[1]), d - 0.3, d + 3, s)
+      wallArt(U(V.shed[1]), s, -C.half + 0.5, C.half - 0.5, d - 0.3, d + 3, shedKeep, 0, 2)
     }
   }
   const sh = V.shed[1], ys = u => railRoofY(H, u), A0 = -C.half - 1.5, A1 = C.half + 1.5
@@ -87835,7 +87921,6 @@ function railHallDress(t, geo) {
         }
         set('fine', 0x4a2e1e, 0.6, 0.6); box('fine', Math.min(at(v), at(v + 1.5)), Math.max(at(v), at(v + 1.5)), s * (w0 - 0.1), s * (w1 + 0.1), y1, y1 + 0.12)
       }
-      tag('fine', at(run) - e * 4, at(run) - e * 1, s * (w0 - 0.1), 0.2, 1.4, -s); tag('fine', at(run) - e * 6, at(run) - e * 2, s * (w1 + 0.1), 0.2, 1.5, s)
       drum('fine', at(run + 0.8), s * (w1 + 0.4), 0.1); trash('fine', at(run + 1.6), s * (w0 + 0.4), 0.1)
     }
     return
@@ -87907,11 +87992,10 @@ function railHallDress(t, geo) {
         const r = rnd(); win('plain', a - 0.7, a + 0.7, U(h0 + w / 2), Math.max(3.6, m + 0.6), R - 1.5, -s, false, r > 0.6)
         if (r < 0.35) { set('plain', 0x5a4a36, 0, 0.9); for (let k = 0; k < 3; k++) box('plain', a - 0.85, a + 0.85, U(h0 - 0.08), U(h0 - 0.02), Math.max(3.6, m + 0.6) + 0.3 + k * 0.9, Math.max(3.6, m + 0.6) + 0.75 + k * 0.9) }
       }
-      for (let i = 0; i < 4; i++) tag('plain', -hw + rnd() * (2 * hw - 4), -hw + 4 + rnd() * (2 * hw - 4), U(h0), 0.2, 2.6, -s)
-      for (let i = 0; i < 5; i++) poster('plain', -hw + 1 + rnd() * (2 * hw - 2), U(h0), 1.0 + rnd() * 0.8, -s)
+      wallArt(U(h0), -s, -hw + 0.4, hw - 0.4, 0.25, 3.2, doors.map(([d0, d1, dy]) => [d0 - 0.45, d1 + 0.45, -1, dy + 0.5]), 4, 3)
       for (let a = -hw + 2; a < hw - 1; a += 4) for (const u of [16, 22, 29]) tube(a, a + 1.2, U(u), R - 0.75)
       for (let i = 0; i < 4; i++) { const a = -hw + 1 + rnd() * (2 * hw - 2), u = 31 + rnd() * 3.5; rnd() < 0.6 ? drum('fine', a, U(u), 0.15) : trash('fine', a, U(u), 0.15) }
-      for (let i = 0; i < 3; i++) tag('fine', -hw + 1 + rnd() * 10, -hw + 6 + rnd() * 12, U(h1 - w), 0.3, 2.4, -s)
+      wallArt(U(h1 - w), -s, -hw + w + 0.4, hw - w - 0.4, 0.3, 2.7, [], 1, 3)
       set('fine', 0x0b0c0d, 0.4, 0.15); flat('fine', -3 + rnd() * 6, -1 + rnd() * 6, U(14 + rnd() * 2), U(16.5 + rnd() * 2), 0.158)
     }
     if (tier < 2) for (const e of [-1, 1]) for (let u = h0 + 3; u < h1 - 2; u += 3.2) {
@@ -88007,15 +88091,18 @@ function* railBuildPlain(S) {
     for (let i = 0; i < tiles.length; i++) if ((tiles[i].x - cx) ** 2 + (tiles[i].z - cz) ** 2 < nearR2) return true
     return false
   }
-  const signAtlas = railSignAtlas(S)
+  const signAtlas = railSignAtlas(S), artAtlas = railArtAtlas()
   if (signAtlas) view.owned.push(signAtlas.mat)
-  let wLook = activeLook || 'plain', wPend = lookPending?.name || '', signWarmed = false
+  if (artAtlas) view.owned.push(artAtlas.mat)
+  let wLook = activeLook || 'plain', wPend = lookPending?.name || '', signWarmed = false, artWarmed = false
   function* warmMats() {
     const probe = new THREE.Group(), pg = railGeo(); pg.set(0x808080, 0, 0.8); pg.box(0, 0, 0, 0.5, 0.5, 0.5); const box = pg.geometry()
     for (const m of [view.mat, view.glass, view.hallGlass]) { const o = new THREE.Mesh(box, m); o.castShadow = o.receiveShadow = true; probe.add(o) }
     let quad = null
-    if (signAtlas) { quad = new THREE.PlaneGeometry(1, 1); probe.add(new THREE.Mesh(quad, signAtlas.mat)) }
-    yield* railWarm([probe]); box.dispose(); if (quad) { quad.dispose(); signWarmed = true }
+    if (signAtlas || artAtlas) quad = new THREE.PlaneGeometry(1, 1)
+    if (signAtlas) probe.add(new THREE.Mesh(quad, signAtlas.mat))
+    if (artAtlas) { const o = new THREE.Mesh(quad, artAtlas.mat); o.receiveShadow = true; probe.add(o) }
+    yield* railWarm([probe]); box.dispose(); if (quad) { quad.dispose(); signWarmed = !!signAtlas; artWarmed = !!artAtlas }
   }
   while (tiles.length) {
     const cx = camera ? camera.position.x : 0, cz = camera ? camera.position.z : 0
@@ -88037,7 +88124,8 @@ function* railBuildPlain(S) {
       if (b.rail === 'beam' && (b.ex > b.ez ? b.ex - b.ez : b.ez - b.ex) > 1) { const f = g, run = b.ex > b.ez; f.set(0xffe2b0, 0, 0.5, 1.4); for (const sd of [-1, 1]) run ? f.box(b.cx, b.cy + b.ey * 0.3, b.cz + sd * (b.ez + 0.06), b.ex - b.ez, 0.14, 0.04) : f.box(b.cx + sd * (b.ex + 0.06), b.cy + b.ey * 0.3, b.cz, 0.04, 0.14, b.ez - b.ex) }
     }
     if (tile.boxes.length) yield
-    for (const t of tile.stations) { railHallDress(t, reg); yield }
+    const art = []
+    for (const t of tile.stations) { railHallDress(t, reg, art); yield }
     for (const [, r] of regs) {
       if (!r.geo.count) continue
       const see = r.kind !== 'glass', flick = r.kind.startsWith('flick'), mesh = new THREE.Mesh(r.geo.geometry(), see ? view.mat : view.hallGlass); r.geo = null
@@ -88053,6 +88141,17 @@ function* railBuildPlain(S) {
       if (flick) view.flick.push(mesh); else view.regions.push(mesh)
       if (view.fallback[r.kind]) view.fallback[r.kind].push(mesh)
       yield
+    }
+    if (artAtlas && art.length) {
+      const lk = activeLook || 'plain', pk = lookPending?.name || ''
+      if (lk !== wLook || (pk && pk !== wPend)) { yield* warmMats(); wLook = lk; wPend = pk }
+      const am = railArtMesh(art, artAtlas.mat)
+      if (!artWarmed) { yield* railWarm([am]); artWarmed = true }
+      const c2x = camera ? camera.position.x : 0, c2z = camera ? camera.position.z : 0
+      am.userData.railRegion = { kind: 'art', x: tile.x, z: tile.z }
+      am.visible = (tile.x - c2x) ** 2 + (tile.z - c2z) ** 2 < (V.fine + half) ** 2
+      if (GEO_WARM.on && !renderHeadless && rawRender) yield* geometryWarm(am, [am])
+      view.group.add(am); still(am); view.regions.push(am)
     }
     for (const t of tile.stations) view.builtStations.add(t.id)
     if (signAtlas && tile.stations.length) {
@@ -88331,7 +88430,7 @@ function railFrame() {
       }))
     }
     const half = V.region * 0.71, regSh2 = (half + 72) ** 2
-    for (const r of S.view.regions) { const R = r.userData.railRegion, far = (R.kind === 'fine' ? V.fine : V.plain) + half, dist2 = d2(R.x, R.z)
+    for (const r of S.view.regions) { const R = r.userData.railRegion, far = (R.kind === 'fine' || R.kind === 'art' ? V.fine : V.plain) + half, dist2 = d2(R.x, R.z)
       if (r.userData.railCanShadow === undefined) r.userData.railCanShadow = r.castShadow
       if (r.userData.railCanShadow) r.castShadow = dist2 < regSh2
       r.visible = (!S.view.ready[R.kind] || R.kind === 'plain' || R.kind === 'fine') && dist2 < far ** 2 }
