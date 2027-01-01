@@ -31590,6 +31590,7 @@ function chainIntent(c, inp, dt) {
     g.v[1] += GRAV * 0.12 * dt
     let hit = chainSweep(g, from, to)
     const pane = hit && g.through === undefined && (railPaneHit(hit, g.v) || railPaneNear(hit, g.v))
+    if (!pane && hit && g.through === undefined && airPaneHit(hit, g.v)) hit = null
     if (pane) { g.through = pane - 1; chainInward(g, hit.ptr, pane - 1); const q = g.p, n = Math.hypot(...g.v) || 1; to.splice(0, 3, ...q.map((v, i) => v + g.v[i] / n * 0.25)); hit = null }
     g.travel += chainGap(from, hit ? hit.p : to)
     const person=chainCharacterHit(c,g,from,to,hit)
@@ -73055,6 +73056,7 @@ function dsObjectsTick(dt) {
 }
 function dsShot(ox, oy, oz, dx, dy, dz, t, reach, G) {
   festShot(ox, oy, oz, dx, dy, dz, reach, G)
+  if (isHost && airFleet.length && t > 0) { const e = t + 0.4; airGlassSeg([ox, oy, oz], [ox + dx * e, oy + dy * e, oz + dz * e], 0.05, 0.05, [dx * 20, dy * 20, dz * 20]) }
   if (!isHost || !LV.faust || !dsCheck() || !(t > 0)) return false
   const a = [ox, oy, oz], b = [ox + dx * t, oy + dy * t, oz + dz * t], lamp = dsLampsAlong(a, b)[0], sig = dsSignalsAlong(a, b)[0]
   const head = lamp && (!sig || lamp.t <= sig.t) ? lamp : null
@@ -82465,14 +82467,27 @@ function airTris(part = 'shell') {
     }
     const T = ring(H.at(-1)), tail = [0, 0, H.at(-1)[0]]
     for (let i = 0; i < N; i++) tri(T[i], T[(i + 1) % N], tail)
-    const foot = []
-    for (let i = 0; i <= 8; i++) { const a = Math.PI * i / 8; foot.push([-hw * Math.cos(a), z0 + R - R * Math.sin(a)]) }
-    for (const s of [1, -1]) for (let i = 0; i <= 4; i++) { const a = Math.PI / 2 * (s > 0 ? i : 4 - i) / 4; foot.push([s * (hw - Rs + Rs * Math.cos(a)), z1 - Rs + Rs * Math.sin(a)]) }
+    const foot = airFoot(), panes = airPanes()
     prism(foot, D - AIR.floor, D); prism(foot, top, top + AIR.G.roof)
-    for (let i = 0; i + 1 < foot.length; i++) if (i !== 8) wall(foot[i], foot[i + 1], D, top)
+    for (let i = 0; i + 1 < foot.length; i++) if (i !== 8) {
+      const a = foot[i], b = foot[i + 1], holes = panes.flatMap(q => (q.segs || []).filter(g => g[0] === i).map(g => [g[1], g[2], q.y])).sort((u, v) => u[0] - v[0])
+      let t = 0
+      for (const [t0, t1, [y0, y1]] of holes) {
+        if (t0 > t) wall(airLerp(a, b, t), airLerp(a, b, t0), D, top)
+        wall(airLerp(a, b, t0), airLerp(a, b, t1), D, y0); wall(airLerp(a, b, t0), airLerp(a, b, t1), y1, top); t = t1
+      }
+      if (t < 1) wall(airLerp(a, b, t), b, D, top)
+    }
     for (const s of [-1, 1]) {
-      const [x0, x1] = mx(s, hw - 0.25, hw)
-      box(x0, x1, D, top, z0 + R, dz - dw); box(x0, x1, D, top, dz + dw, z1 - Rs); box(x0, x1, D + AIR.doorH, top, dz - dw, dz + dw)
+      const [x0, x1] = mx(s, hw - 0.25, hw), run = (za, zb) => {
+        let z = za
+        for (const q of panes) if (q.side === s && q.z && q.z[0] >= za && q.z[1] <= zb) {
+          if (q.z[0] > z) box(x0, x1, D, top, z, q.z[0])
+          box(x0, x1, D, q.y[0], ...q.z); box(x0, x1, q.y[1], top, ...q.z); z = q.z[1]
+        }
+        if (zb > z) box(x0, x1, D, top, z, zb)
+      }
+      run(z0 + R, dz - dw); run(dz + dw, z1 - Rs); box(x0, x1, D + AIR.doorH, top, dz - dw, dz + dw)
     }
     const cd = AIR.crewDoor / 2
     for (const zb of [AIR.bridgeZ[1], AIR.navZ[1]]) for (const s of [-1, 1]) box(...mx(s, cd, hw - 0.25), D, top, zb - 0.1, zb + 0.1)
@@ -82487,6 +82502,10 @@ function airTris(part = 'shell') {
     const [f0, f1, r0, r1] = AIR.fins, [pr, pl] = AIR.pod
     box(-0.3, 0.3, r0, r1, f0, f1); box(-0.3, 0.3, -r1, -r0, f0, f1); box(-r1, -r0, -0.3, 0.3, f0, f1); box(r0, r1, -0.3, 0.3, f0, f1)
     for (const [x, y, z] of AIR.pods) for (const s of [-1, 1]) box(s * x - pr, s * x + pr, y - pr, y + pr, z - pl, z + pl)
+  } else if (part.startsWith('pane')) {
+    const q = airPanes()[+part.slice(4)], foot = airFoot()
+    if (q.z) box(...mx(q.side, hw - 0.25, hw), ...q.y, ...q.z)
+    else for (const [i, t0, t1] of q.segs) wall(airLerp(foot[i], foot[i + 1], t0), airLerp(foot[i], foot[i + 1], t1), ...q.y)
   } else if (part.startsWith('door')) box(...mx(+part.slice(4), hw - 0.25, hw), D, D + AIR.doorH, dz - dw, dz + dw)
   else {
     const [s, k] = part.slice(4).split(',').map(Number), L = AIR.gangSpan + 0.3, a = hw + L * k / AIR_GANG_SEGS, b = hw + L * (k + 1) / AIR_GANG_SEGS, gw = AIR.gangW / 2
@@ -82501,10 +82520,200 @@ function airTris(part = 'shell') {
 const airWorld = (p, x, y, z) => { const s = Math.sin(p.yaw), c = Math.cos(p.yaw); return [p.x + c * x + s * z, p.y + y, p.z - s * x + c * z] }
 const airRowsMemo = new Map()
 const airRows = part => airRowsMemo.get(part) || airRowsMemo.set(part, Array.from({ length: airTris(part).length / 9 }, (_, i) => [0, 1, 2].map(k => Array.from(airTris(part).subarray(9 * i + 3 * k, 9 * i + 3 * k + 3))))).get(part)
+// Zeppelin glazing, as the model draws it: metres from the deck up, ship-local z (bow -Z). side: [first z, count] runs of
+// window panes, pitch apart; bow: cut points of the two straight control-car panes after the bow curve; stern: |x| ranges.
+const AIR_GLASS = { y: [1, 3.9], side: [[-24.25, 6], [-3.55, 9]], w: 1.5, pitch: 2.4, bow: [-33.25, -30], bowY: [1, 4.45],
+  chart: [[-29.15, -28.25], [-26.75, -25.85]], chartY: [1.6, 2.6], stern: [[0.45, 1.95], [2.85, 4.35]], shards: [16, 64] }
+const airLerp = (a, b, t) => [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t]
+let airFootMemo = null
+function airFoot() {
+  if (airFootMemo) return airFootMemo
+  const [z0, z1, hw] = AIR.cabin, R = AIR.bowR, Rs = AIR.sternR, foot = []
+  for (let i = 0; i <= 8; i++) { const a = Math.PI * i / 8; foot.push([-hw * Math.cos(a), z0 + R - R * Math.sin(a)]) }
+  for (const s of [1, -1]) for (let i = 0; i <= 4; i++) { const a = Math.PI / 2 * (s > 0 ? i : 4 - i) / 4; foot.push([s * (hw - Rs + Rs * Math.cos(a)), z1 - Rs + Rs * Math.sin(a)]) }
+  return airFootMemo = foot
+}
+// Panes: side runs carry z (the wall at x = side * half width), the bow and stern carry segs [foot segment, t0, t1].
+// Each pane gets lines (its outline in plan), c (centre), n (outward normal in plan), len and area.
+let airPanesMemo = null
+function airPanes() {
+  if (airPanesMemo) return airPanesMemo
+  const G = AIR_GLASS, D = AIR.deck, [z0, z1, hw] = AIR.cabin, foot = airFoot(), out = [], Y = y => [D + y[0], D + y[1]]
+  const st = foot.findIndex((p, i) => i > 8 && i + 1 < foot.length && Math.abs(p[1] - z1) < 1e-6 && Math.abs(foot[i + 1][1] - z1) < 1e-6)
+  for (const s of [-1, 1]) {
+    out.push({ side: s, y: Y(G.bowY), segs: s < 0 ? [[0, 0, 1], [1, 0, 1]] : [[6, 0, 1], [7, 0, 1]] }, { side: s, y: Y(G.bowY), segs: s < 0 ? [[2, 0, 1], [3, 0, 1]] : [[4, 0, 1], [5, 0, 1]] })
+    let a = z0 + AIR.bowR
+    for (const b of G.bow) { out.push({ side: s, y: Y(G.bowY), z: [a, b] }); a = b }
+    for (const z of G.chart) out.push({ side: s, y: Y(G.chartY), z })
+    for (const [za, n] of G.side) for (let i = 0; i < n; i++) out.push({ side: s, y: Y(G.y), z: [za + i * G.pitch, za + i * G.pitch + G.w] })
+  }
+  const ax = foot[st][0], bx = foot[st + 1][0]
+  for (const [x0, x1] of G.stern) for (const s of [1, -1]) { const u = (ax - s * x1) / (ax - bx), v = (ax - s * x0) / (ax - bx); out.push({ side: 0, y: Y(G.y), segs: [[st, Math.min(u, v), Math.max(u, v)]] }) }
+  const cz = (z0 + z1) / 2
+  for (const q of out) {
+    q.lines = q.z ? [[q.side * hw, q.z[0], q.side * hw, q.z[1]]] : q.segs.map(([i, t0, t1]) => { const a = airLerp(foot[i], foot[i + 1], t0), b = airLerp(foot[i], foot[i + 1], t1); return [a[0], a[1], b[0], b[1]] })
+    const L = q.lines, a = L[0], b = L.at(-1), mx = L.reduce((s, l) => s + (l[0] + l[2]) / 2, 0) / L.length, mz = L.reduce((s, l) => s + (l[1] + l[3]) / 2, 0) / L.length
+    let nx = -(b[3] - a[1]), nz = b[2] - a[0]
+    const nl = Math.hypot(nx, nz) || 1
+    if (nx * mx + nz * (mz - cz) < 0) { nx = -nx; nz = -nz }
+    q.len = L.reduce((s, l) => s + Math.hypot(l[2] - l[0], l[3] - l[1]), 0); q.area = q.len * (q.y[1] - q.y[0])
+    q.c = [mx, (q.y[0] + q.y[1]) / 2, mz]; q.n = [nx / nl, nz / nl]
+  }
+  return airPanesMemo = out
+}
+const airGlass = new Map()
+let airGlassAt = -Infinity, airGlassSeen = false
+const airGlassBit = (m, i) => Math.floor(m / 2 ** i) % 2 === 1
+const airGlassOut = (k, i) => airGlassBit(airGlass.get(k.id) || 0, i)
+// A segment A-B (ship-local) that crosses pane q's plane, or ends within r of it coming in, inside its outline grown by r
+// along and ry up and down.
+function airPaneSeg(q, A, B, r, ry) {
+  for (const [ax, az, bx, bz] of q.lines) {
+    const L = Math.hypot(bx - ax, bz - az) || 1, tx = (bx - ax) / L, tz = (bz - az) / L
+    const dA = (A[0] - ax) * -tz + (A[2] - az) * tx, dB = (B[0] - ax) * -tz + (B[2] - az) * tx
+    if (dA * dB > 0 && (Math.abs(dB) > r || Math.abs(dB) >= Math.abs(dA))) continue
+    const f = dA * dB > 0 ? 1 : dA === dB ? 0 : dA / (dA - dB), x = A[0] + (B[0] - A[0]) * f, y = A[1] + (B[1] - A[1]) * f, z = A[2] + (B[2] - A[2]) * f
+    const s = (x - ax) * tx + (z - az) * tz
+    if (s > -r && s < L + r && y > q.y[0] - ry && y < q.y[1] + ry) return true
+  }
+  return false
+}
+function airGlassBreak(k, i, v) {
+  if (!isHost || !k || airGlassOut(k, i)) return false
+  airGlass.set(k.id, (airGlass.get(k.id) || 0) + 2 ** i)
+  const j = k.parts.findIndex(p => p.pane === i), ch = k.chunks?.[j]
+  if (ch?.on) carrierPartOn(ch, false, carrierPose(k))
+  airGlassFx(k, i, v)
+  return true
+}
+function airGlassFx(k, i, v) {
+  if (renderHeadless || !k) return
+  const q = airPanes()[i], P = k.pose(carrierStateT(k)), at = carrierWorld(P, ...q.c), out = carrierTurn(P, q.n[0], 0, q.n[1]), cv = carrierPointV(P, at[0], at[2], at[1])
+  const u = v ? Math.hypot(...v) || 1 : 1, into = !!v && v[0] * out[0] + v[2] * out[2] < 0, sp = v ? Math.min(6, u * 0.25) : 2, d = v ? v.map(x => x / u * sp) : out.map(x => x * sp)
+  const fall = into ? at[1] - (P.y + AIR.deck) : staticRay(at[0], at[1], at[2], 0, -1, 0, 200)
+  try { dsFxBurst({ at, v: cv.map((x, j) => x + d[j]), n: clamp(Math.round(q.area * 10), ...AIR_GLASS.shards), size: [0.04, 0.22], spread: Math.min(1.4, q.len / 3), floor: at[1] - fall + 0.03, seed: carrierIndex(k.id) * 64 + i + (tickAt | 0) }) } catch (e) { reportError('air', 'glassFx', e) }
+}
+function airGlassCross(k, a, b, r, ry, v) {
+  const p = carrierPose(k), A = carrierLocal(p, ...a), B = carrierLocal(p, ...b), [z0, z1, hw, ch] = AIR.cabin, D = AIR.deck, pad = r + 0.5, P = airPanes()
+  if (Math.max(A[0], B[0]) < -hw - pad || Math.min(A[0], B[0]) > hw + pad || Math.max(A[2], B[2]) < z0 - pad || Math.min(A[2], B[2]) > z1 + pad ||
+    Math.max(A[1], B[1]) < D - ry - 0.5 || Math.min(A[1], B[1]) > D + ch + ry + 0.5) return 0
+  let n = 0
+  for (let i = 0; i < P.length; i++) if (!airGlassOut(k, i) && airPaneSeg(P[i], A, B, r, ry) && airGlassBreak(k, i, v)) n++
+  return n
+}
+function airGlassSeg(a, b, r, ry, v) {
+  let n = 0
+  if (isHost) for (const k of airFleet) n += airGlassCross(k, a, b, r, ry, v)
+  return n
+}
+function airGlassBlast(x, y, z, r) {
+  const P = airPanes()
+  for (const k of airFleet) {
+    const p = carrierPose(k)
+    if (Math.hypot(p.x - x, p.y + AIR.deck - y, p.z - z) > r + AIR.hullL / 2) continue
+    for (let i = 0; i < P.length; i++) {
+      if (airGlassOut(k, i)) continue
+      const w = carrierWorld(p, ...P[i].c), d = [w[0] - x, w[1] - y, w[2] - z], l = Math.hypot(...d)
+      if (l < r) airGlassBreak(k, i, d.map(q => q / (l || 1) * 12))
+    }
+  }
+}
+function airPaneHit(hit, v) {
+  const B = isHost && hit && carrierBodies.get(hit.ptr)
+  if (!B?.c.air || !Array.isArray(hit.p)) return false
+  const i = B.c.parts[B.i]?.pane
+  if (i !== undefined) return airGlassBreak(B.c, i, v)
+  const u = Math.hypot(...v) || 1, e = v.map(q => q / u * 0.5)
+  return airGlassCross(B.c, hit.p.map((q, j) => q - e[j]), hit.p.map((q, j) => q + e[j]), 0.35, 0.35, v) > 0
+}
+// Bodies and objects moving fast relative to a loaded ship break the glass they go through.
+function airGlassTick(all, dt) {
+  if (!isHost || !(dt > 0) || !airFleet.some(k => k.chunks)) return
+  const go = (k, p, x, y, z, v, min, r, ry) => {
+    const cv = carrierPointV(p, x, z, y), rv = [v[0] - cv[0], v[1] - cv[1], v[2] - cv[2]], sp = Math.hypot(...rv)
+    if (!(sp >= min)) return
+    const e = (r + 0.3) / sp
+    airGlassCross(k, [x - rv[0] * dt, y - rv[1] * dt, z - rv[2] * dt], [x + rv[0] * e, y + rv[1] * e, z + rv[2] * e], r, ry, rv)
+  }
+  for (const k of airFleet) {
+    if (!k.chunks) continue
+    const p = carrierPose(k), R = AIR.hullL / 2 + 10
+    for (const c of all) { const v = c.dsV; if (v && !(c.dead > 0) && !seatOf(c) && Math.abs(c.x - p.x) < R && Math.abs(c.z - p.z) < R) go(k, p, c.x, c.y, c.z, v, DESTRUCT.body, c.r || 0.4, (c.h || 0.5) + (c.r || 0.4)) }
+    for (const o of SIM.objs) {
+      if (!o.body || o.kin || o.heldBy !== undefined || Math.abs(o.x - p.x) > R || Math.abs(o.z - p.z) > R) continue
+      const v = o.body.getLinearVelocity(), r = o.V ? Math.min(o.V.w || 1.8, o.V.l || 4.8) / 2 : o.R || 0.5
+      go(k, p, o.x, o.y, o.z, [v.x(), v.y(), v.z()], o.traffic ? DESTRUCT.trafficCrash : DESTRUCT.object, r, r)
+    }
+  }
+}
+// airContain: a body level with a broken pane, at it, may leave through it.
+function airGlassGap(k, L) {
+  const m = airGlass.get(k.id)
+  if (!m) return false
+  const P = airPanes()
+  for (let i = 0; i < P.length; i++) {
+    const q = P[i]
+    if (!airGlassBit(m, i) || L[1] < q.y[0] - 0.3 || L[1] > q.y[1]) continue
+    for (const [ax, az, bx, bz] of q.lines) {
+      const l = Math.hypot(bx - ax, bz - az) || 1, tx = (bx - ax) / l, tz = (bz - az) / l, s = (L[0] - ax) * tx + (L[2] - az) * tz, d = (L[0] - ax) * -tz + (L[2] - az) * tx
+      if (s > 0.1 && s < l - 0.1 && Math.abs(d) < 1.2) return true
+    }
+  }
+  return false
+}
+function airGlassWire() {
+  const out = []
+  airFleet.forEach((k, n) => { const m = airGlass.get(k.id); if (m) out.push(n, m) })
+  return out
+}
+function airGlassTake(d) {
+  const rows = d?.zg, N = airPanes().length
+  if (!Array.isArray(rows) || !Number.isFinite(d.t) || d.t <= airGlassAt || rows.length % 2 || rows.length > 2 * airFleet.length || !rows.every(v => Number.isInteger(v) && v >= 0)) return
+  const next = new Map()
+  for (let j = 0; j < rows.length; j += 2) if (rows[j] < airFleet.length && rows[j + 1] < 2 ** N) next.set(airFleet[rows[j]].id, rows[j + 1])
+  airGlassAt = d.t
+  if (airGlassSeen) for (const [id, m] of next) { const was = airGlass.get(id) || 0, k = carriers.get(id); for (let i = 0; i < N; i++) if (airGlassBit(m, i) && !airGlassBit(was, i)) airGlassFx(k, i, null) }
+  airGlassSeen = true
+  airGlass.clear()
+  for (const [id, m] of next) airGlass.set(id, m)
+}
+GAME.lifecycle.onSnapshot(() => isHost && airFleet.length ? { zg: airGlassWire() } : {})
+GAME.lifecycle.onTakeItems(airGlassTake)
+onHostAfter(t => { if (LV.faust && airFleet.length) airGlassTick(t.all || [], t.dt) })
+// Pane of each glass triangle (-1: none), from its centre in ship-local coordinates.
+function airGlassIds(geo, M) {
+  if (geo.userData.zepPanes) return geo.userData.zepPanes
+  const P = geo.attributes.position, I = geo.index.array, ids = new Int8Array(I.length / 3).fill(-1), v = new THREE.Vector3(), c = new THREE.Vector3(), Q = airPanes()
+  for (let f = 0; f < ids.length; f++) {
+    c.set(0, 0, 0)
+    for (let k = 0; k < 3; k++) c.add(v.fromBufferAttribute(P, I[3 * f + k]).applyMatrix4(M))
+    c.divideScalar(3)
+    ids[f] = Q.findIndex(q => c.y > q.y[0] - 0.15 && c.y < q.y[1] + 0.15 && q.lines.some(([ax, az, bx, bz]) => {
+      const l = Math.hypot(bx - ax, bz - az) || 1, tx = (bx - ax) / l, tz = (bz - az) / l, s = (c.x - ax) * tx + (c.z - az) * tz
+      return s > -0.05 && s < l + 0.05 && Math.abs((c.x - ax) * -tz + (c.z - az) * tx) < 0.35 }))
+  }
+  return geo.userData.zepPanes = ids
+}
+function airGlassDraw(s, mask) {
+  s.glassM = mask
+  for (const e of s.glass) {
+    if (!mask) { e.m.geometry = e.g0; continue }
+    if (!e.g) {
+      e.g = new THREE.BufferGeometry()
+      for (const [n, a] of Object.entries(e.g0.attributes)) e.g.setAttribute(n, a)
+      e.g.setIndex(new THREE.BufferAttribute(e.g0.index.array.slice(), 1)); e.g.boundingSphere = e.g0.boundingSphere; e.g.boundingBox = e.g0.boundingBox; e.g.userData.shared = true
+    }
+    const I = e.g0.index.array, J = e.g.index.array
+    let n = 0
+    for (let f = 0; f < e.ids.length; f++) { const i = e.ids[f]; if (i >= 0 && airGlassBit(mask, i)) continue; J[n++] = I[3 * f]; J[n++] = I[3 * f + 1]; J[n++] = I[3 * f + 2] }
+    e.g.index.needsUpdate = true; e.g.setDrawRange(0, n); e.m.geometry = e.g
+  }
+}
 let airFleet = []
 function airInstall() {
   for (const id of [...carriers.keys()]) if (id.startsWith('air:')) carrierDel(id)
-  airHarm.clear()
+  airHarm.clear(); airGlass.clear()
+  airGlassAt = -Infinity; airGlassSeen = false
   airFleet = []
   if (!LV.faust || !LV.grow) return
   const C = AIR.carry, volume = [[0, (C.y[0] + C.y[1]) / 2, (C.z[0] + C.z[1]) / 2, C.x, (C.y[1] - C.y[0]) / 2, (C.z[1] - C.z[0]) / 2]]
@@ -82514,6 +82723,7 @@ function airInstall() {
       parts.push({ tris: airRows('door' + s), enabled: t => !airDoorOpen(at(t), s) })
       for (let g = 0; g < AIR_GANG_SEGS; g++) parts.push({ tris: airRows('gang' + s + ',' + g), enabled: t => { const p = at(t); return p.open === s && p.gang > (g + 0.5) / AIR_GANG_SEGS } })
     }
+    for (let i = 0; i < airPanes().length; i++) parts.push({ tris: airRows('pane' + i), pane: i, enabled: () => !airGlassOut(ref.c, i) })
     const c = ref.c = carrierAdd({ id: cid, pose: t => airShipPose(cid, line, k, t), volume, parts, radius: AIR.hullL / 2 + 10, air: true })
     c.line = line; c.k = k; airFleet.push(c)
   }
@@ -82783,7 +82993,10 @@ function airShip(kind, name) {
   root.traverse(n => { n.updateMatrix(); n.matrixAutoUpdate = false })
   for (const pt of parts) for (const pr of [...pt.props, ...pt.wheels.filter(Boolean)]) pr.matrixAutoUpdate = true
   for (const pt of parts) for (const n of (pt.doors || []).flat()) if (n) { n.userData.z0 ??= n.position.z; n.matrixAutoUpdate = true }
-  return { root, lods, parts, lights, kind, gang }
+  const glass = []
+  if (kind === 'zep' && K.scene && lods[0]) lods[0].traverse(m => { if (m.isMesh && m.material?.name === 'zep_glass' && m.geometry.index)
+    glass.push({ m, g0: m.geometry, g: null, ids: airGlassIds(m.geometry, new THREE.Matrix4().copy(root.matrixWorld).invert().multiply(m.matrixWorld)) }) })
+  return { root, lods, parts, lights, kind, gang, glass, glassM: 0 }
 }
 function airViewBuild() {
   const F = faustState
@@ -82845,6 +83058,7 @@ function airDraw() {
     if (gLod) { gLod.matrixWorld.multiplyMatrices(s.root.matrixWorld, gLod.matrix); gLod.matrixWorldNeedsUpdate = false; for (let i = 0; i < gLod.children.length; i++) gLod.children[i].updateMatrixWorld(true) }
     if (s.lights) { s.lights.matrixWorld.multiplyMatrices(s.root.matrixWorld, s.lights.matrix); s.lights.matrixWorldNeedsUpdate = false }
     if (zep) airDoorsDraw(s, p, lod)
+    if (zep && s.glass?.length) { const m = airGlass.get(s.id) || 0; if (s.glassM !== m) airGlassDraw(s, m) }
   }
   const cabU = faustLampUniforms.faustAirCab.value, lk = activeLook === 'ink' ? 0.42 : activeLook === 'realistic' ? 0.68 : 1
   if (z0) { cabU[0].set(z0.x, z0.y, z0.z, lk * clamp((190 - d0) / 45, 0, 1)); cabU[1].set(Math.sin(z0.yaw), Math.cos(z0.yaw), 0, 0) } else cabU[0].set(0, 0, 0, 0)
@@ -83759,6 +83973,7 @@ function airShot(c, ox, oy, oz, dx, dy, dz, t, G) {
 }
 function airBlast(by, x, y, z, r, dmg) {
   if (!isHost || !airFleet.length || !(r > 0)) return
+  airGlassBlast(x, y, z, r)
   for (const k of airFleet) {
     if (!airAlive(k)) continue
     const p = carrierPose(k)
@@ -84161,6 +84376,7 @@ function airContain(list) {
       const p = c.cRelT === carrierT && c.carryId === k.id && Number.isFinite(c.cA) ? k.pose(c.cA) : carrierPose(k)
       const L = carrierLocal(p, x, y, z), feet = L[1] - (c.h || 0) - r
       if (feet < D - 0.4 || feet > D + ch - 0.5 || L[2] < z0 - 0.2 || L[2] > z1 + 0.2) continue
+      if (airGlassGap(k, L)) break
       const s = Math.sign(L[0]) || 1, ax = Math.abs(L[0]), lim = hw - wt - r
       let nx = L[0], nz = L[2]
       if (L[2] < zc) {
