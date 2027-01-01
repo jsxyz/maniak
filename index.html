@@ -22702,7 +22702,7 @@ function faustGlobeUpgrade(globe) {
     if (!alive()) { next.dispose(); bitmap.close?.(); return false }
     material.map = next; prev?.dispose()
     return true
-  }, { valid: alive, gpu: true }).catch(e => { console.warn('Faust globe surface:', e?.message || e); return false })
+  }, { valid: alive, gpu: true, priority: 0.15 }).catch(e => { console.warn('Faust globe surface:', e?.message || e); return false })
 }
 function faustSkyWeather(far) {
   const F = faustState, G = FAUST.globe, cv = document.createElement('canvas'); cv.width = 256; cv.height = 128
@@ -23399,7 +23399,7 @@ function* faustFarLightsSteps() {
   }
 }
 
-const FAUST_FIELDS = { plot: 160, reach: 2600, step: 480, lead: 5, jump: 200, hedge: 2.5, tints: [0x2b3527, 0x3a3128, 0x464232, 0x30392a], hedgeTint: 0x2e3b25 }
+const FAUST_FIELDS = { plot: 160, reach: 2600, step: 480, lead: [2, 7, 12], jump: 200, settle: 500, hedge: 2.5, tints: [0x2b3527, 0x3a3128, 0x464232, 0x30392a], hedgeTint: 0x2e3b25 }
 function faustCellPoly(seed, i, j) {
   const G = FAUST_TERRAIN.site, s = faustSite(seed, i, j), R = 2 * G
   let pts = [[s[0] - R, s[1] - R], [s[0] + R, s[1] - R], [s[0] + R, s[1] + R], [s[0] - R, s[1] + R]], lab = [null, null, null, null]
@@ -23662,15 +23662,20 @@ function faustFieldsFrame() {
   const F = faustState, f = F?.fields, S = FAUST_FIELDS.step
   if (!f || !camera) return
   const me = VIEW.self(), p = me?.dead > 0 && me.spawnPick ? { x: me.spawnPick[0], z: me.spawnPick[2] } : camera.position
-  const t = realNow(), v = f.vel ||= { x: p.x, z: p.z, t, vx: 0, vz: 0 }, dt = (t - v.t) / 1000
+  const K = FAUST_FIELDS, t = realNow(), v = f.vel ||= { x: p.x, z: p.z, t, vx: 0, vz: 0, seen: t, jump: 0 }, dt = (t - v.t) / 1000
   if (dt > 0) {
-    if (dt > 1 || Math.hypot(p.x - v.x, p.z - v.z) > FAUST_FIELDS.jump) v.vx = v.vz = 0
-    else { const k = Math.min(1, dt * 2); v.vx += ((p.x - v.x) / dt - v.vx) * k; v.vz += ((p.z - v.z) / dt - v.vz) * k }
+    if (dt <= 1 && Math.hypot(p.x - v.x, p.z - v.z) <= K.jump) { const k = Math.min(1, dt * 2); v.vx += ((p.x - v.x) / dt - v.vx) * k; v.vz += ((p.z - v.z) / dt - v.vz) * k; v.seen = t }
+    else v.jump = t
+    if (t - v.seen > K.settle) v.vx = v.vz = 0
     v.x = p.x; v.z = p.z; v.t = t
   }
-  const L = FAUST_FIELDS.lead, cx = Math.round((p.x + clamp(v.vx * L, -2 * S, 2 * S)) / S) * S, cz = Math.round((p.z + clamp(v.vz * L, -2 * S, 2 * S)) / S) * S, ready = faustRoadsReady(F) ? '' : '?'
-  if (f.job) { if (Math.max(Math.abs(f.jobAt[0] - p.x), Math.abs(f.jobAt[1] - p.z)) <= 4 * S) return; background.cancel('faust fields'); f.job = null }
-  if (f.at === cx + ' ' + cz + ready) return
+  const L = clamp(f.buildS ??= K.lead[1], K.lead[0], K.lead[2]), cx = Math.round((p.x + clamp(v.vx * L, -3 * S, 3 * S)) / S) * S, cz = Math.round((p.z + clamp(v.vz * L, -3 * S, 3 * S)) / S) * S, ready = faustRoadsReady(F) ? '' : '?'
+  if (f.job) {
+    if (Math.max(Math.abs(f.jobAt[0] - p.x), Math.abs(f.jobAt[1] - p.z)) <= 4 * S) { f.away = 0; return }
+    if (t - (f.away ||= t) < K.settle) return
+    background.cancel('faust fields'); f.job = null; f.away = 0
+  }
+  if (f.at === cx + ' ' + cz + ready || t - v.jump < K.settle / 2) return
   const [ax, az] = String(f.at).split(' ').map(parseFloat), far = !(Math.max(Math.abs(ax - p.x), Math.abs(az - p.z)) < FAUST_TERRAIN.reachView - 900)
   if (!ready && !String(f.at).endsWith('?') && Math.max(Math.abs(p.x), Math.abs(p.z)) < ARENA - 192 && Math.max(Math.abs(ax - p.x), Math.abs(az - p.z)) < 2 * S) return
   f.jobAt = [cx, cz]
@@ -23679,13 +23684,16 @@ function faustFieldsFrame() {
     let placed = false
     try {
     yield
-    { const fm = new THREE.Mesh(g, f.mesh.material); if (GEO_WARM.on && !renderHeadless && rawRender) yield* geometryWarm(fm, [fm]); else { const bytes = geometryBytes(fm); for (let t = 0; t < 30 && !background.uploadSlot(bytes); t++) yield 'frame' } }
-    { const old = f.mesh.geometry; f.mesh.geometry = g; old.dispose(); f.at = cx + ' ' + cz + ready; placed = true }
+    { const fm = new THREE.Mesh(g, f.mesh.material), stale = () => { const q = String(f.at || '0 0').split(' '), d = camera ? Math.max(Math.abs(camera.position.x - (parseFloat(q[0]) || 0)), Math.abs(camera.position.z - (parseFloat(q[1]) || 0))) / S : 0; return d > 1 ? d : 0 }
+      if (GEO_WARM.on && !renderHeadless && rawRender) yield* geometryWarm(fm, [fm], 0, false, false, stale); else { const bytes = geometryBytes(fm); for (let t = 0; t < 30 && !background.uploadSlot(bytes, stale); t++) yield 'frame' } }
+    { const old = f.mesh.geometry; f.mesh.geometry = g; old.dispose(); f.at = cx + ' ' + cz + ready; placed = true; f.buildS += ((realNow() - t) / 1000 - f.buildS) * 0.5 }
     yield 'frame'
     } finally { if (!placed) g.dispose() }
-  }, { priority: () => { if (far) return 2.2
-    const p = String(f.at || '0 0').split(' '), d = camera ? Math.max(Math.abs(camera.position.x - (parseFloat(p[0]) || 0)), Math.abs(camera.position.z - (parseFloat(p[1]) || 0))) : 0
-    return d > S ? 2.2 : d > 0.75 * S ? 0.85 : 0.08 }, valid: () => faustState === F && F.fields === f }).catch(e => frameFailed('fields', e)).finally(() => { if (f.job === job) f.job = null })
+  }, { priority: () => { const hi = camera && Math.max(Math.abs(camera.position.x), Math.abs(camera.position.z)) > ARENA ? 2.45 : 2.2
+    if (far) return hi
+    const p = String(f.at || '0 0').split(' '), ax = parseFloat(p[0]) || 0, az = parseFloat(p[1]) || 0, c = camera?.position, lx = c ? c.x + clamp(v.vx * L, -3 * S, 3 * S) : 0, lz = c ? c.z + clamp(v.vz * L, -3 * S, 3 * S) : 0, ahead = c && Math.max(Math.abs(lx), Math.abs(lz)) > ARENA ? Math.max(Math.abs(lx - ax), Math.abs(lz - az)) : 0
+    const d = c ? Math.max(Math.abs(c.x - ax), Math.abs(c.z - az), ahead) : 0
+    return d > S ? hi : d > 0.75 * S ? 0.85 : 0.08 }, valid: () => faustState === F && F.fields === f }).catch(e => frameFailed('fields', e)).finally(() => { if (f.job === job) f.job = null })
 }
 function* faustOutskirtsSteps() {
   const W = FAUST.world, F = faustState
@@ -26048,7 +26056,7 @@ for (const k of ['C0', 'C1', 'C2', 'C3', 'H0', 'H1', 'H2', 'H3', 'BC', 'BH']) FA
 let rawRender = null
 let glSliceHooks = null
 function* geometryWarmParts(g) {
-  const fast = !!arguments[1]
+  const fast = !!arguments[1], urgency = arguments[2] || 0
   const mat = geoWarmPartMatGet(), part = new THREE.BufferGeometry(), mesh = new THREE.Mesh(part, mat), seen = new Set()
   mesh.frustumCulled = false
   const pieces = Object.values(g.attributes).filter(a => a && a.itemSize <= 4 && a.gpuType !== THREE.IntType && !(a.array instanceof Int32Array || a.array instanceof Uint32Array)).map(a => [a, null])
@@ -26071,7 +26079,7 @@ function* geometryWarmParts(g) {
       if (!bytes) continue
       if (fast && batchBytes && batchBytes + bytes > 655360) { batchBytes = 0; yield 'frame' }
       try {
-        for (let t = 0; t < (fast ? 30 : 180) && ((!fast && !background.gate.open) || !background.uploadSlot(bytes)); t++) { batchBytes = 0; yield 'frame' }
+        for (let t = 0; t < (fast ? 30 : 180) && ((!fast && !background.gate.open) || !background.uploadSlot(bytes, urgency)); t++) { batchBytes = 0; yield 'frame' }
         if (graphics.state === 'lost' || renderer.getContext().isContextLost()) return false
         part.setAttribute('a', a); if (index) part.setIndex(index)
         part.setDrawRange(0, 3); geoWarmDraw(mesh)
@@ -26083,7 +26091,7 @@ function* geometryWarmParts(g) {
     return covered
   } finally { part.dispose() }
 }
-function* geometryWarm(root, only = null, byteHint = 0, rush = false, partFast = false) {
+function* geometryWarm(root, only = null, byteHint = 0, rush = false, partFast = false, urgency = 0) {
   if (!GEO_WARM.on || renderHeadless || !renderer || !rawRender || graphics.state === 'lost') return
   geoWarmScene ||= new THREE.Scene(); geoWarmCam ||= new THREE.PerspectiveCamera(); geoWarmTarget ||= new THREE.WebGLRenderTarget(1, 1)
   if (!geoWarmPartMat && !(NET.phase === 'playing' && !startingGame)) geoWarmPartPrime()
@@ -26093,7 +26101,7 @@ function* geometryWarm(root, only = null, byteHint = 0, rush = false, partFast =
     const g = o.geometry, mat = geoWarmMatFor(g)
     let bytes = byteHint || geometryBytes({ traverse: fn => fn(o) })
     if (NET.phase === 'playing' && !startingGame && !landingBusy() && !rush && !byteHint && bytes >= (partFast ? 262144 : 524288) && geoWarmPartMatGet()) {
-      if (yield* geometryWarmParts(g, partFast)) { const reg = new THREE.Mesh(g, geoWarmHide ||= new THREE.MeshBasicMaterial({ visible: false }));
+      if (yield* geometryWarmParts(g, partFast, urgency)) { const reg = new THREE.Mesh(g, geoWarmHide ||= new THREE.MeshBasicMaterial({ visible: false }));
         reg.frustumCulled = false;
         geoWarmDraw(reg);
         if (graphics.state !== 'lost') geoWarmMark(g);
@@ -26107,7 +26115,7 @@ function* geometryWarm(root, only = null, byteHint = 0, rush = false, partFast =
       if (NET.phase === 'playing' && !startingGame && renderer.compileAsync) yield renderer.compileAsync(proxy, geoWarmCam, geoWarmScene).catch(e => reportError('shader', 'geoWarmFresh', e, 'warn'))
     }
     const livePace = NET.phase === 'playing' && !startingGame && !landingBusy()
-    for (let t = 0; t < (livePace ? 180 : 30) && (rush ? !geoRushSlot(bytes) : livePace && bytes >= 262144 && !background.gate.open || !background.uploadSlot(bytes)); t++) yield 'frame'
+    for (let t = 0; t < (livePace ? 180 : 30) && (rush ? !geoRushSlot(bytes) : livePace && bytes >= 262144 && !background.gate.open || !background.uploadSlot(bytes, urgency)); t++) yield 'frame'
     const t0 = realNow(), out = renderer.getRenderTarget(), reset = renderer.info.autoReset, r = renderer.info.render, keep = { calls: r.calls, triangles: r.triangles, points: r.points, lines: r.lines }
     const drStart = g.drawRange.start, drCount = g.drawRange.count, total = g.index ? g.index.count : g.attributes.position.count
     g.setDrawRange(0, Math.min(3, total))
@@ -30748,7 +30756,8 @@ const background = (() => {
   let gpuOpen = { ...gpuNone }, gpuLast = { ...gpuNone }, frameNo = 0, gpuObjN = 0, bigAt = -1e9, heldAt = -Infinity
   const secLog = [], accMap = new Map(), secBy = new Map(), simMap = new Map(), simTmp = [], jobListTmp = []
   let simTicks = 0
-  let secOpen = null, planKB = 0, accT = 0
+  let secOpen = null, planKB = 0, accT = 0, upClaim = null, upReserve = null
+  const upClaims = {}, upTag = () => current ? current.kind ??= current.key.split(/[: ]/, 1)[0] : 'draw', upRow = t => upClaims[t] ||= { made: 0, granted: 0, lapsed: 0, maxWaitFrames: 0, from: -1 }
   let gateFrame = 0, signaledFrame = 0, fenceOn = false, gateHeld = 0, gateAt = 0
   const paceOff = () => softGL()
   const livePlay = () => typeof NET.phase !== 'undefined' && NET.phase === 'playing' && !(typeof startingGame !== 'undefined' && startingGame) && !(landingBusy()) && !(loadRush())
@@ -30795,7 +30804,7 @@ const background = (() => {
     const rest = lookPending?.name ? 'warm-rest:' + lookPending.name : ''
     for (let ji = 0; ji < jobListTmp.length; ji++) {
       const j = jobListTmp[ji]
-      if (j.stream && j._p > 0 || j.waiting || jobs.get(j.key) !== j || !(j._p >= 0)) continue
+      if (j.stream && j._p > 0 && !(at - j.ranAt >= FAIR_SLOW_MS && j.near && !(j.near() <= j.cell)) || j.waiting || jobs.get(j.key) !== j || !(j._p >= 0)) continue
       if (j.key === 'look' || j.key === rest || j.key === 'real-textures' && lookPending?.name === 'realistic') { if (!fairSkip && !(lookTurned && j.key !== rest)) picked ||= j; continue }
       const slow = !(j.lastMs < FAIR_LONG_MS)
       const d = j.near ? j.near() : -1, close = d >= 0 && d <= j.cell
@@ -30912,7 +30921,7 @@ const background = (() => {
         if (!next) break
         { const nextCap = typeof next.cap === 'function' ? next.cap() : next.cap; if (nextCap > extraCap && !hostLoading && !slow && !away && !inFrame) extraCap = nextCap }
         const j = next, t = realNow(), progs0 = renderer?.info.programs?.length || 0, w0 = gpuWork(), l0 = gpuOpen.links + gpuOpen.shaders, k0 = gpuOpen.upKB, bk0 = gpuOpen.bgKB || 0; current = j; j.stepAt = t; j.n = (j.n || 0) + 1
-        if (fairPick) { stats.fair = (stats.fair || 0) + 1; fairTurn = false }
+        if (fairPick) { stats.fair = (stats.fair || 0) + 1; fairTurn = false; const fk = j.kind ??= j.key.split(/[: ]/, 1)[0], fb = stats.fairBy ||= {}; fb[fk] = (fb[fk] || 0) + 1 }
         j.ranAt = t
         try {
           j.gen ||= typeof j.steps === 'function' ? j.steps() : j.steps
@@ -31020,6 +31029,8 @@ const background = (() => {
       if (gpuOpen.skipKB) gpuOpen.skipKB = Math.round(gpuOpen.skipKB)
       if (gpuOpen.bgLinks || gpuOpen.bgKB >= 256 || gpuOpen.cells) { if (gateFrame <= signaledFrame) gateAt = realNow(); gateFrame = i }
       gpuLast = gpuOpen; gpuOpen = { ...gpuNone }; frameNo = i; planKB = Math.max(0, planKB - uploadCapKB())
+      if (upReserve) { const r = upRow(upReserve.tag); r.lapsed++; r.from = -1; upReserve = null }
+      if (upClaim) { upReserve = { u: upClaim.u, kb: Math.min(upClaim.kb, uploadCapKB()), tag: upClaim.tag }; upClaim = null }
       if (frameLog.length > 900) frameLog.shift()
       if (open.parts.length) open.parts = []
       if (open.steps.length) open.steps = []
@@ -31037,7 +31048,14 @@ const background = (() => {
     simAdd(name, ms) { simMap.set(name, (simMap.get(name) || 0) + ms); if (name === 'tick') simTicks++ },
     signaled(i) { fenceOn = true; if (i > signaledFrame) signaledFrame = i },
     get gate() { return { frame: gateFrame, signaled: signaledFrame, open: !fenceOn || signaledFrame >= gateFrame || realNow() - gateAt >= 100 } },
-    uploadSlot(bytes) { if (gpuPause && !paceOff()) return false; if (current && (gpuOpen.bgKB || 0) > 0 && camFast() && !paceOff()) return false; const kb = bytes / 1024, cap = uploadCapKB(); if (planKB && planKB + kb > cap && !paceOff()) return false; planKB += kb; return true },
+    uploadSlot(bytes, urgency = 0) {
+      const u = typeof urgency === 'function' ? +urgency() || 0 : +urgency || 0, kb = bytes / 1024, cap = uploadCapKB(), mine = !!upReserve && u > 0 && u >= upReserve.u, held = upReserve && !mine ? upReserve.kb : 0
+      const ok = paceOff() || !gpuPause && !(current && (gpuOpen.bgKB || 0) > 0 && camFast()) && !((planKB || held) && planKB + held + kb > cap)
+      if (ok) { planKB += kb; if (u > 0) { const r = upRow(upTag()); if (mine) { r.granted++; upReserve = null } if (r.from >= 0) { r.maxWaitFrames = Math.max(r.maxWaitFrames, frameNo - r.from); r.from = -1 } } return true }
+      if (u > 0) { const t = upTag(), r = upRow(t); r.made++; if (r.from < 0) r.from = frameNo; if (!upClaim || u > upClaim.u) upClaim = { u, kb, tag: t } }
+      return false
+    },
+    get uploadClaims() { const o = {}; for (const [k, r] of Object.entries(upClaims)) o[k] = { made: r.made, granted: r.granted, lapsed: r.lapsed, maxWaitFrames: r.maxWaitFrames }; return o },
     gpu(kind, n = 1, what = '') {
       if (kind === 'up') { gpuOpen.upKB += n / 1024; gpuOpen.uploads = (gpuOpen.uploads || 0) + 1; if (current) gpuOpen.bgKB = (gpuOpen.bgKB || 0) + n / 1024; else if (n >= 262144) planKB = Math.min(planKB + n / 1024, 8 * uploadCapKB())
         { const w = gpuView.who; let e = gpuObjs.get(w); if (!e) { e = gpuObjPool[gpuObjN] || (gpuObjPool[gpuObjN] = [0, 0]); gpuObjN++; e[0] = 0; e[1] = 0; gpuObjs.set(w, e) } e[0]++; e[1] += n / 1024 }
@@ -31088,9 +31106,11 @@ const LOAD_PLANS = {
   join: [['connect', 2], ['layout', 1], ['statics', 0.5], ['objects', 0.5], ['blocks', 5], ['floors', 1], ['chars', 20], ['textures', 3], ['enter', 4]] }
 const LOAD_WAIT_MS = 15000
 const START_WARM_CAP_MS = 60000, START_WARM_RIG_R = 150
-const startWarm = { t0: 0, done: true, active: false, capped: false, pend: '', ms: 0, rigs: 0 }
+const startWarm = { t0: 0, done: true, active: false, capped: false, pend: '', ms: 0, rigs: 0, armed: false, runs: 0, at: -1, playAt: 0 }
+const startWarmArm = () => { startWarm.armed = true }
 function startWarmRun() {
-  if (!ENV.isPage || renderHeadless || NET.serving || startWarm.active || !document.body.classList.contains('starting')) return
+  if (!ENV.isPage || renderHeadless || NET.serving || startWarm.active || !startWarm.armed) return
+  startWarm.armed = false; startWarm.runs++; startWarm.at = NET.phase === 'playing' ? Math.round(realNow() - startWarm.playAt) : -1
   Object.assign(startWarm, { t0: realNow(), done: false, active: true, capped: false, pend: 'start', ms: 0, rigs: 0 })
   const until = startWarm.t0 + START_WARM_CAP_MS
   background.run('start-warm', function* () {
@@ -56936,7 +56956,7 @@ let hostLoading = null
 function setLevel(i, gen) {
   if (startingGame) return Promise.resolve(false)
   background.cancel('world'); if (RENDER) { RENDER.worldPreparing = false; RENDER.landingReady = '' }
-  startingGame = true; if (ENV.isPage) { document.body.classList.add('starting'); loadingText(TEXT.loading.build) }
+  startingGame = true; if (ENV.isPage) { document.body.classList.add('starting'); startWarmArm(); loadingText(TEXT.loading.build) }
   const job = hostLoading = background.run('host-level', function* () {
     if (isHost && dsPersist.key) { yield dsPersist.saving; yield dsPersistNow() }
     yield* loadLevelSteps(i, gen)
@@ -58488,7 +58508,8 @@ Object.defineProperty(globalThis, 'gameHooks', { value: Object.freeze({
   },
   telescreen: (n = 120) => teleState(n),
   background: (n = 300) => ({ fps: fpsCap, held: peerPlaying(), origin: performance.timeOrigin, seconds: GAME.background.seconds(), gate: GAME.background.gate, gated: GAME.background.stats.gated || 0, frames: GAME.background.frames(n), gpu: GAME.background.gpuEvents(), rests: GAME.background.stats.rests || 0, jobs: GAME.background.jobs, steps: GAME.background.stats.steps, long: [...GAME.background.stats.long],
-    phase: NET.phase, startingGame, worldPreparing: !!RENDER?.worldPreparing, guestLoading: !!guestLoading, look: activeLook, wanted: settings.look }),
+    phase: NET.phase, startingGame, worldPreparing: !!RENDER?.worldPreparing, guestLoading: !!guestLoading, look: activeLook, wanted: settings.look,
+    fairBy: { ...(GAME.background.stats.fairBy || {}) }, uploadClaims: GAME.background.uploadClaims, startWarm: { runs: startWarm.runs, at: startWarm.at, armed: startWarm.armed, active: startWarm.active, ms: startWarm.ms } }),
   room() {
     const all = SIM ? [...SIM.players.values()] : [], sim = !isHost && NET.simWorker ? NET.simInfo || { open: false, code: '', players: [], match: null } : null, host = isHost || !!sim
     return { ready: NET.phase === 'menu' && !el('#serve-btn').disabled, hosting: host, simWorker: !!sim, serving: NET.serving,
@@ -59029,7 +59050,7 @@ function startHost() {
   let citySeed
   try { citySeed = faustParseSeed(el('#host-seed')?.value ?? faustRequestedSeed) ?? WORLD.landingSeed ?? crypto.getRandomValues(new Uint32Array(1))[0] }
   catch (e) { if (ENV.isPage) document.body.classList.remove('starting'); setStatus(e.message, 'err'); return }
-  startingGame = true; if (ENV.isPage) { document.body.classList.add('starting'); loadingText(TEXT.loading.build) }
+  startingGame = true; if (ENV.isPage) { document.body.classList.add('starting'); startWarmArm(); loadingText(TEXT.loading.build) }
   rigEnsure(RIG_BASES[0])
   isHost = true; NET.myId = 0; NET.phase = 'connecting'
   NET.roomCodeStr = NET.serveCode || roomCode(); NET.roomOpen = false; scarsLater = false; if (!scarMesh) prepareScars()
@@ -59328,7 +59349,7 @@ function simTakeover() {
   try { clearSession() } catch (e) { frameFailed('host again', e) }
   NET.phase = 'menu'; startingGame = false
   if (seed !== undefined) WORLD.landingSeed = seed
-  document.body.classList.add('starting'); loadingText(TEXT.loading.start)
+  document.body.classList.add('starting'); startWarmArm(); loadingText(TEXT.loading.start)
   withLib(LIBS.peer, startHost, () => resetToMenu())
 }
 function simRestored() {
@@ -59613,7 +59634,7 @@ const LEVEL_SWITCH_MS = 5000
 let levelSwitchAt = -Infinity, levelMissTold = false, guestLoading = null, guestLoadFails = 0
 function guestLoad(lv, gen) {
   background.cancel('world'); background.cancel('start-warm'); RENDER.worldPreparing = false; RENDER.landingReady = ''
-  startingGame = true; document.body.classList.add('starting'); loadingText(TEXT.loading.build)
+  startingGame = true; document.body.classList.add('starting'); startWarmArm(); loadingText(TEXT.loading.build)
   const job = guestLoading = background.run('guest-level', function* () {
     yield* loadLevelSteps(lv, gen)
     background.mark('floors'); yield* floorsSteps()
@@ -60271,6 +60292,7 @@ const rejoinMissed = type => {
 }
 
 function resetToMenu() {
+  background.cancel('start-warm'); startWarm.armed = false
   achWipe()
   rejoinStop()
   try { clearSession() } catch (e) { frameFailed('menu', e) }
@@ -60302,7 +60324,8 @@ function beginPlay() {
   if (!isHost) setStatus('')
   if (ENV.isPage && !isHost && document.body.classList.contains('starting')) startWarmRun()
   if (ENV.isPage && !startingGame && !loadUI.timer) { document.body.classList.remove('starting'); INSPECT_SINK?.mark('playable') }
-  if (ENV.isPage && document.body.classList.contains('starting')) startWarmRun()
+  startWarm.playAt = realNow()
+  if (ENV.isPage) startWarmRun()
   played = true; if (ENV.isPage) jitTip()
   lastRecvAt = now()
   NET.kickedBy = null; NET.droppedWhy = null
@@ -96135,7 +96158,7 @@ function ensurePhysics() {
 function physicsThen(fn, ...args) {
   const first = !physicsNext
   physicsNext = [fn, args]
-  if (!NET.serving && ENV.isPage) { document.body.classList.add('starting'); loadingText(TEXT.loading.start) }
+  if (!NET.serving && ENV.isPage) { document.body.classList.add('starting'); startWarmArm(); loadingText(TEXT.loading.start) }
   if (!first) return
   ensurePhysics().then(() => { const [f, a] = physicsNext; physicsNext = null; f(...a) }, e => {
     physicsNext = null
@@ -96192,7 +96215,7 @@ function wireMenu() {
     nameNow()
     startLog = { t0: now(), marks: [], frames: [], progs: renderer?.info.programs.length }
     if (!loadUI.timer) loadUI.kind = fn === startSimHost ? 'sim' : fn === startHost || fn === startServer ? 'host' : 'join'
-    document.body.classList.add('starting'); loadingText(TEXT.loading.start)
+    document.body.classList.add('starting'); startWarmArm(); loadingText(TEXT.loading.start)
     let begun = false
     const begin = () => {
       if (begun) return
