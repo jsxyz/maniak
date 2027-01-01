@@ -3019,15 +3019,19 @@ function rigFor(M, bones) {
 }
 let rigCharByName = null
 const RIG_STANDIN = { feral: 'freak', butcher: 'brute', biker: 'thug', zealot: 'enforcer', sapper: 'sapper_base' }
+RIG_STANDIN.alistair = 'maniak'
 const RIG_GENERIC = ['thug', 'freak', 'enforcer', 'brute']
 const rigWanted = new Set()
 const RIG_BASES = ['freak', 'brute', 'thug', 'enforcer', 'sapper_base']
 const rigPrio = n => loadRush() || RIG_BASES.includes(n) && !RIG_BASES.some(b => MODELS[b]?.proto) ? 2.6 : 1.1
+const rigAsBase = (a, n) => !!a?.model && a.spec?.model === n && a.src === MODELS[MODELS[n]?.like]
+const rigOwnAsBase = n => typeof NET !== 'undefined' && NET.phase === 'playing' && rigAsBase(avatars.get(NET.myId), n)
+const rigOwnDisguise = () => CHARS[CHARS[NET.myCid]?.disguise]?.model
 function rigCloseCapsule(n) {
   if (typeof NET === 'undefined' || NET.phase !== 'playing' || !camera || !avatars.size) return false
   const cp = camera.position
   for (const a of avatars.values()) {
-    if (a.model || !a.mesh?.visible || a.mesh.parent !== avatarGroup) continue
+    if (a.model && !rigAsBase(a, n) || !a.mesh?.visible || a.mesh.parent !== avatarGroup) continue
     const p = a.mesh.position, dx = p.x - cp.x, dy = p.y - cp.y, dz = p.z - cp.z
     if (dx * dx + dy * dy + dz * dz > 2025) continue
     const m = a.spec?.model || 'man'
@@ -3035,7 +3039,7 @@ function rigCloseCapsule(n) {
   }
   return false
 }
-const rigActivePrio = n => Math.max(rigPrio(n), rigCloseCapsule(n) ? 2.58 : 0)
+const rigActivePrio = n => Math.max(rigPrio(n), rigOwnAsBase(n) ? 2.7 : rigCloseCapsule(n) ? 2.58 : n === rigOwnDisguise() ? 2 : 0)
 const RIG_FIRST = ['freak', 'brute', 'thug', 'enforcer', 'feral', 'butcher', 'biker', 'zealot', 'sapper_base', 'sapper', 'teardrop', 'misery_master', 'tony', 'blue_freak']
 function rigStandIn(name, hostile) {
   const M = MODELS[name]
@@ -3043,6 +3047,7 @@ function rigStandIn(name, hostile) {
   for (const n of [RIG_STANDIN[name], ...hostile ? RIG_GENERIC : []]) {
     const S = MODELS[n]
     if (!S?.proto || S === M) continue
+    if (M.like === n && RIG_STANDIN[name] === n) return S
     const c = M.standIn
     if (c && c.proto === S.proto) return c
     const clips = M.clips?.run === 'run' || M.clips?.run === 'run_planted'
@@ -6259,8 +6264,6 @@ for (const [k, from] of [['box_freak', 'freak'], ['box_thug', 'thug'], ['box_bru
   Object.defineProperty(MODELS, k, { enumerable: false, configurable: true, writable: true, value: new Proxy(O, { get: (t, p) => p === 'clips' ? clips : p === 'boxGuard' ? true : t[p] }) }) }
 for (const [k, file] of [['box_boxer', RIG_FILES.boxer], ['box_champ', RIG_FILES.boxer_champ], ['box_stooge', RIG_FILES.boxer_stooge]]) Object.defineProperty(MODELS, k, { enumerable: false, configurable: true, writable: true, value: { ...RIG_FREAK, file, punches: {}, boxGuard: true, clips: { ...RIG_FREAK.clips, idle: 'guard' } } })
 ;(MODELS.maniak.aims ||= {}).brawl = ''; (MODELS.alistair.aims ||= {}).brawl = ''
-;(MODELS.maniak.aims ||= {}).brawl = ''; (MODELS.alistair.aims ||= {}).brawl = ''
-;(MODELS.alistair.aims ||= {}).brawl = ''
 const TORSO_PROFILE = [[0, -0.54], [0.46, -0.54], [0.49, -0.38], [0.44, -0.20],
   [0.455, -0.10], [0.485, 0], [0.50, 0.06], [0.58, 0.28], [0.51, 0.39], [0.29, 0.49], [0.20, 0.52], [0, 0.52]]
 const COSTUMES = {}
@@ -30853,7 +30856,7 @@ function startWarmRun() {
     { const me0 = VIEW.self(), near = new Set(['zealot'])
       if (me0) for (const c of VIEW.actors()) { let m = null; try { m = GAME.participantOf(c)?.model || null } catch (e) {} if (m && (c.x - me0.x) ** 2 + (c.z - me0.z) ** 2 <= START_WARM_RIG_R * START_WARM_RIG_R) near.add(m) }
       for (const m of near) if (MODELS[m]?.kind === 'rig' && !MODELS[m].proto && rigsLater.some(r => r[0] === m)) { rigEnsure(m); startWarm.rigs++ } }
-    if (!extrasQueued) { extrasQueued = true; mcLoad(); periodLoad(); weaponKitLoad() }
+    if (!extrasQueued) { extrasQueued = true; mcLoad(); periodLoad(); weaponKitLoad(); askOwnDisguise() }
     slLoadKit()
     yield 'frame'
     const t1 = realNow(), busy = k => /^(rig:|rig-warm:|street-kit|vend-early-warm|weapons|maniak-car|period|fest-kit|head)/.test(k)
@@ -40169,11 +40172,18 @@ function onModelLoaded(M, gltf) {
 
 const rigsLater = []
 let extrasQueued = false
+let ownDisguiseAsked = false
+function askOwnDisguise() {
+  if (ownDisguiseAsked || serverPage() || ENV.isSimWorker) return
+  if (startWarm.active || loadRush() || landingBusy()) { setTimeout(askOwnDisguise, 250); return }
+  ownDisguiseAsked = true
+  rigEnsure(rigOwnDisguise())
+}
 const ownModel = () => { try { return GAME.participant(0, NET.myCid).model || 'man' } catch (e) { reportError('rig', 'ownModel', e); return 'man' } }
 function pumpRigsLater() {
   if (serverPage() || ENV.isSimWorker) return
   if (loadRush() || landingBusy()) { setTimeout(pumpRigsLater, 200); return }
-  if (!extrasQueued) { extrasQueued = true; mcLoad(); periodLoad(); weaponKitLoad() }
+  if (!extrasQueued) { extrasQueued = true; mcLoad(); periodLoad(); weaponKitLoad(); askOwnDisguise() }
   if (rigsLater.length) {
     const [n, M] = rigsLater.shift()
     rigLoad(n, M, () => rigWanted.has(n) ? rigActivePrio(n) : 0.35).finally(() => setTimeout(pumpRigsLater, 60))
