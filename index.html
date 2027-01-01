@@ -19312,6 +19312,7 @@ function faustSiteFor(seed, gx, gz, i, district, layout, plaza, diagonal, x, z) 
   for (const [name, w] of mix) { if (r < w) { k = name; break } r -= w }
   return { k, x, z, s: 1, q: 0, h: h >>> 24 }
 }
+const FAUST_MARKET_STALLS = [-5.5, 2.8].flatMap(sz => [-6.5, 0, 6.5].map(sx => [sx, sz]))
 function faustSiteParts(f) {
   const P = [], T = FAUST_FEAT, V = FAUST_VAR, k = f.k, h = f.h
   const B = (cx, cy, cz, ex, ey, ez, t, g = 0, solid = 0) => P.push({ b: [cx, cy, cz, ex, ey, ez], t, g, solid })
@@ -19335,7 +19336,7 @@ function faustSiteParts(f) {
   if (k === 'site_market') {
     const awn = [0xc8372d, 0xe0b52a, 0x3f9a4a, 0xc8372d, 0xe0b52a, 0x3f9a4a]
     B(0, 0.5, -10.6, 10.7, 0.5, 0.06, 0x3a4048, 0, 1)
-    for (const sz of [-5.5, 2.8]) for (const sx of [-6.5, 0, 6.5]) {
+    for (const [sx, sz] of FAUST_MARKET_STALLS) {
       B(sx, 0.45, sz, 1.5, 0.45, 0.5, 0x5a4632, 0, 1)
       B(sx, 0.97, sz, 1.5, 0.04, 0.55, 0x7a6a52)
       for (const a1 of [-1, 1]) for (const b1 of [-1, 1]) B(sx + a1 * 1.55, 1.3, sz + b1 * 0.9, 0.05, 1.3, 0.05, 0x252d37)
@@ -66232,6 +66233,77 @@ function slVendPopulate(cell) {
     }
   })
 }
+const MKT = { id: 0x6000000, cust: [3, 4], browse: [5, 10], buy: [6, 9], aisle: [-2.3, 6.0], spot: [-4.15, 4.15], look: [-3.4, 4.9], gaps: [-9.4, -3.25, 3.25, 9.4],
+  offs: [-0.9, 0.3, -0.3, 0.9], spread: 1.1, back: 0.95, door: 11.4, goods: 'nuts', lane: 0.25, lapLane: 0.3, twice: 0.5, slack: 6, lapMin: 0.8 }
+function mktPopulate(cell) {
+  const st = slState, P = slPlan(cell.ci, cell.cj), ti = VEND_TYPES.findIndex(t => t.k === MKT.goods), A = MKT.aisle, D = MKT.door, M = FAUST_MARKET_STALLS
+  const dist = (a, b) => Math.hypot(a[0] - b[0], a[1] - b[1])
+  const gapOf = (x0, x1) => MKT.gaps.reduce((m, g) => Math.abs(g - x0) + Math.abs(g - x1) < Math.abs(m - x0) + Math.abs(m - x1) ? g : m)
+  let si = 0
+  for (const f of P.sites || []) {
+    if (f.k !== 'site_market') continue
+    const at = (lx, lz) => faustFeatAt(f, lx, lz), o = at(0, 0), ex = at(1, 0), ez = at(0, 1)
+    const ux = [ex[0] - o[0], ex[1] - o[1]], uz = [ez[0] - o[0], ez[1] - o[1]], fwd = Math.atan2(uz[0], uz[1]), back = slWrap(fwd + Math.PI)
+    const loc = p => [(p[0] - o[0]) * ux[0] + (p[1] - o[1]) * ux[1], (p[0] - o[0]) * uz[0] + (p[1] - o[1]) * uz[1]]
+    const ring = cell.rings.length ? slNearestRing(cell.rings, o[0], o[1]) : null
+    const loop = ring?.path?.length ? ring.path : [at(-D, -D), at(D, -D), at(D, D), at(-D, D)]
+    const lap = vendArc(loop, o, o), rp = lap[0], rl = loc(rp), side = rl[0] < 0 ? -1 : 1
+    const door = rl[1] > 7 ? [[clamp(rl[0], -9.5, 9.5), D]] : rl[1] < -9 ? [[side * D, rl[1]], [side * D, A[1]]] : [[side * D, A[1]]]
+    M.forEach(([sx, sz], s) => {
+      if (si >= 8) return
+      const base = MKT.id + (cell.ci * 512 + cell.cj) * 64 + si++ * 8, rng = genRng(slHash(st.seed, base, 3)), row = sz > 0 ? 1 : 0
+      const N = MKT.cust[0] + slHash(base, 5) % (MKT.cust[1] - MKT.cust[0] + 1), t0 = slHash(st.seed, base, 9) % 600000, vk = 'mkt:' + base
+      const body = arch => slBodyPick(cell.dist === 'tenement' ? 'tenement' : 'plaza', arch, rng)
+      const tint = () => [0.84 + rng() * 0.26, 0.84 + rng() * 0.26, 0.84 + rng() * 0.26]
+      const home = (v, r) => ring ? slRingLoop(ring, r < 0.5, r * 4 | 0, null, v, -r * 3e5) : slLoop(loop, v, 0, null, -r * 3e5)
+      const same = M.map((q, j) => j).filter(j => j !== s && M[j][1] === sz), other = M.map((q, j) => j).filter(j => M[j][1] !== sz)
+      const plans = Array.from({ length: N }, (_, i) => {
+        const v = VEND.v[0] + rng() * (VEND.v[1] - VEND.v[0]), ln = (rng() - 0.5) * 2 * MKT.lane, Az = r => A[r] + ln
+        const lane = (slRnd(base, 31 + i) - 0.5) * 2 * MKT.lapLane, lp = lap.map((q, k) => {
+          const a = lap[k ? k - 1 : lap.length - 2], c = lap[k < lap.length - 1 ? k + 1 : 1], dx = c[0] - a[0], dz = c[1] - a[1], l = Math.hypot(dx, dz) || 1
+          return [q[0] - dz / l * lane, q[1] + dx / l * lane] }), r0 = lp[0]
+        const dr = door.map(([x, z]) => rl[1] > 7 ? [x + 2 * ln, z] : [x, z === A[1] ? z + ln : z]), en = { x: dr.at(-1)[0], r: 1 }
+        const hop = (a, b) => a.r === b.r ? [[a.x, Az(a.r)], [b.x, Az(b.r)]] : (g => [[a.x, Az(a.r)], [g, Az(a.r)], [g, Az(b.r)], [b.x, Az(b.r)]])(gapOf(a.x, b.x) + ln)
+        const look = j => { const r = M[j][1] > 0 ? 1 : 0; return { x: M[j][0] + (rng() - 0.5) * 2 * MKT.spread, r, z: MKT.look[r], dt: MKT.browse[0] + rng() * (MKT.browse[1] - MKT.browse[0]) } }
+        const stops = [look(same[(rng() * same.length) | 0]), { x: sx + MKT.offs[i], r: row, z: MKT.spot[row], dt: MKT.buy[0] + rng() * (MKT.buy[1] - MKT.buy[0]), buy: 1 }]
+        if (rng() < MKT.twice) stops.push(look(other[(rng() * other.length) | 0]))
+        const seq = []; let cur = en, pts = [...dr], L = 0, prev = r0, T = 0
+        for (const q of stops) { pts.push(...hop(cur, q), [q.x, q.z]); seq.push({ pts: pts.map(p => at(p[0], p[1])) }, q); pts = []; cur = q; T += q.dt }
+        seq.push({ pts: [...hop(cur, en), ...dr.slice().reverse()].map(p => at(p[0], p[1])).concat([r0]) })
+        for (const e of seq) for (const p of e.pts || []) { L += dist(prev, p); prev = p }
+        let Lp = 0; for (let k = 1; k < lp.length; k++) Lp += dist(lp[k], lp[k - 1])
+        return { v, seq, lp, Lp, r0, stop: 1 + slHash(base, 41 + i) % Math.max(1, lp.length - 2), looks: stops.length - 1, nat: L / v + T + Lp / v }
+      })
+      const Pd = Math.ceil(Math.max(...plans.map(p => p.nat)) + 4), E = []
+      plans.forEach((p, i) => {
+        const keys = [], face = []
+        let tm = 0, cur = p.r0, ts = 0, te = 0
+        const key = (q, mode, sp, yaw) => { if (yaw !== undefined) face[keys.length] = yaw; keys.push([tm, q[0], q[1], mode, sp]) }
+        const walk = (pts, v) => { for (const q of pts) { if (dist(cur, q) < 1e-3) continue; tm += dist(cur, q) / v; key(q, 0, v); cur = q } }
+        const extra = Pd - p.nat, eb = Math.min(extra * 0.5 / p.looks, MKT.slack)
+        key(cur, 0, p.v)
+        for (const e of p.seq) {
+          if (e.pts) { walk(e.pts, p.v); continue }
+          if (e.buy) ts = tm
+          key(cur, 1, 0, back); tm += e.dt + (e.buy ? 0 : eb); key(cur, 0, p.v)
+          if (e.buy) te = tm
+        }
+        const lp = p.lp, w = Math.max(p.v * MKT.lapMin, p.Lp / Math.max(1e-3, Pd - tm)), dw = Math.max(0, Pd - tm - p.Lp / w)
+        for (let k = 1; k < lp.length; k++) {
+          tm += dist(cur, lp[k]) / w; cur = lp[k]; key(cur, 0, w)
+          if (k === p.stop && dw > 0.05) { key(cur, 1, 0, Math.atan2(lp[k][0] - lp[k - 1][0], lp[k][1] - lp[k - 1][1])); tm += dw; key(cur, 0, w) }
+        }
+        if (tm < Pd) { tm = Pd; key(cur, 0, w) }
+        const sh = i * Pd / N, R = slRoute(keys, Pd, t0 + sh * 1000); R.face = face
+        E.push((sh + te) % Pd)
+        cell.agents.push({ id: base + 1 + i, kind: SL_K.ped, body: body(), tint: tint(), route: R, prop: null, vend: 1, vk, vq: { t: ti, ts, te, ef: Pd - 1 }, home: home(p.v, rng()) })
+      })
+      const vp = at(sx, sz - MKT.back)
+      cell.agents.push({ id: base, kind: SL_K.vendor, arch: 'vendor', body: body('vendor'), tint: tint(), x: vp[0], z: vp[1], yaw: fwd, clip: 'talk', ph: rng(), prop: null,
+        vend: 1, vk, vt: ti, vs: { t0, P: Pd, NT: Pd, N, E }, home: home(STREET.walk[0], rng()) })
+    })
+  }
+}
 function slBikeLoop(pts, v, t0 = 0) {
   const keys = [], n = pts.length; let t = 0
   for (let i = 0; i <= n; i++) {
@@ -66327,6 +66399,35 @@ function slEtoilePopulate(cell, P, gx, gz, near, rng, id, fid, body, tint, n0) {
   for (let f = 0; f < 3; f++) { const p = cands[rng() * cands.length | 0]; cell.flocks.push(slFlock(cell, fid(48 + f), p[0], p[1], 8 + (rng() * 10 | 0), rng)) }
 }
 const SL_VENUE_ID = 0x2000000
+const VENUE_SPILL = { id: 0x6400000, club: { line: [5, 9] }, boxing: { line: [4, 7] }, liquor: { loiter: [1, 3], drink: 0.6 }, conv: { loiter: [1, 2], drink: 0 },
+  first: 1.3, step: 0.72, depths: [-1.4, -0.9, 0.25], side: 1.4, gap: 1.0, reach: 8, clear: 0.35, line: ['idle', 'phone', 'talk', 'arms_folded', 'idle'], loiter: ['idle', 'phone', 'talk', 'arms_folded'] }
+function slVenueSpill(cell, V, out, inn, lap, posts, ci, cj, li) {
+  const C = VENUE_SPILL, K = C[V]; if (!K) return
+  const base = C.id + (ci * 512 + cj) * 1024 + li * 16, rnd = (n, k) => slRnd(base + n, k), solids = (cell.near ||= slNear(ci, cj)).solids
+  const L = Math.hypot(out[0] - inn[0], out[1] - inn[1]) || 1, nx = (out[0] - inn[0]) / L, nz = (out[1] - inn[1]) / L, s = rnd(0, 1) < 0.5 ? 1 : -1
+  const free = (x, z) => !posts.some(p => slPointGap(x, z, p) < C.clear) && !solids.some(p => slPointGap(x, z, p) < C.clear) && !cell.lots.some(b => slPointGap(x, z, b) < C.clear)
+  const spot = (ax, az, d, j) => { for (const e of C.depths) { const o = e + (rnd(j + 1, 4) - 0.5) * 0.2, x = out[0] + ax * d + nx * o, z = out[1] + az * d + nz * o; if (free(x, z)) return [x, z] } return null }
+  const home = slLoop(lap, STREET.walk[0], 0, null, 0)
+  const put = (n, x, z, yaw, o) => cell.agents.push({ id: base + n, kind: SL_K.idle, body: slHash(base + n, 1) % 5, tint: [0.84 + rnd(n, 5) * 0.26, 0.84 + rnd(n, 6) * 0.26, 0.84 + rnd(n, 7) * 0.26], x, z, yaw, ph: rnd(n, 3), home, ...o })
+  if (K.line) {
+    const N = K.line[0] + Math.floor(rnd(0, 2) * (K.line[1] - K.line[0] + 1)), ax = -nz * s, az = nx * s
+    for (let j = 0; j < N; j++) {
+      const d = C.first + j * C.step, q = d <= C.reach && spot(ax, az, d, j); if (!q) break
+      const [x, z] = q
+      const chat = j && rnd(j + 1, 8) < 0.35, yaw = chat ? Math.atan2(ax, az) : Math.atan2(-ax, -az) + (rnd(j + 1, 9) - 0.5) * 0.5
+      put(1 + j, x, z, yaw, { clip: chat ? 'talk' : C.line[Math.floor(rnd(j + 1, 2) * C.line.length)] })
+    }
+  } else {
+    const N = K.loiter[0] + Math.floor(rnd(0, 2) * (K.loiter[1] - K.loiter[0] + 1)), ax = nz * s, az = -nx * s
+    for (let j = 0; j < N; j++) {
+      const q = spot(ax, az, C.side + j * C.gap, j); if (!q) break
+      const [x, z] = q
+      const yaw = Math.atan2(nx, nz) + (rnd(j + 1, 9) - 0.5) * 1.2
+      if (rnd(j + 1, 10) < K.drink) put(1 + j, x, z, yaw, { kind: SL_K.vagrant, arch: 'vagrant', body: slBodyPick('tenement', 'vagrant', () => rnd(j + 1, 11)), clip: rnd(j + 1, 12) < 0.5 ? 'sit' : 'idle' })
+      else put(1 + j, x, z, yaw, { clip: C.loiter[Math.floor(rnd(j + 1, 2) * C.loiter.length)] })
+    }
+  }
+}
 function slVenuePath(S0, plate, a, b, strict) {
   const G = 0.2, R = 0.35, x0 = plate.x0, z0 = plate.z0, W = Math.ceil((plate.x1 - x0) / G), H = Math.ceil((plate.z1 - z0) / G)
   if (!(W > 0 && H > 0 && W * H < 40000)) return null
@@ -66419,6 +66520,7 @@ function slVenue(cell, P, ci, cj) {
       cell.agents.push(ag); return ag
     }
     const one = k => spots.find(s => s.kind === k)
+    slVenueSpill(cell, V, out, inn, lap, postsNear, ci, cj, li)
     if (V === 'boxing') {
       const bs = spots.filter(s => s.kind === 'bouncer'), bt = one('counter'), an = one('announcer')
       if (bs[0]) stand(0, bs[0], { body: 1, tint: [0.5, 0.5, 0.56], clip: 'arms_folded', role: 'bouncer', face: [0, 1] })
@@ -67022,7 +67124,7 @@ function slRideGroups() {
 }
 function slKeep(cell) {
   const st = slState
-  if (!cell.sub) { dealCell(cell); slTransit(cell, slPlan(cell.ci, cell.cj), cell.ci, cell.cj); subwayCrowd(cell); slVendPopulate(cell) }
+  if (!cell.sub) { dealCell(cell); slTransit(cell, slPlan(cell.ci, cell.cj), cell.ci, cell.cj); subwayCrowd(cell); slVendPopulate(cell); mktPopulate(cell) }
   for (const owner of cell.agents.filter(ag => ag.kind === SL_K.walker)) {
     const dog = { id: 0x400000 + owner.id, kind: SL_K.stray, companion: owner, body: 0, tint: owner.tint || [0.95, 0.9, 0.85], route: owner.route, home: owner.home }
     owner.dog = dog; cell.agents.push(dog)
@@ -71749,6 +71851,13 @@ function vendClip(ag, o, t, H) {
   }
   if (ag.vs) {
     const u = (((t - ag.vs.t0) / 1000) % ag.vs.P + ag.vs.P) % ag.vs.P, K = (slKit && slBodyOf(slKit, ag))?.clips
+    if (ag.vs.E) {
+      let rem = Infinity; for (const e of ag.vs.E) rem = Math.min(rem, ((e - u) % ag.vs.P + ag.vs.P) % ag.vs.P)
+      if (rem <= VEND.serve && K?.has('vend_serve')) { o.clip = 'vend_serve'; o.ct = VEND.serve - rem; o.food = rem > VEND.pass ? VEND_TYPES[ag.vt].hand : null }
+      else if (K?.has('vend_work') && ((u / 8 | 0) + ag.id) % 3) { o.clip = 'vend_work'; o.ct = t / 1000 + ag.ph * 4 }
+      else { o.clip = 'talk'; o.ct = t / 1000 + ag.ph * 3 }
+      return true
+    }
     if (K?.has('vend_work')) {
       const T = ag.vs.NT / ag.vs.N, k = Math.floor(u / T), w = u - k * T
       if (k < ag.vs.N && w >= T - VEND.serve && K.has('vend_serve')) { o.clip = 'vend_serve'; o.ct = w - (T - VEND.serve); o.food = w < T - VEND.pass ? VEND_TYPES[ag.vt]?.hand ?? null : null } else { o.clip = 'vend_work'; o.ct = t / 1000 + ag.ph * 4 }
