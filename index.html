@@ -3060,6 +3060,7 @@ function rigStandIn(name, hostile) {
 function rigEnsure(name) {
   if (!name || renderHeadless || NET.serving || ENV.isSimWorker) return
   rigWanted.add(name)
+  if (MODELS[name]?.proto) rigTexEnsure(rigTexOf(MODELS[name]))
   if (RIG_STANDIN[name]) rigEnsure(RIG_STANDIN[name])
   const i = rigsLater.findIndex(r => r[0] === name)
   if (i >= 0) { const [n, M] = rigsLater.splice(i, 1)[0]; rigLoad(n, M, () => rigActivePrio(n)) }
@@ -3179,6 +3180,129 @@ function rigLoad(name, M, priority = 2) {
   if (pNum > 2.8) modelDiag.ownDone = done
   return done
 }
+const RIG_TEX = { owners: new WeakMap(), sets: new Map(), stand: new Map(), held: new Set(), residentMB: 0, tick: 0, epoch: 0,
+  ev: { uploads: 0, uploadMB: 0, evicts: 0, evictMB: 0, holds: 0, holdTimeouts: 0, misses: 0 }, lat: [] }
+const rigTexBudget = () => IS_TOUCH || settings.quality === 'low' ? 96 : settings.quality === 'medium' ? 160 : 256
+const rigTexEvictS = () => IS_TOUCH || settings.quality === 'low' ? 45 : 120
+const rigTexMats = n => n.material ? (Array.isArray(n.material) ? n.material : [n.material]) : []
+const rigTexOf = M => M && RIG_TEX.sets.get(M.file) || null
+function rigTexLive(S) {
+  if (!renderer) return false
+  for (const t of S.texs) if (!renderer.properties.get(t).__webglInit || texPacing.has(t)) return false
+  return true
+}
+function rigTexRegister(key, root) {
+  let S = RIG_TEX.sets.get(key)
+  if (!S) RIG_TEX.sets.set(key, S = { key, texs: new Set(), state: 'stand', job: null, lastRef: realNow(), mb: 0 })
+  root.traverse(n => { for (const m of rigTexMats(n)) for (const v of Object.values(m)) if (v?.isTexture && !v.isRenderTargetTexture && v.image && !RIG_TEX.owners.has(v)) {
+    RIG_TEX.owners.set(v, S); S.texs.add(v); S.mb += (v.image.width || 0) * (v.image.height || 0) * 4 * (v.generateMipmaps ? 4 / 3 : 1) / 1048576 } })
+  if (rigTexLive(S)) S.state = 'resident'
+  if (!RIG_TEX.tick) { RIG_TEX.tick = 1; setTimeout(rigTexTick, 5000) }
+  return S
+}
+function rigTexStandIns(m) {
+  for (const [k, v] of Object.entries(m)) if (v?.isTexture && RIG_TEX.owners.has(v)) {
+    const sk = v.colorSpace + ':' + v.channel
+    let st = RIG_TEX.stand.get(sk)
+    if (!st) { st = new THREE.DataTexture(new Uint8Array([128, 128, 255, 255]), 1, 1); st.colorSpace = v.colorSpace; st.channel = v.channel; st.needsUpdate = true; RIG_TEX.stand.set(sk, st) }
+    m[k] = st
+  }
+  return m
+}
+function rigTexWarmCopy(root) {
+  const copy = cloneSkinned(root), own = m => { const c = m.clone(); for (const k of ['onBeforeCompile', 'customProgramCacheKey']) if (Object.hasOwn(m, k)) c[k] = m[k]; return rigTexStandIns(c) }
+  copy.traverse(n => { if (n.material) n.material = Array.isArray(n.material) ? n.material.map(own) : own(n.material) })
+  return copy
+}
+function* rigTexUploadSteps(S) {
+  if (!S || S.state !== 'stand' || renderHeadless) return
+  S.state = 'loading'; S.loadAt = realNow()
+  const heldAtStart = rigTexWaited(S)
+  try { for (const t of S.texs) yield* initTexturePaced(t) } finally {
+    S.state = rigTexLive(S) ? 'resident' : 'stand'
+    S.lastRef = realNow()
+    if (S.state === 'resident') { RIG_TEX.ev.uploads++; RIG_TEX.ev.uploadMB += S.mb; RIG_TEX.residentMB += S.mb }
+    RIG_TEX.lat.push([S.key, Math.round(S.loadAt - S.askAt), Math.round(realNow() - S.loadAt), heldAtStart || rigTexWaited(S) ? 1 : 0]); if (RIG_TEX.lat.length > 16) RIG_TEX.lat.shift()
+    rigTexRelease()
+  }
+}
+function rigTexEnsure(S) {
+  if (!S || S.state !== 'stand' || S.job || renderHeadless || !renderer) return
+  if (rigTexLive(S)) { S.state = 'resident'; return }
+  S.askAt = realNow()
+  S.job = background.run('rig-tex:' + S.key, () => rigTexUploadSteps(S), { gpu: true, priority: () => rigTexWaited(S) ? 3.2 : 2.6 })
+    .catch(e => { S.state = 'stand'; reportError('rig', 'texUpload', e, 'warn') })
+    .finally(() => { S.job = null; rigTexRelease() })
+}
+function rigTexWaited(S) { for (const h of RIG_TEX.held) if (h.wait.has(S)) return true; return false }
+function rigTexGate(inst) {
+  if (!inst || renderHeadless || !renderer) return inst
+  let wait = null
+  inst.traverse(n => { for (const m of rigTexMats(n)) for (const v of Object.values(m)) {
+    const S = v?.isTexture && RIG_TEX.owners.get(v)
+    if (!S) continue
+    S.lastRef = realNow()
+    if (S.state === 'resident') continue
+    rigTexEnsure(S)
+    if (S.state !== 'resident') (wait ||= new Set()).add(S)
+  } })
+  if (!wait) return inst
+  inst.visible = false; RIG_TEX.ev.holds++
+  RIG_TEX.held.add({ inst, wait, at: realNow() })
+  setTimeout(rigTexRelease, 2100); setTimeout(rigTexRelease, 8100)
+  return inst
+}
+function rigTexRelease() {
+  const now = realNow()
+  for (const h of RIG_TEX.held) {
+    for (const S of h.wait) if (S.state === 'resident') h.wait.delete(S)
+    if (h.wait.size && now - h.at < ([...h.wait].some(S => S.job || S.state === 'loading') ? 8000 : 2000)) continue
+    if (h.wait.size) RIG_TEX.ev.holdTimeouts++
+    h.inst.visible = true; RIG_TEX.held.delete(h)
+  }
+}
+function* rigTexPass() {
+  const now = realNow(), keep = new Set([rigTexOf(MODELS[ownModel()]), rigTexOf(MODELS.trafficDriver)])
+  for (const C of CHARS) if (C.side === 'maniak') keep.add(rigTexOf(MODELS[C.model || 'man']))
+  for (const h of RIG_TEX.held) for (const S of h.wait) keep.add(S)
+  const nodes = scene ? yield* sceneNodes(scene) : []
+  let t0 = realNow()
+  for (let i = 0; i < nodes.length; i++) {
+    if ((i & 255) === 255 && realNow() - t0 > 2) { yield; t0 = realNow() }
+    const o = nodes[i]
+    for (const m of [...rigTexMats(o), o.customDepthMaterial]) if (m) for (const v of Object.values(m)) { const S = v?.isTexture && RIG_TEX.owners.get(v); if (S) S.lastRef = now }
+  }
+  let mb = 0
+  const live = [], fresh = RIG_TEX.epoch !== graphics.lost
+  RIG_TEX.epoch = graphics.lost
+  for (const S of RIG_TEX.sets.values()) {
+    if (S.job || S.state === 'loading' && now - S.loadAt < 30000) continue
+    const on = rigTexLive(S)
+    if (on && S.state === 'stand' && !fresh) RIG_TEX.ev.misses++
+    S.state = on ? 'resident' : 'stand'
+    if (on) { mb += S.mb; live.push(S) }
+  }
+  const budget = rigTexBudget(), idle = rigTexEvictS() * 1000
+  live.sort((a, b) => a.lastRef - b.lastRef)
+  for (const S of live) {
+    if (mb <= budget) break
+    if (keep.has(S) || now - S.lastRef < idle) continue
+    for (const t of S.texs) t.dispose()
+    S.state = 'stand'; mb -= S.mb; RIG_TEX.ev.evicts++; RIG_TEX.ev.evictMB += S.mb
+  }
+  RIG_TEX.residentMB = mb
+}
+function rigTexTick() {
+  background.run('rig-residency', rigTexPass, { priority: -0.5 })
+    .catch(e => reportError('rig', 'texResidency', e, 'warn')).finally(() => setTimeout(rigTexTick, 5000))
+}
+function rigTexStats() {
+  const sets = [...RIG_TEX.sets.values()], r = x => Math.round(x * 10) / 10
+  return { v: 1, residentMB: r(RIG_TEX.residentMB), budgetMB: rigTexBudget(), evictS: rigTexEvictS(), rigs: sets.length,
+    resident: sets.filter(S => S.state === 'resident').length, loading: sets.filter(S => S.state === 'loading').length, held: RIG_TEX.held.size,
+    ...RIG_TEX.ev, uploadMB: r(RIG_TEX.ev.uploadMB), evictMB: r(RIG_TEX.ev.evictMB),
+    lat: RIG_TEX.lat.slice(), list: sets.map(S => [S.key, S.state, r(S.mb), Math.round((realNow() - S.lastRef) / 1000)]) }
+}
 const rigLods = root => { const m = []; root.traverse(o => { const k = /_lod(\d)$/.exec(o.name) || /_lod(\d)$/.exec(o.parent?.name || ''); if (o.isSkinnedMesh && k) m[+k[1]] = o }); return m }
 function* rigBuildSteps(M, gltf, anims) {
   const root = gltf.scene.userData._rigUsed ? cloneSkinned(gltf.scene) : (gltf.scene.userData._rigUsed = true, gltf.scene)
@@ -3220,7 +3344,7 @@ function rigWarmProbe(only) {
     seen.add(key)
     for (const soft of CHARS.includes(C) ? [false, true] : [false]) try {
       const P = B ? rigFor(M, B) : M, inst = cloneSkinned(P.proto), mesh = new THREE.Group()
-      inst.traverse(n => { if (n.isMesh && !Array.isArray(n.material)) n.material = n.material.clone() })
+      inst.traverse(n => { if (n.isMesh && !Array.isArray(n.material)) n.material = rigTexStandIns(n.material.clone()) })
       mesh.add(inst)
       if (C.rig) rigDress(mesh, inst, rigParts(inst, P).bones, C.rig)
       inst.traverse(n => { if (n.isMesh) for (let a = n; a && a !== inst.parent; a = a.parent) a.visible = true })
@@ -3238,7 +3362,7 @@ function rigWarmProbe(only) {
     if (!bareSeen.has(bKey)) try {
       bareSeen.add(bKey)
       const bare = cloneSkinned(M.proto)
-      bare.traverse(n => { if (n.isMesh && !Array.isArray(n.material)) { n.material = n.material.clone(); n.castShadow = n.receiveShadow = true; for (let a = n; a && a !== bare.parent; a = a.parent) a.visible = true } })
+      bare.traverse(n => { if (n.isMesh && !Array.isArray(n.material)) { n.material = rigTexStandIns(n.material.clone()); n.castShadow = n.receiveShadow = true; for (let a = n; a && a !== bare.parent; a = a.parent) a.visible = true } })
       grp.add(bare)
     } catch (e) { reportError('rig', 'warmProbe', e, 'warn') }
   }
@@ -25941,7 +26065,13 @@ function* bufferSlicesPaced(calls) {
     }
   }
 }
+const texPacing = new WeakSet()
 function* initTexturePaced(texture) {
+  if (texPacing.has(texture)) { while (texPacing.has(texture)) yield 'frame'; return }
+  texPacing.add(texture)
+  try { yield* initTexturePacedRun(texture) } finally { texPacing.delete(texture) }
+}
+function* initTexturePacedRun(texture) {
   if (!renderer || graphics.state === 'lost') return
   const prop = renderer.properties.get(texture)
   if (prop.__webglInit && prop.__version === texture.version) return
@@ -38045,12 +38175,12 @@ function trafficDrawOne(id, hasDriver, ex, byId, list, t, M) {
   if (dx * dx + dy * dy + dz * dz > 65 * 65) return
   let v = trafficViews.get(id)
   if (!v) {
-    const root = new THREE.Group(), inst = cloneSkinned(M.proto); root.matrixAutoUpdate = false; fitToCapsule(inst, M.height, M.height, M.footY, M.yaw || 0)
+    const root = new THREE.Group(), inst = cloneSkinned(M.proto); root.matrixAutoUpdate = false; fitToCapsule(inst, M.height, M.height, M.footY, M.yaw || 0); rigTexGate(inst)
     rigLods(inst).forEach((m,i) => { if(m) { m.visible=i===2; m.castShadow=false; m.frustumCulled=false } }); root.add(inst); objGroup.add(root)
     const boneRoots = inst.children.filter(ch => !ch.isMesh && !ch.getObjectByProperty('isMesh', true))
     v={root,inst,boneRoots,mixer:new THREE.AnimationMixer(inst),clip:'',seatedName:'',frozen:false,lx:NaN,ly:NaN,lz:NaN,qx:NaN,qy:NaN,qz:NaN,qw:NaN,restY:inst.position.y,pelvis:inst.getObjectByName('pelvis'),hip:new THREE.Vector3()}; trafficViews.set(id,v)
   }
-  if (v.root.parent !== objGroup) objGroup.add(v.root)
+  if (v.root.parent !== objGroup) { objGroup.add(v.root); rigTexGate(v.inst) }
   const clip = exiting ? 'run' : 'drive'
   if (!exiting && v.clip === 'drive' && v.seatedName === V.name) {
     const q = o.q
@@ -38079,6 +38209,7 @@ function trafficDraw(list, byId = null) {
   const t = drawNow() / 1000, M = MODELS.trafficDriver
   trafficDrawSignals()
   if (!M.proto) return
+  rigTexEnsure(rigTexOf(M))
   trafficActive.clear(); trafficKnown.clear()
   if (isHost) {
     if (trafficState) {
@@ -40267,12 +40398,13 @@ function onRigLoaded(M, gltf, anims, priority = 2, key = M.file) {
   const root = yield* rigBuildSteps(M, gltf, anims)
   if (!root) return
   inkPrepare(root)
-  yield* uploadTextures(root)
+  const tex = rigTexRegister(M.file, root)
   geoWarmRegister([root]); yield* geoWarmPrimeSteps(false)
   M.proto = root; const probe = rigWarmProbe(M); M.proto = null
-  const baseLook = activeLook || settings.look || 'plain'
-  yield* firstDrawSteps([root, probe], baseLook)
-  if (lookPending?.name && lookPending.name !== baseLook) yield* warmSceneSteps(lookPending.name, [root, probe])
+  const baseLook = activeLook || settings.look || 'plain', warm = rigTexWarmCopy(root)
+  yield* firstDrawSteps([warm, probe], baseLook)
+  if (lookPending?.name && lookPending.name !== baseLook) yield* warmSceneSteps(lookPending.name, [warm, probe])
+  if (rigWanted.has(key)) yield* rigTexUploadSteps(tex)
   M.proto = root
   rebuildAvatars()
   }, { gpu: true, priority })
@@ -46448,6 +46580,7 @@ function* avatarSteps(id, cid, cap, body) {
     avatars.set(id, ready.a)
     ready.a.rigBot = id >= BOT_ID0
     avatarGroup.add(ready.a.mesh)
+    if (ready.a.rig?.inst) rigTexGate(ready.a.rig.inst)
     ready.a.raging = undefined
     updateCap(ready.a, cap, id)
     return ready.a.mesh
@@ -46460,6 +46593,7 @@ function* avatarSteps(id, cid, cap, body) {
   } else if (M.kind === 'rig' && M.proto) {
     const inst = cloneSkinned(M.proto)
     inst.traverse(n => { if (n.isMesh) n.material = n.material.clone() })
+    rigTexGate(inst)
     fitToCapsule(inst, 2 * (C.h + C.r), M.height, M.footY, M.yaw || 0)
     inst.userData.y = inst.position.y
     mesh = new THREE.Group()
@@ -57931,6 +58065,7 @@ Object.defineProperty(globalThis, 'gameHooks', { value: Object.freeze({
   restart() { if (!isHost || !hookSend()) return false; GAME.match.restart(); return true },
   broadcast(url) { if (!isHost || !hookSend()) return false; return bcastSet(url ?? '') },
   players: () => SIM && isHost ? [...SIM.players.values()].map(c => ({ ...hookWho(c), kills: c.kills | 0, hp: Math.round(c.hp), dead: c.dead > 0, x: r2(c.x), y: r2(c.y), z: r2(c.z), yaw: Math.round((c.yaw ?? 0) * 1000) / 1000 })) : NET.simWorker && NET.simInfo ? NET.simInfo.players : [],
+  rigTex: () => rigTexStats(),
   models: () => ({ ...modelDiag, files: Object.fromEntries(modelDiag.files), rigs: Object.fromEntries(modelDiag.rigs), cars: periodFleet && { ready: !!periodFleet.ready, failed: !!periodFleet.failed }, street: slKitJob && { done: !!slKitJob.done, core: !!slKit, bodiesDone: !!slKit?.bodiesDone, failed: !!slKitJob.failed, timing: slKitJob.timing || null }, gpu: modelGpu() }),
   renderInfo: n => ({ frames: infoLog.slice(-(n || 60)), geometries: renderer?.info.memory.geometries, textures: renderer?.info.memory.textures, memory: memReport() }),
   sceneSplit: n => sceneSplit(n),
@@ -63534,6 +63669,7 @@ function limbBuild(kind, bit, cid, src, yaw, at, agId) {
   const M = cid >= 0 ? MODELS[CHARS[cid]?.model || 'man'] : null, S = cid < 0 ? limbStreetBody(cid, agId) : null
   if (cid >= 0 ? !M?.proto : !S) return null
   const C = cid >= 0 ? CHARS[cid] : { h: 0.5, r: 0.4 }, inst = S ? slRigInst(S.km, S.ag, slNow(), true) : cloneSkinned(M.proto)
+  rigTexGate(inst)
   if (C.rig?.paint) boxPaint(inst, C.rig.paint)
   if (C.rig?.suit) rigSuit(inst, C.rig.suit)
   if (S) { inkPrepare(inst); inst.traverse(n => { if (n.material && !Array.isArray(n.material) && !n.material.userData.ghostDither) ghostMaterial(n.material, n) }) }
@@ -86916,7 +87052,7 @@ function boatCrewDraw(o, K, v) {
   const live = v.live && v.live.id === o.id ? v.live : physObjs().find(x => x.id === o.id), st = SIM && isHost ? (live ? boatCrewState(live) : 0) : (boatCrews.get(o.id) || 0), M = MODELS.trafficDriver, V = vehicleOf(K)
   if ((st !== 1 && st !== 2) || boatSunk(live || o) || !M?.proto || !V) { if (v.crew) v.crew.root.visible = false; return }
   if (!v.crew) {
-    const root = new THREE.Group(), inst = cloneSkinned(M.proto); root.matrixAutoUpdate = false; fitToCapsule(inst, M.height, M.height, M.footY, M.yaw || 0)
+    const root = new THREE.Group(), inst = cloneSkinned(M.proto); root.matrixAutoUpdate = false; fitToCapsule(inst, M.height, M.height, M.footY, M.yaw || 0); rigTexGate(inst)
     rigLods(inst).forEach((m, i) => { if (m) { m.visible = i === 2; m.castShadow = false; m.frustumCulled = false } }); root.add(inst)
     const boneRoots = inst.children.filter(ch => !ch.isMesh && !ch.getObjectByProperty('isMesh', true))
     v.crew = { root, inst, boneRoots, mixer: new THREE.AnimationMixer(inst), restY: inst.position.y, pelvis: inst.getObjectByName('pelvis'), hip: new THREE.Vector3(), st: 0, lx: NaN, ly: NaN, lz: NaN, qx: NaN, qy: NaN, qz: NaN, qw: NaN }
