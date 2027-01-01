@@ -1387,6 +1387,7 @@ const WORLD = Object.seal({
   statics: [],
   physicsLV: null,
   staticsLV: null,
+  builtLV: null,
   craters: [],
   craterV: 0,
   objSeeds: [],
@@ -35218,7 +35219,7 @@ function* loadLevelSteps(id, gen) {
   for (const key of background.pending) if (/^(look$|warm-rest:|faust solids$|faust fields$|faust-globe\/|roads plan$|rings$|city drops$|traffic highway graph$|map plan$|outskirts drop |(?:road|roadlook|chanlook|waterlook|ring|ringin|ringin-d|city|sewer):)/.test(key)) background.cancel(key)
   lookPending = null; if (RENDER) RENDER.lookPreparedKey = ''; lookBooted = false; warmedPrograms.clear(); warmedShadows.clear()
   clearTimeout(dsPersist.timer); dsPersist = { ...dsPersist, key: '', timer: 0 }
-  WORLD.levelId = 0
+  WORLD.levelId = 0; WORLD.builtLV = null
   const g = { ...FAUST_LEVEL, ...CITY_SIZES[settings.city] && { size: CITY_SIZES[settings.city] }, ...gen }
   WORLD.levelGen = { seed: g.seed >>> 0, size: clamp(g.size | 0, 1, 32) }
   background.mark('level compile')
@@ -35238,6 +35239,7 @@ function* loadLevelSteps(id, gen) {
   GAME.level.loaded()
   background.mark('level world')
   yield* rebuildWorldSteps()
+  WORLD.builtLV = LV
   INSPECT_SINK?.mark('worldSeedReady')
   return WORLD.levelId
 }
@@ -58982,7 +58984,7 @@ function startJoin(code, again) {
   if (NET.phase !== 'menu' && !(again && NET.phase === 'ended')) return
   if (!world) return physicsThen(startJoin, code, again)
   background.cancel('world'); RENDER.worldPreparing = false; RENDER.landingReady = ''
-  if (WORLD.physicsLV !== LV) WORLD.levelGen = null
+  if (WORLD.physicsLV !== LV || WORLD.builtLV !== LV) WORLD.levelGen = null
   isHost = false; NET.phase = 'connecting'
   rigEnsure(RIG_BASES[0])
   scarsLater = false; if (!scarMesh) prepareScars()
@@ -59047,7 +59049,7 @@ function startJoin(code, again) {
 }
 
 const LEVEL_SWITCH_MS = 5000
-let levelSwitchAt = -Infinity, levelMissTold = false, guestLoading = null
+let levelSwitchAt = -Infinity, levelMissTold = false, guestLoading = null, guestLoadFails = 0
 function guestLoad(lv, gen) {
   background.cancel('world'); background.cancel('start-warm'); RENDER.worldPreparing = false; RENDER.landingReady = ''
   startingGame = true; document.body.classList.add('starting'); loadingText(TEXT.loading.build)
@@ -59060,11 +59062,13 @@ function guestLoad(lv, gen) {
     if (activeLook !== settings.look) requestLook(settings.look).catch(e => frameFailed('look preparation', e))
     startWarmRun()
   }, { priority: 3, valid: () => !isHost && NET.phase === 'playing' })
-  job.catch(e => frameFailed('guest level', e)).finally(() => {
+  let failed = false
+  job.catch(e => { failed = true; frameFailed('guest level', e) }).finally(() => {
     if (guestLoading !== job) return
     guestLoading = null; startingGame = false; if (!loadUI.timer) document.body.classList.remove('starting')
     try { sendHost(startWarm.active ? { k: 'ready', warm: true } : { k: 'ready' }) } catch (e) { reportError('net', 'readySend', e, 'warn') }
-    if (WORLD.levelGen?.seed !== gen?.seed || WORLD.levelId !== lv) { levelSwitchAt = -Infinity; WORLD.levelGen = null }
+    guestLoadFails = failed ? guestLoadFails + 1 : 0
+    if (WORLD.levelGen?.seed !== gen?.seed || WORLD.levelId !== lv || WORLD.builtLV !== LV) { levelSwitchAt = failed ? now() + Math.min(60000, 2500 * 2 ** guestLoadFails) : -Infinity; WORLD.levelGen = null }
   })
 }
 function hostLevel(lv, ls, lh) {
