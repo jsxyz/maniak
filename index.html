@@ -30867,7 +30867,7 @@ function startWarmRun() {
     startWarm.pend = 'first draws'
     yield* firstDrawSteps([scene, ...warmProbeRoots()])
   }, { gpu: true, priority: 3 }).catch(e => frameFailed('start warm', e))
-    .finally(() => { Object.assign(startWarm, { done: true, active: false, ms: Math.round(realNow() - startWarm.t0) }); if (loadUI.log.length < 300) loadUI.log.push([Math.round(realNow() - loadUI.t0), loadUI.mode, 'start-warm done', (startWarm.capped ? 'capped ' : 'ok ') + (startWarm.pend || '-') + ' rigs ' + startWarm.rigs, startWarm.ms]); if (!startWarm.capped) startWarm.pend = '' })
+    .finally(() => { Object.assign(startWarm, { done: true, active: false, ms: Math.round(realNow() - startWarm.t0) }); if (!isHost && !NET.serving && NET.phase === 'playing') try { sendHost({ k: 'ready' }) } catch (e) { reportError('net', 'readySend', e, 'warn') } if (loadUI.log.length < 300) loadUI.log.push([Math.round(realNow() - loadUI.t0), loadUI.mode, 'start-warm done', (startWarm.capped ? 'capped ' : 'ok ') + (startWarm.pend || '-') + ' rigs ' + startWarm.rigs, startWarm.ms]); if (!startWarm.capped) startWarm.pend = '' })
 }
 function startWarmOk(t) {
   if (startWarm.done) return true
@@ -58129,7 +58129,7 @@ function trackAt(tr, t) {
            y: lerp(q[F.y], p[F.y], k) + (p[F.vy] ? (p[F.vy] + 0.5 * GRAV * go) * go : 0),
            z: lerp(q[F.z], p[F.z], k) + (p[F.vz] || 0) * go }
 }
-const BLEND_MS = 60, BLEND_MAX = 4
+const BLEND_MS = 60, BLEND_MAX = 4, REJOIN_K = 1.25, REJOIN_MAX_MS = 300, REJOIN_DONE_M = 0.01
 const flatList = (x, stride, cap, int) => Array.isArray(x) && x.length % stride === 0 && x.length <= cap && x.every(int ? Number.isInteger : Number.isFinite) ? x : null
 const finiteFields = (r, F) => F.every(i => Number.isFinite(r[i]))
 function trackRow(p, t) {
@@ -58137,11 +58137,16 @@ function trackRow(p, t) {
   const F = GAME.schema.col
   if (!finiteFields(p, [F.x, F.y, F.z, F.yaw, F.vy, F.vx, F.vz])) return
   const tr = NET.tracks.get(p[F.id]), was = tr && NET.haveT && !(p[F.dead] > 0) ? trackAt(tr, NET.renderT) : null
+  const held = was && NET.renderT - tr[tr.length - 1].t > extrapMs()
   track(NET.tracks, p[F.id], ENTITY_MAX, t, p)
   if (!was) return
   const is = trackAt(tr, NET.renderT), dx = was.x - is.x, dy = was.y - is.y, dz = was.z - is.z
-  if (Math.hypot(dx, dy, dz) < BLEND_MAX) { tr.ox = (tr.ox || 0) + dx; tr.oy = (tr.oy || 0) + dy; tr.oz = (tr.oz || 0) + dz }
-  else tr.ox = tr.oy = tr.oz = 0
+  if (Math.hypot(dx, dy, dz) < BLEND_MAX) {
+    tr.ox = (tr.ox || 0) + dx; tr.oy = (tr.oy || 0) + dy; tr.oz = (tr.oz || 0) + dz
+    // A track held at the end of its extrapolation rejoins its path no faster than 1 / REJOIN_K of its own speed.
+    if (held) tr.ease = clamp(REJOIN_K * 1000 * Math.hypot(tr.ox, tr.oy, tr.oz) / Math.max(1, Math.hypot(p[F.vx], p[F.vz])), BLEND_MS, REJOIN_MAX_MS)
+  }
+  else tr.ox = tr.oy = tr.oz = tr.ease = 0
 }
 function track(into, id, cap, t, p) {
   let tr = into.get(id)
@@ -58946,7 +58951,14 @@ const HOST_MSGS = {
     const c = NET.conns.get(id)
     if (c && c.open) { try { c.send(JSON.stringify({ k: 'pong', t: d.t, s: d.s | 0 })) } catch (e) { reportError('net', 'pongSend', e, 'warn') } }
   } },
-  ready: { apply: id => { const g = SIM.players.get(id); if (g) g.joinT = 0; else if (NET.conns.get(id)) NET.conns.get(id).readyEarly = true; const c = NET.conns.get(id); if (!c || !SIM.players.has(id) || now() - (c.readyAt ?? -Infinity) < 1000) return; c.readyAt = now(); SIM.objSent.delete(id); SIM.trafficSeen.delete(id) } },
+  ready: { apply: (id, d) => {
+    const g = SIM.players.get(id), c = NET.conns.get(id), warm = d.warm === true
+    if (!warm) { if (g) g.joinT = 0; else if (c) c.readyEarly = true }
+    if (c && !warm && c.warmReady) { c.warmReady = false; return }
+    if (c && warm) c.warmReady = true
+    if (!c || !g || now() - (c.readyAt ?? -Infinity) < 1000) return
+    c.readyAt = now(); SIM.objSent.delete(id); SIM.trafficSeen.delete(id)
+  } },
   rtt: { apply: (id, d) => { const c = NET.conns.get(id); if (c) c.rtt = clamp(+d.ms || 0, 0, 2000) } },
   radio: { apply: (id, d) => { const o = SIM.objs.find(o => o.V && o.riders[0] === id)
     if (o && Number.isInteger(d.s) && d.s >= -1 && d.s < RADIO.length) o.radio = d.s } },
@@ -59055,7 +59067,7 @@ function startJoin(code, again) {
 const LEVEL_SWITCH_MS = 5000
 let levelSwitchAt = -Infinity, levelMissTold = false, guestLoading = null
 function guestLoad(lv, gen) {
-  background.cancel('world'); RENDER.worldPreparing = false; RENDER.landingReady = ''
+  background.cancel('world'); background.cancel('start-warm'); RENDER.worldPreparing = false; RENDER.landingReady = ''
   startingGame = true; document.body.classList.add('starting'); loadingText(TEXT.loading.build)
   const job = guestLoading = background.run('guest-level', function* () {
     yield* loadLevelSteps(lv, gen)
@@ -59064,11 +59076,12 @@ function guestLoad(lv, gen) {
     warmEffects()
     yield* compileStep()
     if (activeLook !== settings.look) requestLook(settings.look).catch(e => frameFailed('look preparation', e))
+    startWarmRun()
   }, { priority: 3, valid: () => !isHost && NET.phase === 'playing' })
   job.catch(e => frameFailed('guest level', e)).finally(() => {
     if (guestLoading !== job) return
     guestLoading = null; startingGame = false; if (!loadUI.timer) document.body.classList.remove('starting')
-    try { sendHost({ k: 'ready' }) } catch (e) { reportError('net', 'readySend', e, 'warn') }
+    try { sendHost(startWarm.active ? { k: 'ready', warm: true } : { k: 'ready' }) } catch (e) { reportError('net', 'readySend', e, 'warn') }
     if (WORLD.levelGen?.seed !== gen?.seed || WORLD.levelId !== lv) { levelSwitchAt = -Infinity; WORLD.levelGen = null }
   })
 }
@@ -59755,9 +59768,10 @@ function remoteAt(t) {
     const last = tr[tr.length - 1]
     if (newest - last.t > TRACK_GONE_MS) { NET.tracks.delete(id); continue }
     const s = trackAt(tr, t), q = s.q, p = s.p, k = s.k
-    const fade = Math.exp(-clamp(t - (tr.offT ?? t), 0, 1000) / BLEND_MS)
+    const fade = Math.exp(-clamp(t - (tr.offT ?? t), 0, 1000) / (tr.ease || BLEND_MS))
     tr.offT = t
     tr.ox = (tr.ox || 0) * fade; tr.oy = (tr.oy || 0) * fade; tr.oz = (tr.oz || 0) * fade
+    if (tr.ease && Math.hypot(tr.ox, tr.oy, tr.oz) < REJOIN_DONE_M) tr.ease = 0
     const dy = Math.atan2(Math.sin(p[F.yaw] - q[F.yaw]), Math.cos(p[F.yaw] - q[F.yaw])) || 0
     const pf = rowFace(p, F), qf = rowFace(q, F)
     out.push({ id, x: s.x + tr.ox, y: s.y + tr.oy, z: s.z + tr.oz, ox: tr.ox, oy: tr.oy, oz: tr.oz,
