@@ -90217,7 +90217,8 @@ function draw(dt, t) {
   followSun()
   background.sec('camera')
   const mapHide = mapHidesScene()
-  if (!mapHide) { weatherFrame(dt); background.sec('weather'); waterFrame(); underwaterFrame(dt); background.sec('water'); slFrameSafe(t, dt, obl) }
+  if (!mapHide) { weatherFrame(dt); background.sec('weather'); waterFrame(); underwaterFrame(dt); background.sec('water'); slFrameSafe(t, dt, obl); slHiddenDt = 0 }
+  else if ((slHiddenDt += dt) >= SL_HIDDEN_S) { slFrameSafe(t, Math.min(slHiddenDt, 0.5), obl); slHiddenDt = 0 }
   background.sec('street life')
   dsFrameSafe(t, dt)
   background.sec('destruction')
@@ -91356,6 +91357,40 @@ const MAP_WORDS = ['Aurora', 'Meridian', 'Zenith', 'Orchid', 'Cobalt', 'Lantern'
 const MAP_SUFFIX = { boulevard: ['Boulevard'], avenue: ['Avenue', 'Avenue', 'Parkway'], diag: ['Diagonal', 'Boulevard'], street: ['Street', 'Row', 'Way', 'Place', 'Walk'], plain: ['Street', 'Road', 'Way', 'Drive', 'Place'], lane: ['Lane', 'Mews', 'Close'] }
 const MAP_AREA = [['ESTATES', 'ACRES', 'HILLS'], ['PARK', 'HEIGHTS', 'GARDENS'], ['TOWN', 'VILLAGE', 'CROSS']]
 function mapHidesScene() { return !!UI && UI.mapOpen && !capJobs.length }
+const SL_HIDDEN_S = 0.1, HIDE_WARM = { frames: 12, passes: 0, meshes: 0, inst: 0 }
+let slHiddenDt = 0, hideWarmGeo = null
+function hideWarmStart() {
+  if (renderHeadless || !renderer || !rawRender || !scene || !GEO_WARM.on) return
+  background.run('hidden-warm', hideWarmSteps(), { gpu: true, priority: 1 }).catch(e => frameFailed('hidden warm', e))
+}
+function hideWarmShown(o) { for (let p = o; p; p = p.parent) if (!p.visible) return false; return true }
+function* hideWarmSteps() {
+  const had = new WeakMap()
+  for (const o of yield* sceneNodes(scene)) if (o.isMesh) had.set(o, o.geometry)
+  while (UI.mapOpen) {
+    for (let k = 0; k < HIDE_WARM.frames && UI.mapOpen; k++) yield 'frame'
+    if (!UI.mapOpen || !mapHidesScene() || graphics.state === 'lost') continue
+    const fresh = []
+    for (const o of yield* sceneNodes(scene)) if (o.isMesh && had.get(o) !== o.geometry && o.geometry?.attributes.position && hideWarmShown(o)) fresh.push(o)
+    HIDE_WARM.passes++
+    if (!fresh.length) continue
+    for (const o of fresh) had.set(o, o.geometry)
+    yield* uploadTextures(scene, fresh)
+    yield* geometryWarm(null, fresh.filter(o => !o.geometry.isInstancedBufferGeometry && !Object.values(o.geometry.morphAttributes || {}).some(m => m?.length)))
+    HIDE_WARM.meshes += fresh.length
+    for (const o of fresh) if (o.isInstancedMesh && o.count > 0 && o.parent) yield* hideWarmInstances(o)
+  }
+}
+function* hideWarmInstances(o) {
+  const a = o.instanceMatrix, c = o.instanceColor, bytes = a.array.byteLength + (c ? c.array.byteLength : 0)
+  for (let t = 0; t < 30 && !background.uploadSlot(bytes); t++) yield 'frame'
+  if (!o.parent || graphics.state === 'lost' || renderer.getContext().isContextLost()) return
+  geoWarmScene ||= new THREE.Scene(); geoWarmCam ||= new THREE.PerspectiveCamera(); geoWarmTarget ||= new THREE.WebGLRenderTarget(1, 1)
+  const p = new THREE.InstancedMesh(hideWarmGeo ||= new THREE.BufferGeometry(), geoWarmHide ||= new THREE.MeshBasicMaterial({ visible: false }), 0)
+  p.instanceMatrix = a; p.instanceColor = c; p.count = o.count; p.frustumCulled = false; p.boundingSphere = new THREE.Sphere()
+  geoWarmDraw(p); HIDE_WARM.inst++
+  if (bytes >= 262144) yield 'frame'; else yield
+}
 let mapSize = { W: 0, H: 0, dpr: 1 }
 let mapMe = null
 const mapPtr = new Map(), mapLayers = [], mapPlaces = new Map()
@@ -92775,6 +92810,7 @@ function openMap() {
   UI.mapShown = ''
   mapFrameTimed(performance.now())
   if (!UI.mapLooping) { UI.mapLooping = true; requestAnimationFrame(mapLoop) }
+  hideWarmStart()
 }
 function closeMap(relock) {
   if (!UI.mapOpen) return
