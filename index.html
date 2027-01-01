@@ -59431,12 +59431,21 @@ function viewLeadPick() {
   }
   return top[0]
 }
-let viewDrawAt = 0
+let viewDrawAt = 0, viewHeard = 0, viewHeardAt = 0, viewHeld = false, viewClockHeard = 0, viewDeclined = false
+function viewDeaf() {
+  const at = realNow()
+  const deaf = !viewHeld && simView() && NET.phase === 'playing' && !startingGame && viewHeardAt > 0 && NET.snapLastT > 0 && NET.snapLastT >= viewHeard && NET.snapLastT - viewHeard < at - viewHeardAt - FRAME_STARVED_MS
+  viewHeard = NET.snapLastT; viewHeardAt = at; viewHeld = deaf
+  return deaf
+}
 function viewClock(r, t) {
   // The Worker steps on its own thread in real time, so the drawn clock follows the real time between drawn frames: a long frame, or sim steps run between draws, must not leave it behind.
   const step = viewDrawAt && t > viewDrawAt ? t - viewDrawAt : lastGapMs
   viewDrawAt = t
   if (!NET.buf.length || !NET.snapLastT) return r + step
+  const deaf = NET.snapLastT >= viewClockHeard && NET.snapLastT - viewClockHeard < step - FRAME_STARVED_MS
+  viewClockHeard = NET.snapLastT
+  if (deaf) return r + step
   NET.viewLeads.push(t, t - NET.snapLastT)
   while (NET.viewLeads[0] < t - 2000) NET.viewLeads.splice(0, 2)
   viewQuiet(t)
@@ -95019,20 +95028,22 @@ class Arena extends ENABLE3D.Scene3D {
 
   update() {
     peerTick()
+    viewDeclined = false
     if (idleSkipped = idleSkip()) { idlePrep(); return }
     if (stats) stats.begin()
+    if (idleSkipped = viewDeclined = viewDeaf()) { frameJsAt = realNow(); idlePrep(); return }
     frameBody()
   }
 
   postRender() {
-    if (idleSkipped) return
+    if (idleSkipped && !viewDeclined) return
     pageLife.frames++
     const drawMs = RENDER.drawT0 ? now() - RENDER.drawT0 : 0
-    try { const r = renderer.info.render; infoLog.push([pageLife.frames, r.calls, r.triangles, renderer.info.programs?.length || 0]); if (infoLog.length > 400) infoLog.shift() } catch (e) { reportError('render', 'infoLog', e, 'warn') }
+    try { const r = renderer.info.render; infoLog.push([pageLife.frames, viewDeclined ? 0 : r.calls, viewDeclined ? 0 : r.triangles, renderer.info.programs?.length || 0]); if (infoLog.length > 400) infoLog.shift() } catch (e) { reportError('render', 'infoLog', e, 'warn') }
     try { background.frameEnd(pageLife.frames, drawMs, NET.phase + (startingGame ? ' start' : ''), gpuQueueTick(pageLife.frames)); gpuTimerPoll() } catch (e) { reportError('render', 'frameEnd', e) }
     if (INSPECT_SINK) {
       if (NET.phase === 'playing' && !startingGame) INSPECT_SINK.mark('firstFrame')
-      const ri = renderer?.info, rr = ri?.render, rm = ri?.memory, fr = background.lastFrame, gl = background.gpuLast
+      const ri = renderer?.info, rr = viewDeclined ? null : ri?.render, rm = ri?.memory, fr = background.lastFrame, gl = background.gpuLast
       const me = VIEW.self(), dtMs = fr ? fr.ms : 0, ratio = renderer?.getPixelRatio?.() || 1
       const flags = (NET.phase === 'playing' && !startingGame ? 1 : 0) | (NET.simWorker ? 2 : 0) | (lookPending ? 4 : 0) | (background.hasStream ? 8 : 0) | (UI.mapOpen ? 16 : 0) | (dtMs > 33.4 ? 32 : 0) | (idleOn && fpsCap > 0 ? 64 : 0)
       INSPECT_SINK.setState(
