@@ -42078,7 +42078,7 @@ function* warmSceneSteps(name, roots = null) {
 }
 const FIRST_DRAW = { layer: 31, frameMs: 3 }
 const firstDrawn = Object.assign(new Set(), { tags: new Map() })
-function* lookFirstDrawSteps(name, roots = null, wait = true) {
+function* lookFirstDrawSteps(name, roots = null, wait = true, budget = 0) {
   const R = realState, target = name === 'realistic' ? R?.t?.hdr || null : name === 'ink' ? inkPost?.target || null : null
   if (renderHeadless || !renderer || !camera || !rawRender || !scene || softGL() || name !== 'plain' && !target) return
   const passes = [[target, false]]
@@ -42105,11 +42105,12 @@ function* lookFirstDrawSteps(name, roots = null, wait = true) {
   let t0 = realNow()
   if (wait && !loadRush()) yield* waitAndReflectPrograms(60)
   t0 = realNow()
+  let batchAt = 0
   for (const [o, key, host] of list) {
     if (!o.visible || !o.material) continue
     while (graphics.state === 'lost' || gl.isContextLost()) yield 'frame'
     const paceDraw = !loadRush() || background.yielding
-    if (paceDraw) for (let k = 0; k < 30 && !background.gate.open; k++) yield 'frame'
+    if (paceDraw && !batchAt) for (let k = 0; k < 30 && !background.gate.open; k++) yield 'frame'
     if (!o.visible || !o.material) continue
     let top = o; while (top.parent) top = top.parent
     if (host ? top !== scene && top !== host || !host.visible : top !== scene) continue
@@ -42145,8 +42146,11 @@ function* lookFirstDrawSteps(name, roots = null, wait = true) {
       }
     } finally { if (attach) attach.removeFromParent() }
     if (gateHits === gh0) firstDrawn.add(tag + key)
-    if (drew && paceDraw) { yield 'frame'; t0 = realNow() }
-    else if (realNow() - t0 > 8) { yield; t0 = realNow() }
+    if (drew && paceDraw) {
+      batchAt ||= realNow()
+      if (!budget || realNow() - batchAt >= budget) { yield 'frame'; batchAt = 0; t0 = realNow() }
+    }
+    else if (realNow() - t0 > 8) { yield; t0 = realNow(); batchAt = 0 }
   }
 }
 const firstDrawLook = () => activeLook || lookPending?.name || settings.look || 'plain'
@@ -42363,7 +42367,7 @@ function* bootLookSteps(name) {
   yield* waitAndReflectPrograms(240)
   if (name === 'ink' && inkPost) yield* inkPostDrawOnce()
   else if (name === 'realistic' && realState?.t) yield* realPostDrawOnce()
-  yield* lookFirstDrawSteps(name, [scene, ...warmProbeRoots()])
+  yield* lookFirstDrawSteps(name, [scene, ...warmProbeRoots()], true, BOOT_DRAW_MS)
   yield* pointsFirstDrawSteps(name)
   const previous = activeLook
   activeLook = name; inkUniforms.inkEnabled.value = name === 'ink'
@@ -42989,7 +42993,8 @@ void realShop(vec3 N, vec3 T, float u, float hw, float lod, inout RealSurf s, in
   if (wu > 0.0 && wu < 1.0 && y > 4.4 && y < 5.65) {
     if (seed.x > 0.34) {
       vec3 neon = seed.y < 0.42 ? vec3(1.0, 0.10, 0.24) : seed.y < 0.78 ? vec3(0.10, 0.76, 1.0) : vec3(1.0, 0.50, 0.08);
-      vec2 q = vec2((wu - 0.5) * bw * 0.86, y - 5.02), hb = vec2(bw * 0.3, 0.28);
+      bool under = dsDist(g) < 2;
+      vec2 q = vec2((wu - 0.5) * bw * 0.86, y - (under ? 4.69 : 5.02)), hb = vec2(bw * 0.3, under ? 0.22 : 0.28);
       vec2 dq = abs(q) - hb + 0.1;
       float frame = abs(length(max(dq, 0.0)) + min(max(dq.x, dq.y), 0.0) - 0.1), motif;
       float pick = fract(seed.z * 7.3);
@@ -45172,7 +45177,8 @@ void main() {
   vec3 p = realView(vUv, d), n = realNormalAt(vUv, p);
   if (dot(n, uUp) > 0.97) n = uUp;
   vec3 v = normalize(p), r = reflect(v, n);
-  float dt0 = 0.25 + 0.015 * -p.z, dt = dt0, t = dt0 * realIGN(gl_FragCoord.xy), prev = t, th = 0.0;
+  // Each pixel gets its own step lattice, so thin lights and the end of the march don't line up along screen rows.
+  float jit = realIGN(gl_FragCoord.xy), dt0 = (0.25 + 0.015 * -p.z) * (0.7 + 0.6 * jit), dt = dt0, t = dt0 * jit, prev = t, th = 0.0;
   float gr = uSteps < 20 ? 1.2 : 1.16, reach = t + dt0 * (pow(gr, float(uSteps)) - 1.0) / (gr - 1.0);
   vec2 hit = vec2(-1.0); bool front = true;
   for (int i = 0; i < 64; i++) {
@@ -45196,24 +45202,36 @@ void main() {
   vec3 col = vec3(0.0); float w = 0.0;
   if (hit.x >= 0.0) {
     col = realSafe(texture2D(tColor, hit).rgb); vec2 e = smoothstep(0.0, 0.3, hit) * smoothstep(1.0, 0.7, hit);
-    w = e.x * e.y * (1.0 - smoothstep(0.35, 0.85, length(hit - vUv))) * smoothstep(0.35, -0.1, r.z) * smoothstep(1.5, 4.0, -realView(hit, realD(hit)).z)
-      * (1.0 - smoothstep(0.75, 1.0, th / reach));
+    w = e.x * e.y * (1.0 - smoothstep(0.35, 0.85, length(hit - vUv))) * smoothstep(0.35, -0.1, r.z) * smoothstep(1.5, 4.0, -realView(hit, realD(hit)).z);
   }
   else if (r.y > -0.2) {
     vec4 c = uProj * vec4(r, 0.0); vec2 u = c.xy / c.w * 0.5 + 0.5;
-    if (c.w > 0.0 && u.x > 0.0 && u.x < 1.0 && u.y > 0.0 && u.y < 1.0 && realD(u) >= 1.0) { col = realSafe(texture2D(tColor, u).rgb); vec2 e = smoothstep(0.0, 0.25, u) * smoothstep(1.0, 0.75, u); w = e.x * e.y * 0.22 * smoothstep(-0.05, 0.25, r.y); }
+    if (c.w > 0.0 && u.x > 0.0 && u.x < 1.0 && u.y > 0.0 && u.y < 1.0) {
+      float du = realD(u);
+      if (du >= 1.0) { col = realSafe(texture2D(tColor, u).rgb); vec2 e = smoothstep(0.0, 0.25, u) * smoothstep(1.0, 0.75, u); w = e.x * e.y * 0.22 * smoothstep(-0.05, 0.25, r.y); }
+      else {
+        // Past the march's reach, far buildings are read where the ray would meet them, so reflections don't end at a screen row.
+        float fz = length(realView(u, du)); vec3 qf = p + r * fz; vec2 uf = realProj(qf);
+        float dfz = qf.z < -0.05 && uf.x > 0.0 && uf.x < 1.0 && uf.y > 0.0 && uf.y < 1.0 ? realD(uf) : 0.0;
+        if (dfz >= 1.0 || (dfz > 0.0 && length(realView(uf, dfz)) > 0.6 * fz)) {
+          vec2 e = smoothstep(0.0, 0.3, uf) * smoothstep(1.0, 0.7, uf); col = realSafe(texture2D(tColor, uf).rgb); th = max(fz - length(p), 0.0);
+          w = e.x * e.y * (1.0 - smoothstep(0.35, 0.85, length(uf - vUv))) * smoothstep(0.35, -0.1, r.z) * smoothstep(0.6, 0.9, fz / reach);
+        }
+      }
+    }
   }
-  gl_FragColor = vec4(min(col, vec3(60.0)) * w, w);
+  // Alpha carries the blur spread: long reflections on rougher ground get a wider glossy blur.
+  gl_FragColor = vec4(min(col, vec3(60.0)) * w, clamp(0.5 * th * (1.0 - refl) / max(-p.z, 1.0) + 0.8 * smoothstep(0.5, 0.85, 1.0 - refl), 0.0, 1.0));
 }`,
   glossy: `uniform sampler2D tSrc, tColor; uniform vec2 uStep0, uStep;
 void main() {
   float r0 = 1.0 - texture2D(tColor, vUv).a, z0 = -realView(vUv, realD(vUv)).z, tol = 0.04 * z0 + 0.2;
   vec2 gz = vec2(dFdx(z0), dFdy(z0)) / max(abs(vec2(dFdx(vUv.x), dFdy(vUv.y))), vec2(1e-6));
   if (r0 < 0.03) { gl_FragColor = vec4(0.0); return; }
-  vec2 st = mix(uStep0, uStep, smoothstep(0.12, 0.78, 1.0 - r0));
+  float sp = texture2D(tSrc, vUv).a; vec2 st = mix(uStep0, uStep, smoothstep(0.12, 0.78, 1.0 - r0)) * (1.0 + 3.0 * sp);
   vec4 s = vec4(0.0); float w = 0.0;
   for (int i = -3; i <= 3; i++) {
-    vec2 uv = vUv + st * float(i);
+    vec2 uv = vUv + st * (float(i) + (realIGN(gl_FragCoord.xy) - 0.5) * sp);
     float z = -realView(uv, realD(uv)).z, r = 1.0 - texture2D(tColor, uv).a;
     float wi = exp(-0.18 * float(i * i)) * smoothstep(0.02, 0.10, r) * mix(1.0, 0.01, smoothstep(0.6, 1.4, abs(z - z0 - dot(gz, st * float(i))) / tol));
     s += texture2D(tSrc, uv) * wi; w += wi;
@@ -45278,6 +45296,8 @@ void main() {
     ssrC /= (1.0 + 0.24 * max(ssrC.r, max(ssrC.g, ssrC.b)));
     float ssrChr = max(ssrC.r, max(ssrC.g, ssrC.b)) - min(ssrC.r, min(ssrC.g, ssrC.b));
     float ssrL = max(dot(ssrC, vec3(0.2126, 0.7152, 0.0722)), ssrChr * 1.65);
+    // A reflection spread by the glossy blur is judged at the brightness it had before it was spread.
+    ssrL *= 1.0 + 2.0 * texture2D(tSSR, vUv).a;
     float ssrKeep = mix(smoothstep(0.03, 0.24, ssrL), 1.0, smoothstep(0.40, 0.75, refl));
     ssrKeep *= mix(smoothstep(0.11, 0.42, ssrL), 1.0, smoothstep(0.76, 0.93, refl));
     col += ssrC * refl * F * ssrKeep * uSSR;
@@ -45683,7 +45703,7 @@ function releasePage() {
   if (renderer) { renderer.dispose(); renderer.forceContextLoss() }
 }
 const COMPILE_WAIT_MS = 30000, COMPILE_PROBE_MS = 8000, compileSignal = { epoch: -1, seen: false, broken: false, cuts: 0 }
-const PROGRAM_WAIT = { wait: true }, PROGRAM_WAIT_MS = 1500, PROGRAM_WAIT_MAX_MS = 30000, PROGRAM_WAIT_OWN_MS = 3000, QUIET_FRAME_MS = 40, QUIET_CAP_MS = 250
+const PROGRAM_WAIT = { wait: true }, PROGRAM_WAIT_MS = 1500, PROGRAM_WAIT_MAX_MS = 30000, PROGRAM_WAIT_OWN_MS = 3000, QUIET_FRAME_MS = 40, QUIET_CAP_MS = 250, BOOT_DRAW_MS = 8
 const gateMine = o => { const a = avatars.get(NET.myId)?.mesh; if (!a || !o) return false; for (let p = o; p; p = p.parent) if (p === a) return true; return false }
 let programGate = false, gateHits = 0, gateMat = null, gateObj = null, gateLive = 0, gateOff = 0
 const gateList = [], gateSeen = new WeakMap()
@@ -45696,6 +45716,7 @@ const gateOk = (m, o) => {
 const gateName = (m, o) => [(Array.isArray(m) ? m[0] : m)?.type, (Array.isArray(m) ? m[0] : m)?.name, o?.type, o?.name, o?.parent?.name, o?.isInstancedMesh ? 'inst' : '', o?.isSkinnedMesh ? 'skin' : ''].join(':')
 function* quietFrames() {
   if (renderHeadless || document.hidden) return
+  if (!lookBooted) { const f = background.frames(8).map(r => r.ms).sort((a, b) => a - b); if (f.length >= 4 && f[f.length >> 1] >= QUIET_FRAME_MS) { yield 'frame'; return } }
   yield new Promise(resolve => {
     const cap = realNow() + QUIET_CAP_MS
     let good = 0, prev = 0
