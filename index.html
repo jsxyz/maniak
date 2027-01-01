@@ -3684,8 +3684,8 @@ function rigSnap(a, R) {
 function rigLunge(a, t) {
   const r = a.reach
   reachSeen(r, t)
-  if (!r || r.still || !a.mesh.visible || t < r.at || t > r.until + REACH.release || !r.to.mesh) return null
-  const w = clamp(REACH.lead + (t - r.at) / REACH.ramp, 0, 1) * clamp(1 - (t - r.until) / REACH.release, 0, 1)
+  if (!r || r.still || !a.mesh.visible || t < r.at || t > r.until + LUNGE.out || !r.to.mesh) return null
+  const w = Math.min(clamp((t - r.at) / LUNGE.in, 0, 1), clamp(1 - (t - r.until) / LUNGE.out, 0, 1))
   const dx = r.to.mesh.position.x - a.mesh.position.x, dz = r.to.mesh.position.z - a.mesh.position.z, d = Math.hypot(dx, dz) || 1
   const k = clamp(d - LUNGE.stop * (a.rig?.M.boxGuard ? (a.spec.h + a.spec.r) / 0.9 : 1), 0, LUNGE.max) * w / d
   return { x: dx * k, z: dz * k }
@@ -3732,6 +3732,7 @@ function rigPose(R, clip, time, w, mask) {
   }
 }
 const rigStrike = (M, name) => !!M.strikes?.test(name) || !!M.strikesLow && Object.values(M.strikesLow).includes(name)
+const RIG_STAND_WIND = { wind: ['haymaker', 0, 0.42, 0.56, 0.12], strike: ['haymaker', 0.56, 1] }
 const rigStrikeClip = (M, a, name) => a.strikeLow && M.strikesLow?.[name] && rigClip(M, M.strikesLow[name]) || rigClip(M, name)
 const RIG_WIND_FADE_MS = 150
 const rigWindOn = (o, t, c, ct0) => !!(o?.wind && o.clip === c && Math.abs(overCt(o, t) - ct0) < 0.03)
@@ -4159,12 +4160,12 @@ function rigAnimate(a, want, dt, t) {
     const clip = rigStrikeClip(M, a, HAY.clip); if (clip) R.over = { clip, t0: 0, at: a.chargeAt, speed: HAY.rate, from: rigFrom(M, R.over, t) }
   }
   if (wind?.wind && a.chargeAt !== R.windSeen && t - a.chargeAt < 1000) {
-    R.windSeen = a.chargeAt
-    const [n, w0, w1, w2, go, mid = []] = M.boxGuard && wind.wind[0] === 'guard' ? BOX_WIND : wind.wind, clip = rigClip(M, n), s = wind.windS ?? wind.windup, A = s - TICK - go
+    const [n, w0, w1, w2, go, mid = []] = M.boxGuard && wind.wind[0] === 'guard' ? BOX_WIND : rigClip(M, wind.wind[0]) ? wind.wind : RIG_STAND_WIND.wind, clip = rigClip(M, n), s = wind.windS ?? wind.windup, A = Math.max(TICK, s - TICK - go)
+    if (clip) R.windSeen = a.chargeAt
     if (clip) R.over = { clip, wind: true, t0: w0, at: a.chargeAt, speed: (w1 - w0) / s, stop: a.rigBot && rigContact(wind) !== undefined ? clip.duration : w2 ?? w1, until: a.chargeAt + s * 1000 + (wind.windHold ?? 0.7) * 1000 + RIG_WIND_FADE_MS, from: rigFrom(M, R.over, t),
       knots: w2 === undefined ? null : M.boxGuard && wind.wind[0] === 'guard' || !(a.rigBot) ? [[0, w0], [A, w1], ...mid.map(([u, c]) => [A + u * go, c]), [s - TICK, w2]] : rigWindKnots(wind, clip.duration, s, A, go) }
   }
-  const G = GUNS[a.shotGun], list = G && (G.strike && rigClip(M, G.strike[0]) ? [G.strike] : M.punches[G.punch] || G.melee && M.punches.melee)
+  const G = GUNS[a.shotGun], list = G && (G.strike && rigClip(M, G.strike[0]) ? [G.strike] : G.wind && !(M.punches[G.punch] || M.punches.melee || []).some(p => rigStrikeClip(M, a, p[0])) ? [RIG_STAND_WIND.strike] : M.punches[G.punch] || G.melee && M.punches.melee)
   if (list && a.shotAt !== undefined && a.shotAt !== R.shotSeen && t - a.shotAt < 400) {
     R.shotSeen = a.shotAt
     if (t - (R.comboAt ?? -Infinity) > 900) R.combo = -1
@@ -46245,15 +46246,23 @@ function clearPrepared(keepRoster = false) {
     a.mixer?.stopAllAction(); freeMaterials(a.mesh); prepReady.delete(key)
   }
 }
-function rebuildAvatars() {
-  clearPrepared()
+let rebuildLate = false
+const REBUILD_HOLD_MS = 2000
+const rebuildBusy = (a, T) => { const R = a.rig, o = R?.over, d = R?.drawT, t = T ?? d
+  return !!o?.clip && !o.hit && d !== undefined && t - d < 1000 && (o.wind ? t < o.until : t - o.at < Math.min(1500, (o.clip.duration - (o.t0 || 0)) / (o.speed || 1) * 1000)) }
+function rebuildAvatars(retry = false, T) {
+  if (!retry) clearPrepared()
+  rebuildLate = false
   for (const id of [...avatars.keys()]) {
     const old = avatars.get(id), M = modelFor(id, old.cid)
     if (old.src === M && old.model === (M.kind === 'built' || !!M.proto)) continue
+    if (rebuildBusy(old, T) && (T ?? old.rig.drawT) - (old.swapHeld ??= T ?? old.rig.drawT) < REBUILD_HOLD_MS) { rebuildLate = true; continue }
     const { cid, cap, mesh } = old, parent = mesh.parent
     mesh.removeFromParent()
     dropAvatar(id)
-    const next = avatarFor(id, cid, cap)
+    const next = avatarFor(id, cid, cap), b = avatars.get(id)
+    if (b && b !== old) for (const k of AVATAR_CUES) if (old[k] !== undefined && b[k] === undefined) b[k] = old[k]
+    if (old.rig && b?.rig && b !== old && !rebuildBusy(old, T ?? now())) { b.rig.shotSeen = old.rig.shotSeen; b.rig.windSeen = old.rig.windSeen }
     if (parent) parent.add(next)
     else next.removeFromParent()
   }
@@ -46315,9 +46324,11 @@ function* bodySteps(M, id, cid, key, C) {
 
 function avatarFor(id, cid, cap, body) {
   const a = avatars.get(id) || (botCorpseDue.size ? botCorpseHand(id, cid) : undefined)
-  if (a && a.cid === cid) { const M = modelFor(id, cid); if (a.src === M && a.model === (M.kind === 'built' || !!M.proto)) { updateCap(a, cap, id); return a.mesh } }
+  if (a && a.cid === cid) { const M = modelFor(id, cid); if (a.src === M && a.model === (M.kind === 'built' || !!M.proto)) { updateCap(a, cap, id); return a.mesh }
+    if (a.rig && a.src && a.src !== M && Object.getPrototypeOf(a.src) === MODELS[GAME.participant(id, cid).model || 'man'] && rebuildBusy(a, now()) && now() - (a.swapHeld ??= now()) < REBUILD_HOLD_MS) { updateCap(a, cap, id); rebuildLate = true; return a.mesh } }
   const was = avatars.get(id), mesh = drain(avatarSteps(id, cid, cap, body)), b = avatars.get(id)
   if (was && b && b !== was && was.cid === cid) for (const k of AVATAR_CUES) if (was[k] !== undefined && b[k] === undefined) b[k] = was[k]
+  if (was?.rig && b?.rig && b !== was && was.cid === cid && !rebuildBusy(was, now())) { b.rig.shotSeen = was.rig.shotSeen; b.rig.windSeen = was.rig.windSeen }
   return mesh
 }
 const AVATAR_CUES = ['chargeAt', 'chargeGun', 'strikeLow', 'strikePitch', 'fightAt', 'shotAt', 'shotGun', 'strikeStage', 'strikeStep', 'strikeAt3', 'assistYaw', 'assistAt']
@@ -47311,7 +47322,7 @@ function restoreReachPose(R) {
   R.reachSave = null
 }
 const REACH = { chest: 0.4, depth: 1.0, lead: 0.6, ramp: 60, release: 100, slack: 1.8 }
-const LUNGE = { stop: 0.9, max: 0.65, ease: 80, bound: 0.5, hold: 0.65, pull: 0.2, lag: 0.3 }
+const LUNGE = { stop: 0.9, max: 0.65, ease: 80, bound: 0.5, hold: 0.65, pull: 0.2, lag: 0.3, in: 150, out: 150 }
 function holdTouch(a, t) {
   if (!(a.holdN > 0) || !(t >= (a.holdFrom ?? Infinity))) return
   a.holdN--
@@ -90105,6 +90116,7 @@ function draw(dt, t) {
   swimFx(NET.myId, me.water | 0, me, dt); carFx(dt)
   } catch (e) { drawFault('maniak', e) }
 
+  if (rebuildLate) drawSafe('rebuild', () => rebuildAvatars(true, t))
   background.sec('players')
   lensPredict(meD, input.yaw)
   cullFrom(camera)
