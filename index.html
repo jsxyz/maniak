@@ -31091,7 +31091,7 @@ function startWarmRun() {
     startWarm.pend = 'first draws'
     yield* firstDrawSteps([scene, ...warmProbeRoots()])
   }, { gpu: true, priority: 3 }).catch(e => frameFailed('start warm', e))
-    .finally(() => { Object.assign(startWarm, { done: true, active: false, ms: Math.round(realNow() - startWarm.t0) }); if (!isHost && !NET.serving && NET.phase === 'playing') try { sendHost({ k: 'ready' }) } catch (e) { reportError('net', 'readySend', e, 'warn') } if (loadUI.log.length < 300) loadUI.log.push([Math.round(realNow() - loadUI.t0), loadUI.mode, 'start-warm done', (startWarm.capped ? 'capped ' : 'ok ') + (startWarm.pend || '-') + ' rigs ' + startWarm.rigs, startWarm.ms]); if (!startWarm.capped) startWarm.pend = '' })
+    .finally(() => { Object.assign(startWarm, { done: true, active: false, ms: Math.round(realNow() - startWarm.t0) }); if (!isHost && !NET.serving && !guestLoading && NET.phase === 'playing') try { sendHost({ k: 'ready' }) } catch (e) { reportError('net', 'readySend', e, 'warn') } if (loadUI.log.length < 300) loadUI.log.push([Math.round(realNow() - loadUI.t0), loadUI.mode, 'start-warm done', (startWarm.capped ? 'capped ' : 'ok ') + (startWarm.pend || '-') + ' rigs ' + startWarm.rigs, startWarm.ms]); if (!startWarm.capped) startWarm.pend = '' })
 }
 function startWarmOk(t) {
   if (startWarm.done) return true
@@ -37089,8 +37089,8 @@ function trafficDetach(o, eject = true) {
   if (a.lock && trafficState?.locks.get(a.lock) === o.id) trafficState.locks.delete(a.lock)
   if (a.lockHeld && trafficState?.locks.get(a.lockHeld.key) === o.id) trafficState.locks.delete(a.lockHeld.key)
   if (eject && a.driver && o.V) {
-    const p = seatAt(o, o.V.exit[0]), fw = rotq(o.q, [1, 0, 0]), event = [r2(trafficClock()), r2(p[0]), r2(p[2]), r2(-fw[0]), r2(-fw[2])]
-    o.trafficExit = GAME.streetLife?.driverExit ? null : event; trafficState.stats.carjacks++
+    const p = seatAt(o, o.V.exit[0]), fw = rotq(o.q, [1, 0, 0])
+    trafficState.stats.carjacks++
     GAME.streetLife?.driverExit?.({ vehicleId: o.id, x: p[0], y: p[1], z: p[2], dx: -fw[0], dz: -fw[2], hit: o.exitHit || undefined })
   }
   o.traffic = null
@@ -38104,7 +38104,6 @@ function trafficTick(dt, all) {
       for (const sent of SIM.objSent.values()) sent.delete(o.id)
       retMs += performance.now() - q0
     }
-    if (o.trafficExit && clock - o.trafficExit[0] > 8) o.trafficExit = null
   }
   const tl1 = performance.now()
   trafficGrid = null
@@ -38167,9 +38166,9 @@ function trafficTick(dt, all) {
   trafficPart.rays = 0; trafficPart.round = 0; trafficPart.scan = 0; trafficPart.sl = 0; T.kinN = kinN
 }
 const trafficCars = () => trafficState ? [...trafficState.cars.values(), ...trafficState.hw?.cars?.values() || []] : []
-const trafficRow = o => [o.id, o.traffic?.driver ? 1 : 0, ...o.trafficExit || []]
+const trafficRow = o => [o.id, o.traffic?.driver ? 1 : 0]
 function trafficTake(rows) {
-  if (rows === undefined || !Array.isArray(rows) || rows.length > OBJ_MAX || !rows.every(r => Array.isArray(r) && (r.length === 2 || r.length === 7) && r.every(Number.isFinite) && Number.isInteger(r[0]) && r[0] >= 0 && r[0] < OBJ_MAX && (r[1] === 0 || r[1] === 1) && (r.length === 2 || r[2] >= 0 && Math.abs(r[3]) <= ARENA + 16 && Math.abs(r[4]) <= ARENA + 16 && Math.hypot(r[5],r[6]) <= 1.1)) || new Set(rows.map(r=>r[0])).size !== rows.length) return
+  if (rows === undefined || !Array.isArray(rows) || rows.length > OBJ_MAX || !rows.every(r => Array.isArray(r) && r.length === 2 && Number.isInteger(r[0]) && r[0] >= 0 && r[0] < OBJ_MAX && (r[1] === 0 || r[1] === 1)) || new Set(rows.map(r=>r[0])).size !== rows.length) return
   const ids = new Set(rows.map(r => r[0]))
   for (const id of trafficRemote.keys()) if (!ids.has(id)) {
     if (NET.objHeld.has(id) || [0, 1, 2, 3, 4, 5, 6, 7].some(k => NET.objSeats.has(id * 8 + k))) continue
@@ -38228,20 +38227,12 @@ function trafficSeatFit(v, K, o) {
   seatPose(v.fit.a, v.fit.R)
 }
 const trafficSeatAtOut = [0, 0, 0]
-function trafficDrawOne(id, hasDriver, ex, byId, list, t, M) {
+function trafficDrawOne(id, hasDriver, byId, list, M) {
   trafficKnown.add(id)
-  const o = byId ? byId.get(id) : list.find(v => v.id === id); if (!o) return
-  const age = ex ? Math.max(0, t - ex[0]) : -1, exiting = age >= 0 && age < 8
-  if (!hasDriver && !exiting) return
-  let x, y, z, yaw, V = null
-  if (exiting) {
-    const d = Math.min(7, age * 2.5), ray = staticRay(ex[1], 0.8, ex[2], ex[3], 0, ex[4], d + 0.5), step = Math.max(0, Math.min(d, ray - 0.5))
-    x = ex[1] + ex[3] * step; y = M.height / 2; z = ex[2] + ex[4] * step; yaw = Math.atan2(-ex[3], -ex[4])
-  } else {
-    V = vehicleOf(OBJECTS[o.k]); if (!V) return
-    trafficSeatObj.x = o.x; trafficSeatObj.y = o.y; trafficSeatObj.z = o.z; trafficSeatObj.q = o.q; trafficSeatObj.at0 = hullAt(OBJECTS[o.k])
-    const st = V.seats[0], a0 = trafficSeatObj.at0, p = rotqTo(trafficSeatAtOut, o.q, st[0] - a0[0], st[1] - a0[1] + 0.1032, st[2] - a0[2]); x = p[0] + o.x; y = p[1] + o.y; z = p[2] + o.z
-  }
+  const o = byId ? byId.get(id) : list.find(v => v.id === id); if (!o || !hasDriver) return
+  const V = vehicleOf(OBJECTS[o.k]); if (!V) return
+  trafficSeatObj.x = o.x; trafficSeatObj.y = o.y; trafficSeatObj.z = o.z; trafficSeatObj.q = o.q; trafficSeatObj.at0 = hullAt(OBJECTS[o.k])
+  const st = V.seats[0], a0 = trafficSeatObj.at0, p = rotqTo(trafficSeatAtOut, o.q, st[0] - a0[0], st[1] - a0[1] + 0.1032, st[2] - a0[2]), x = p[0] + o.x, y = p[1] + o.y, z = p[2] + o.z
   const dx = x - camera.position.x, dy = y - camera.position.y, dz = z - camera.position.z
   if (dx * dx + dy * dy + dz * dz > 65 * 65) return
   let v = trafficViews.get(id)
@@ -38252,8 +38243,7 @@ function trafficDrawOne(id, hasDriver, ex, byId, list, t, M) {
     v={root,inst,boneRoots,mixer:new THREE.AnimationMixer(inst),clip:'',seatedName:'',frozen:false,lx:NaN,ly:NaN,lz:NaN,qx:NaN,qy:NaN,qz:NaN,qw:NaN,restY:inst.position.y,pelvis:inst.getObjectByName('pelvis'),hip:new THREE.Vector3()}; trafficViews.set(id,v)
   }
   if (v.root.parent !== objGroup) { objGroup.add(v.root); rigTexGate(v.inst) }
-  const clip = exiting ? 'run' : 'drive'
-  if (!exiting && v.clip === 'drive' && v.seatedName === V.name) {
+  if (v.clip === 'drive' && v.seatedName === V.name) {
     const q = o.q
     if (x !== v.lx || y !== v.ly || z !== v.lz || q[0] !== v.qx || q[1] !== v.qy || q[2] !== v.qz || q[3] !== v.qw) {
       v.lx = x; v.ly = y; v.lz = z; v.qx = q[0]; v.qy = q[1]; v.qz = q[2]; v.qw = q[3]
@@ -38261,34 +38251,34 @@ function trafficDrawOne(id, hasDriver, ex, byId, list, t, M) {
     }
   } else {
     if (v.frozen) { v.inst.traverse(n => { n.matrixAutoUpdate = true }); for (let bi = 0; bi < v.boneRoots.length; bi++) v.boneRoots[bi].visible = true; v.frozen = false }
-    if (v.clip !== clip) { v.mixer.stopAllAction(); const c = M.anims.find(c => c.name === clip); if (c) v.mixer.clipAction(c).play(); v.clip = clip }
+    if (v.clip !== 'drive') { v.mixer.stopAllAction(); const c = M.anims.find(c => c.name === 'drive'); if (c) v.mixer.clipAction(c).play(); v.clip = 'drive' }
     if (v.fit) restoreSeatPose(v.fit.R)
-    v.inst.position.y = v.restY; v.mixer.setTime(exiting ? Math.max(0, age) : 0); v.lx = NaN
-    v.root.position.set(x, y, z); if (exiting) v.root.rotation.set(0, yaw, 0); else v.root.quaternion.set(...o.q); v.root.updateMatrix()
-    if (!exiting && v.pelvis) { v.root.updateMatrixWorld(true); v.inst.position.y -= v.root.worldToLocal(v.pelvis.getWorldPosition(v.hip)).y }
-    if (!exiting) { trafficSeatFit(v, OBJECTS[o.k], o);
-      v.seatedName = V.name;
-      v.root.updateMatrixWorld(true);
-      v.inst.traverse(n => { n.matrixAutoUpdate = false });
-      for (let bi = 0; bi < v.boneRoots.length; bi++) v.boneRoots[bi].visible = false;
-      v.frozen = true } else v.seatedName = ''
+    v.inst.position.y = v.restY; v.mixer.setTime(0); v.lx = NaN
+    v.root.position.set(x, y, z); v.root.quaternion.set(...o.q); v.root.updateMatrix()
+    if (v.pelvis) { v.root.updateMatrixWorld(true); v.inst.position.y -= v.root.worldToLocal(v.pelvis.getWorldPosition(v.hip)).y }
+    trafficSeatFit(v, OBJECTS[o.k], o)
+    v.seatedName = V.name
+    v.root.updateMatrixWorld(true)
+    v.inst.traverse(n => { n.matrixAutoUpdate = false })
+    for (let bi = 0; bi < v.boneRoots.length; bi++) v.boneRoots[bi].visible = false
+    v.frozen = true
   }
   v.root.visible = true; trafficActive.add(id)
 }
 function trafficDraw(list, byId = null) {
   if (!objGroup) return
-  const t = drawNow() / 1000, M = MODELS.trafficDriver
+  const M = MODELS.trafficDriver
   trafficDrawSignals()
   if (!M.proto) return
   rigTexEnsure(rigTexOf(M))
   trafficActive.clear(); trafficKnown.clear()
   if (isHost) {
     if (trafficState) {
-      for (const o of trafficState.cars.values()) trafficDrawOne(o.id, !!o.traffic?.driver, o.trafficExit, byId, list, t, M)
-      if (trafficState.hw?.cars) for (const o of trafficState.hw.cars.values()) trafficDrawOne(o.id, !!o.traffic?.driver, o.trafficExit, byId, list, t, M)
+      for (const o of trafficState.cars.values()) trafficDrawOne(o.id, !!o.traffic?.driver, byId, list, M)
+      if (trafficState.hw?.cars) for (const o of trafficState.hw.cars.values()) trafficDrawOne(o.id, !!o.traffic?.driver, byId, list, M)
     }
   } else {
-    for (const r of trafficRemote.values()) trafficDrawOne(r[0], !!r[1], r.length === 7 ? [r[2], r[3], r[4], r[5], r[6]] : null, byId, list, t, M)
+    for (const r of trafficRemote.values()) trafficDrawOne(r[0], !!r[1], byId, list, M)
   }
   for (const [id, v] of trafficViews) if (!trafficActive.has(id)) { v.root.visible = false;
     if (!trafficKnown.has(id)) { v.mixer.stopAllAction();
@@ -46579,6 +46569,96 @@ let rebuildLate = false
 const REBUILD_HOLD_MS = 2000
 const rebuildBusy = (a, T) => { const R = a.rig, o = R?.over, d = R?.drawT, t = T ?? d
   return !!o?.clip && !o.hit && d !== undefined && t - d < 1000 && (o.wind ? t < o.until : t - o.at < Math.min(1500, (o.clip.duration - (o.t0 || 0)) / (o.speed || 1) * 1000)) }
+const SWAP_PREP = new Map(), SWAP_HOLD_MAX_MS = 30000
+function swapHeld(id, old, cid, cap) {
+  if (!old?.mesh?.parent || avatars.get(id) !== old || offPlay() || renderHeadless || !renderer || !camera) return false
+  const M = modelFor(id, cid)
+  if (M.kind !== 'built' && !M.proto) return false
+  let P = SWAP_PREP.get(id)
+  if (P && (P.cid !== cid || P.src !== M)) { swapPrepDrop(id); P = null }
+  if (!P && !(P = swapPrepStart(id, cid, cap, M))) return false
+  updateCap(P.a, cap, id)
+  const ready = !P.failed && swapPrepReady(P)
+  if (!ready && !P.failed && realNow() - P.at < SWAP_HOLD_MAX_MS) { updateCap(old, cap, id); return true }
+  if (!ready) failCount(P.failed ? 'swapHold:failed' : 'swapHold:timeout')
+  SWAP_PREP.delete(id)
+  prepReady.set(GAME.looks.key(id, cid), { id, proto: M.proto, a: P.a })
+  return false
+}
+function swapPrepStart(id, cid, cap, M) {
+  const had = avatars.get(id)
+  let mesh = null, a = null
+  avatars.delete(id)
+  try { mesh = drain(avatarSteps(id, cid, cap)); a = avatars.get(id) } catch (e) { reportError('avatar', 'swapPrep', e, 'warn') }
+  finally { if (had) avatars.set(id, had); else avatars.delete(id) }
+  if (!a || a.mesh !== mesh) return null
+  mesh.removeFromParent()
+  const P = { id, cid, src: M, a, at: realNow(), look: null, job: null, failed: false }
+  SWAP_PREP.set(id, P)
+  swapPrepRun(P)
+  return P
+}
+function swapPrepRun(P) {
+  if (P.job) return
+  P.job = background.run('swap-prep:' + P.id, () => swapPrepSteps(P), { gpu: true, priority: P.id === NET.myId ? 3.2 : 2.6 })
+    .catch(e => { P.failed = true; reportError('shader', 'swapPrep', e, 'warn') })
+    .finally(() => { P.job = null })
+}
+function* swapPrepSteps(P) {
+  const look = activeLook || settings.look || 'plain', R = realState
+  const target = look === 'realistic' ? R?.t?.hdr || null : look === 'ink' ? inkPost?.target || null : null
+  const passes = [warmSetup(look, target, R, false, false)]
+  if (look === 'ink' && inkPost?.separateNormals) passes.push(warmSetup(look, inkPost.normalTarget, R, true, false))
+  const nodes = [], wait = []
+  P.a.mesh.traverse(o => { if (o.isMesh && o.material && !Array.isArray(o.material) && o.material.visible !== false) nodes.push(o) })
+  for (const setup of passes) for (const o of nodes) {
+    while (graphics.state === 'lost' || renderer.getContext().isContextLost()) yield 'frame'
+    if (SWAP_PREP.get(P.id) !== P) return
+    const lights = sceneLights(scene), visit = o.traverse, ownVis = Object.hasOwn(o, 'traverseVisible'), visWalk = o.traverseVisible, wasVis = o.visible
+    const ownWalk = Object.hasOwn(scene, 'traverseVisible'), walk = scene.traverseVisible, undo = setup(o) || (() => {})
+    try {
+      o.visible = true; o.traverse = fn => fn(o); o.traverseVisible = fn => fn(o); scene.traverseVisible = fn => { for (const l of lights) fn(l) }
+      wait.push(renderer.compileAsync(o, camera, scene))
+    } finally {
+      o.visible = wasVis; o.traverse = visit
+      if (ownVis) o.traverseVisible = visWalk; else delete o.traverseVisible
+      if (ownWalk) scene.traverseVisible = walk; else delete scene.traverseVisible
+      undo()
+    }
+    yield
+  }
+  yield Promise.all(wait)
+  P.look = look
+}
+function swapPrepReady(P) {
+  const look = activeLook || settings.look || 'plain'
+  if (P.job) return false
+  if (P.look !== look) { swapPrepRun(P); return false }
+  const R = realState, real = look === 'realistic' && R?.env
+  if (real && !R.ready) return false
+  let ok = true, fresh = false
+  P.a.mesh.traverse(o => {
+    if (!o.isMesh || !o.material || Array.isArray(o.material) || o.material.visible === false) return
+    for (const v of Object.values(o.material)) { const S = v?.isTexture && RIG_TEX.owners.get(v); if (S) { S.lastRef = realNow(); if (S.state !== 'resident') { rigTexEnsure(S); ok = false } } }
+    let m = o.material
+    if (real) { const r = R.swaps.get(m); if (r === undefined) { fresh = true; return } if (r && r !== 'beam') m = r }
+    const progs = renderer.properties.get(m).programs
+    if (!progs?.size) { fresh = true; return }
+    for (const q of progs.values()) if (!(compileSignal.broken || readyPrograms.has(q) || q.isReady())) ok = false
+  })
+  if (fresh) { P.look = null; swapPrepRun(P) }
+  return ok && !fresh
+}
+function swapPrepDrop(id) {
+  const P = SWAP_PREP.get(id)
+  if (!P) return
+  SWAP_PREP.delete(id)
+  background.cancel('swap-prep:' + id)
+  disposeAvatarObj(P.a)
+}
+function swapPrepStats() {
+  return [...SWAP_PREP.values()].map(P => ({ id: P.id, cid: P.cid, ms: Math.round(realNow() - P.at), look: P.look, job: !!P.job, failed: P.failed }))
+}
 function rebuildAvatars(retry = false, T) {
   if (!retry) clearPrepared()
   rebuildLate = false
@@ -46586,6 +46666,7 @@ function rebuildAvatars(retry = false, T) {
     const old = avatars.get(id), M = modelFor(id, old.cid)
     if (old.src === M && old.model === (M.kind === 'built' || !!M.proto)) continue
     if (rebuildBusy(old, T) && (T ?? old.rig.drawT) - (old.swapHeld ??= T ?? old.rig.drawT) < REBUILD_HOLD_MS) { rebuildLate = true; continue }
+    if (swapHeld(id, old, old.cid, old.cap)) { rebuildLate = true; continue }
     const { cid, cap, mesh } = old, parent = mesh.parent
     mesh.removeFromParent()
     dropAvatar(id)
@@ -46653,8 +46734,10 @@ function* bodySteps(M, id, cid, key, C) {
 
 function avatarFor(id, cid, cap, body) {
   const a = avatars.get(id) || (botCorpseDue.size ? botCorpseHand(id, cid) : undefined)
+  if (a && SWAP_PREP.has(id) && a.cid === cid && a.src === modelFor(id, cid)) swapPrepDrop(id)
   if (a && a.cid === cid) { const M = modelFor(id, cid); if (a.src === M && a.model === (M.kind === 'built' || !!M.proto)) { updateCap(a, cap, id); return a.mesh }
     if (a.rig && a.src && a.src !== M && Object.getPrototypeOf(a.src) === MODELS[GAME.participant(id, cid).model || 'man'] && rebuildBusy(a, now()) && now() - (a.swapHeld ??= now()) < REBUILD_HOLD_MS) { updateCap(a, cap, id); rebuildLate = true; return a.mesh } }
+  if (a && !body && swapHeld(id, a, cid, cap)) return a.mesh
   const was = avatars.get(id), mesh = drain(avatarSteps(id, cid, cap, body)), b = avatars.get(id)
   if (was && b && b !== was && was.cid === cid) for (const k of AVATAR_CUES) if (was[k] !== undefined && b[k] === undefined) b[k] = was[k]
   if (was?.rig && b?.rig && b !== was && was.cid === cid && !rebuildBusy(was, now())) { b.rig.shotSeen = was.rig.shotSeen; b.rig.windSeen = was.rig.windSeen }
@@ -48507,6 +48590,7 @@ function disposeAvatarObj(a) {
   freeMaterials(a.mesh)
 }
 function dropAvatar(id, wait) {
+  swapPrepDrop(id)
   const a = avatars.get(id)
   if (!a) return
   if (id >= BOT_ID0 && botCorpseClaim(id, a)) { avatars.delete(id); return }
@@ -58323,6 +58407,7 @@ Object.defineProperty(globalThis, 'gameHooks', { value: Object.freeze({
   broadcast(url) { if (!isHost || !hookSend()) return false; return bcastSet(url ?? '') },
   players: () => SIM && isHost ? [...SIM.players.values()].map(c => ({ ...hookWho(c), kills: c.kills | 0, hp: Math.round(c.hp), dead: c.dead > 0, x: r2(c.x), y: r2(c.y), z: r2(c.z), yaw: Math.round((c.yaw ?? 0) * 1000) / 1000 })) : NET.simWorker && NET.simInfo ? NET.simInfo.players : [],
   rigTex: () => rigTexStats(),
+  swapPrep: () => swapPrepStats(),
   models: () => ({ ...modelDiag, files: Object.fromEntries(modelDiag.files), rigs: Object.fromEntries(modelDiag.rigs), cars: periodFleet && { ready: !!periodFleet.ready, failed: !!periodFleet.failed }, street: slKitJob && { done: !!slKitJob.done, core: !!slKit, bodiesDone: !!slKit?.bodiesDone, failed: !!slKitJob.failed, timing: slKitJob.timing || null }, gpu: modelGpu() }),
   renderInfo: n => ({ frames: infoLog.slice(-(n || 60)), geometries: renderer?.info.memory.geometries, textures: renderer?.info.memory.textures, memory: memReport() }),
   sceneSplit: n => sceneSplit(n),
@@ -59514,7 +59599,7 @@ function hostLevel(lv, ls, lh) {
     if (!isHost && !NET.serving && NET.phase === 'playing') { NET.readySent = true; return guestLoad(lv, gen) }
     loadLevel(lv, gen)
   }
-  if (!isHost && !NET.serving && !guestLoading && !NET.readySent && NET.phase === 'playing') { NET.readySent = true; try { sendHost({ k: 'ready' }) } catch (e) { reportError('net', 'readySend', e, 'warn') } }
+  if (!isHost && !NET.serving && !guestLoading && !NET.readySent && NET.phase === 'playing') { NET.readySent = true; try { sendHost(startWarm.active ? { k: 'ready', warm: true } : { k: 'ready' }) } catch (e) { reportError('net', 'readySend', e, 'warn') } }
   if (lh !== undefined && lh >>> 0 !== LV.hash && !levelMissTold) {
     sysMsg('§cYour copy of the game differs from the host\'s: download the latest', 'a')
     levelMissTold = true
@@ -60167,6 +60252,7 @@ function beginPlay() {
   NET.phase = 'playing'
   if (rejoinTry) { rejoinStop(); show('endmodal') }
   if (!isHost) setStatus('')
+  if (ENV.isPage && !isHost && document.body.classList.contains('starting')) startWarmRun()
   if (ENV.isPage && !startingGame && !loadUI.timer) { document.body.classList.remove('starting'); INSPECT_SINK?.mark('playable') }
   if (ENV.isPage && document.body.classList.contains('starting')) startWarmRun()
   played = true; if (ENV.isPage) jitTip()
