@@ -12313,7 +12313,8 @@ function faustGlobeGeometry() {
     px.push(x); py.push(y); pz.push(z); nx.push(nrm.getX(i)); ny.push(nrm.getY(i)); nz.push(nrm.getZ(i)); us.push(uv.getX(i)); vs.push(uv.getY(i))
   }
   if (ix) {
-    const cr = Math.cos(0.26), sr = Math.sin(0.26), keep = [], mids = new Map()
+    const cr = Math.cos(0.26), sr = Math.sin(0.26), keep = [], mids = new Map(), plugs = [[], []]
+    const plug = (a, b, c) => plugs[Math.abs((py[a] + py[b] + py[c]) * cr - (pz[a] + pz[b] + pz[c]) * sr) > 1800 ? 1 : 0].push(a, b, c)
     const cutPt = (ux, uy, uz) => skyLairShellCut(ux, uy * cr - uz * sr, uy * sr + uz * cr)
     const nearCut = (a, b, c) => {
       const y0 = Math.min(py[a] * cr - pz[a] * sr, py[b] * cr - pz[b] * sr, py[c] * cr - pz[c] * sr)
@@ -12342,8 +12343,8 @@ function faustGlobeGeometry() {
       const cx = (px[a] + px[b] + px[c]) / 3, cy = (py[a] + py[b] + py[c]) / 3, cz = (pz[a] + pz[b] + pz[c]) / 3
       const ca = cutPt(px[a], py[a], pz[a]), cb = cutPt(px[b], py[b], pz[b]), cc = cutPt(px[c], py[c], pz[c]), cm = cutPt(cx, cy, cz)
       if (d < 3 && !nearCut(a, b, c)) { keep.push(a, b, c); return }
-      if (ca && cb && cc && cm) return
-      if (d >= 3) { if (!cm) keep.push(a, b, c); return }
+      if (ca && cb && cc && cm) { plug(a, b, c); return }
+      if (d >= 3) { if (!cm) keep.push(a, b, c); else plug(a, b, c); return }
       const ab = mid(a, b), bc = mid(b, c), ca2 = mid(c, a)
       emit(a, ab, ca2, d + 1); emit(ab, b, bc, d + 1); emit(ca2, bc, c, d + 1); emit(ab, bc, ca2, d + 1)
     }
@@ -12361,6 +12362,11 @@ function faustGlobeGeometry() {
     g.userData.shut = new THREE.BufferGeometry()
     for (const k of ['position', 'normal', 'uv']) g.userData.shut.setAttribute(k, g.attributes[k])
     g.userData.shut.setIndex(ix)
+    const P = g.userData.plug = new THREE.BufferGeometry()
+    P.setAttribute('position', new THREE.BufferAttribute(posArr.slice(), 3))
+    for (const k of ['normal', 'uv']) P.setAttribute(k, g.attributes[k])
+    P.setIndex(plugs[0].concat(plugs[1])); P.userData.ring = plugs[0].length
+    P.translate(G.x, G.y, G.z); P.computeBoundingSphere()
   }
   g.translate(G.x, G.y, G.z)
   if (g.userData.shut) { g.computeBoundingSphere(); g.userData.shut.boundingSphere = g.boundingSphere.clone() }
@@ -22394,6 +22400,7 @@ function faustRender(render, s, cam) {
     if (reset) renderer.info.reset()
     renderer.info.autoReset = false
     const inHead = skyLairInHeadCam(cam.position), inGlobe = inHead || skyLairInGlobeCam(cam.position)
+    if (F.globePlugs) faustGlobePlugs(F, inGlobe)
     if (F.beamDim) F.beamDim.value = inGlobe ? SKY_LAIR.beamIn : 1
     const hm = F.headMesh, hl = faustHeadModel, hmV = hm ? hm.visible : false, hlV = hl ? hl.visible : false
     if (inHead) { if (hm) hm.visible = false; if (hl) hl.visible = false }
@@ -22407,6 +22414,12 @@ function faustRender(render, s, cam) {
   } finally {
     s.background = background; renderer.autoClear = autoClear; renderer.info.autoReset = reset
   }
+}
+function faustGlobePlugs(F, inGlobe) {
+  const P = F.globeCut.userData.plug, S = skyLairState, drawn = zi => !!(S.group?.visible && S.zoneMeshes.get(zi)?.visible)
+  const ring = !inGlobe && !drawn(3), top = !inGlobe && !drawn(6), on = (ring || top) && F.globeShells[0].geometry === F.globeCut
+  for (const m of F.globePlugs) m.visible = on
+  if (on) P.setDrawRange(ring ? 0 : P.userData.ring, ring && !top ? P.userData.ring : Infinity)
 }
 function faustDisposeSky() {
   const F = faustState
@@ -22428,7 +22441,7 @@ function faustDisposeSky() {
   F.beamPools = [];
   F.headMesh = F.shellFlash = null;
   F.beamAt = F.beamFocus = 0;
-  F.skyTurn = F.skyOccTurn = F.headBound = F.globeShells = F.globeCut = null;
+  F.skyTurn = F.skyOccTurn = F.headBound = F.globeShells = F.globeCut = F.globePlugs = null;
   F.skyHorizon = F.skyHorizonU = F.skyHorizonGround = F.beamFog = F.inkSky = F.inkSkyFog = null
   F.skyHead?.geometry.dispose(); F.skyStand?.dispose(); F.skyOccluder = F.skyStand = F.skyHead = F.skyBounds = null
 }
@@ -22975,6 +22988,8 @@ function faustMonument() {
   const G0 = FAUST.globe, turn = F.skyTurn = new THREE.Group()
   turn.position.set(G0.x, G0.y, G0.z); far.add(turn)
   globe.position.set(-G0.x, -G0.y, -G0.z); turn.add(globe)
+  const globePlug = globeGeometry.userData.plug && new THREE.Mesh(globeGeometry.userData.plug, globe.material)
+  if (globePlug) { globePlug.position.copy(globe.position); turn.add(globePlug) }
   faustGlobeUpgrade(globe)
   const eyeStart = batch.count * 3
   batch.tri([-35, 401, 65], [-23, 395, 70], [-17, 399, 69], 0xffffff)
@@ -23009,6 +23024,7 @@ function faustMonument() {
   const G = FAUST.globe, occTurn = F.skyOccTurn = new THREE.Group(); occTurn.position.set(G.x, G.y, G.z); F.skyOccluder.add(occTurn)
   const globeOcc = new THREE.Mesh(globeGeometry, F.skyStand); globeOcc.position.set(-G.x, -G.y, -G.z); occTurn.add(globeOcc)
   F.globeShells = [globe, globeOcc]; F.globeCut = globeGeometry
+  if (globePlug) { const plugOcc = new THREE.Mesh(globePlug.geometry, F.skyStand); plugOcc.position.copy(globeOcc.position); occTurn.add(plugOcc); F.globePlugs = [globePlug, plugOcc] }
   F.skyBounds = [[G.x, G.y, G.z, G.radius]]
   faustSkyHead()
   if (GEO_WARM.on && !renderHeadless) background.run('faust-sky-geo', function* () {
@@ -28760,29 +28776,30 @@ function skyLairCoreSpindle(zones, core, LVS, T, K) {
     addBox(core, -125.6, 125.6, -1304.8, -1301.4, 524.4, 529.6, T.brass, { c: false, m: 1 })
     addBox(core, -112, 112, -1306.2, -1304.2, 516, 526, T.brass, { c: false, m: 1 })
     for (let k = -98; k <= 98; k += 28) addBox(core, k - 3.6, k + 3.6, -1306.7, -1306.2, 518.5, 523.5, T.warm, { c: false, m: 2 })
+    const Eq = zones[3]
     for (const sx of [-1, 1]) {
       const gx0 = sx * 840 - 44, gx1 = sx * 840 + 44
-      addBox(core, gx0 - 18, gx0 - 0.4, -18, 54, 1040, 1157.6, T.stoneDark, { c: false })
-      addBox(core, gx1 + 0.4, gx1 + 18, -18, 54, 1040, 1157.6, T.stoneDark, { c: false })
-      addBox(core, gx0 - 18, gx1 + 18, -18, -0.4, 1040, 1157.6, T.stoneDark, { c: false })
-      addBox(core, gx0 - 18, gx1 + 18, 36.4, 54, 1040, 1157.6, T.stoneDark, { c: false })
-      addBox(core, sx * 1328, sx * 1415.6, -18, 54, -62, -44.4, T.stoneDark, { c: false })
-      addBox(core, sx * 1328, sx * 1415.6, -18, 54, 44.4, 62, T.stoneDark, { c: false })
-      addBox(core, sx * 1328, sx * 1415.6, -18, -0.4, -62, 62, T.stoneDark, { c: false })
-      addBox(core, sx * 1328, sx * 1415.6, 36.4, 54, -62, 62, T.stoneDark, { c: false })
-      addBox(core, sx > 0 ? 542 : -718, sx > 0 ? 718 : -542, -18, -0.4, 1170, 1214.6, T.stone, { c: false })
-      addBox(core, sx > 0 ? 542 : -718, sx > 0 ? 718 : -542, 26.4, 44, 1170, 1214.6, T.stone, { c: false })
+      addBox(Eq, gx0 - 18, gx0 - 0.4, -18, 54, 1040, 1157.6, T.stoneDark, { c: false })
+      addBox(Eq, gx1 + 0.4, gx1 + 18, -18, 54, 1040, 1157.6, T.stoneDark, { c: false })
+      addBox(Eq, gx0 - 18, gx1 + 18, -18, -0.4, 1040, 1157.6, T.stoneDark, { c: false })
+      addBox(Eq, gx0 - 18, gx1 + 18, 36.4, 54, 1040, 1157.6, T.stoneDark, { c: false })
+      addBox(Eq, sx * 1328, sx * 1415.6, -18, 54, -62, -44.4, T.stoneDark, { c: false })
+      addBox(Eq, sx * 1328, sx * 1415.6, -18, 54, 44.4, 62, T.stoneDark, { c: false })
+      addBox(Eq, sx * 1328, sx * 1415.6, -18, -0.4, -62, 62, T.stoneDark, { c: false })
+      addBox(Eq, sx * 1328, sx * 1415.6, 36.4, 54, -62, 62, T.stoneDark, { c: false })
+      addBox(Eq, sx > 0 ? 542 : -718, sx > 0 ? 718 : -542, -18, -0.4, 1170, 1214.6, T.stone, { c: false })
+      addBox(Eq, sx > 0 ? 542 : -718, sx > 0 ? 718 : -542, 26.4, 44, 1170, 1214.6, T.stone, { c: false })
       for (const [xa, xb, zMax] of [[542, 548, 1292], [548, 554, 1288], [554, 559.6, 1284]])
-        addBox(core, sx > 0 ? xa : -xb, sx > 0 ? xb : -xa, -18, 44, 1170, zMax, T.stone, { c: false })
-      addBox(core, sx > 0 ? 700.4 : -718, sx > 0 ? 718 : -700.4, -18, 44, 1170, 1222, T.stone, { c: false })
-      for (let jz = 1222; jz <= 1278; jz += 14) addBox(core, sx > 0 ? 559.6 : -559.95, sx > 0 ? 559.95 : -559.6, -0.4, 26.4, jz - 0.45, jz + 0.45, T.brass, { c: false, m: 1 })
+        addBox(Eq, sx > 0 ? xa : -xb, sx > 0 ? xb : -xa, -18, 44, 1170, zMax, T.stone, { c: false })
+      addBox(Eq, sx > 0 ? 700.4 : -718, sx > 0 ? 718 : -700.4, -18, 44, 1170, 1222, T.stone, { c: false })
+      for (let jz = 1222; jz <= 1278; jz += 14) addBox(Eq, sx > 0 ? 559.6 : -559.95, sx > 0 ? 559.95 : -559.6, -0.4, 26.4, jz - 0.45, jz + 0.45, T.brass, { c: false, m: 1 })
       for (const jz of [1232, 1256, 1276]) addLamp(core, sx * 560.5, 14, jz, 5.2, T.warm)
       addLamp(core, sx * 699.5, 14, 1218, 5.2, T.warm)
     }
-    addBox(core, -62, -44.4, -18, 54, -1415.6, -1328, T.stoneDark, { c: false })
-    addBox(core, 44.4, 62, -18, 54, -1415.6, -1328, T.stoneDark, { c: false })
-    addBox(core, -62, 62, -18, -0.4, -1415.6, -1328, T.stoneDark, { c: false })
-    addBox(core, -62, 62, 36.4, 54, -1415.6, -1328, T.stoneDark, { c: false })
+    addBox(Eq, -62, -44.4, -18, 54, -1415.6, -1328, T.stoneDark, { c: false })
+    addBox(Eq, 44.4, 62, -18, 54, -1415.6, -1328, T.stoneDark, { c: false })
+    addBox(Eq, -62, 62, -18, -0.4, -1415.6, -1328, T.stoneDark, { c: false })
+    addBox(Eq, -62, 62, 36.4, 54, -1415.6, -1328, T.stoneDark, { c: false })
   }
 
   {
