@@ -33009,7 +33009,7 @@ function applyIntent(c, inp, dt) {
     if (held) c.knHold -= dt; else { c.knHold = 0; c.knT = Math.max(0, c.knT - dt) }
   }
   if (c.mstep) {
-    if (c.knT > 0 || c.kdT > 0 || !c.grounded || inp.j) c.mstep = null
+    if (knockHeavy(c) || !c.grounded || inp.j) c.mstep = null
     else { mx = c.mstep[1]; mz = c.mstep[2]; c.mstep = c.mstep[0] > 1 ? [c.mstep[0] - 1, mx, mz] : null }
   }
   if (c.vehT > 0) {
@@ -38540,7 +38540,7 @@ function punchOf(c, G, late, at) {
   return row
 }
 function meleeStep(c, list, G, lead, max) {
-  if (c.bot || !c.grounded || c.water || seatOf(c) || c.tie || c.leap || c.mantle || c.springT > SPRING_TAP || c.knT > 0 || c.kdT > 0 || partsHeld(c)) return
+  if (c.bot || !c.grounded || c.water || seatOf(c) || c.tie || c.leap || c.mantle || c.springT > SPRING_TAP || knockHeavy(c) || partsHeld(c)) return
   const [yaw, , on, v] = assistAim(c, list, G, max + STEP_IN.close), [ox, oy, oz] = eyeAt(c), dx = -Math.sin(yaw), dz = -Math.cos(yaw)
   let gap
   if (on) gap = Math.hypot(v.x - c.x, v.z - c.z) - v.r - (G.stage === 3 ? STEP_IN.dash : STEP_IN.stop)
@@ -38562,6 +38562,7 @@ function meleeStep(c, list, G, lead, max) {
   c.mstep = [n, dx * v1, dz * v1]
 }
 const PUNCH_EXTRA = 0.6
+const knockHeavy = c => c.kdT > 0 || c.knT > 0 && (c.knUp > 0 || !!c.knRam || c.knHold > 0)
 const punchExtra = (c, G) => c.bot && G.melee && !G.grip && (G.punch === 'jab' || G.punch === 'rise') ? PUNCH_EXTRA : 0
 const lowReach = (c, G, pitch) => c.bot || !G.reach ? 1 : 1 + 0.5 * Math.max(0, -Math.sin(pitch))
 function castPellet(shooter, targets, yaw, pitch, G, fx, hitObjs, skipObj, slHits) {
@@ -38705,24 +38706,47 @@ const dived = (R, v) => { const s = v ? clamp(v / R.dive.ref, 1, R.dive.cap) : 1
 
 const ASSIST_ARC = 0.9, ASSIST_NEAR = 1.4
 let meleeKickV = null
+function moveHeading(c) {
+  const rv = carrierRelV(c)
+  return !(c.knT > 0) && Math.hypot(rv[0], rv[1]) > FACE_MOVE ? Math.atan2(-rv[0], -rv[1]) : null
+}
+function assistReach(c, G, v, ox, oy, oz, extra) {
+  const dx = v.x - ox, dy = v.y - oy, dz = v.z - oz, d = Math.hypot(dx, dy, dz)
+  return d - v.r > reachOf(c, G) * lowReach(c, G, Math.asin(clamp(dy / (d || 1), -1, 1))) + extra * 0.85 ? null : [dx, dy, dz, d]
+}
+const assistPitch = (G, v, dx, dy, dz, d) => G.lead ? Math.atan2(dy + (v.h || 0.5) * 0.5, Math.hypot(dx, dz)) : Math.asin(clamp(dy / (d || 1), -1, 1))
 function assistAim(c, list, G, extra = 0) {
   const [yaw, pitch] = aimAngles(c)
   if (!(G.lead || G.hayWind) || c.bot) return [yaw, pitch, false]
-  const [ox, oy, oz] = eyeAt(c), reach = reachOf(c, G)
-  let best = null, score = Infinity
-  for (const v of list) {
-    if (v === c || v.bird || v.dead > 0 || v.prot > 0) continue
-    const dx = v.x - ox, dy = v.y - oy, dz = v.z - oz, d = Math.hypot(dx, dy, dz)
-    if (d - v.r > reach * lowReach(c, G, Math.asin(clamp(dy / (d || 1), -1, 1))) + extra * 0.85) continue
-    const a = Math.hypot(dx, dz) < v.r + 0.3 ? 0 : Math.abs(wrapPi(Math.atan2(-dx, -dz) - yaw))
-    const wide = a > ASSIST_ARC ? 100 : 0
-    if (wide && !(G.lead && d - v.r < ASSIST_NEAR && a <= 1.75) || a * 2 + d + wide >= score) continue
-    score = a * 2 + d + wide; best = [Math.atan2(-dx, -dz), G.lead ? Math.atan2(dy + (v.h || 0.5) * 0.5, Math.hypot(dx, dz)) : Math.asin(clamp(dy / (d || 1), -1, 1)), true, v]
+  const [ox, oy, oz] = eyeAt(c), head = moveHeading(c)
+  const pick = (y1, y2) => {
+    let best = null, score = Infinity
+    for (const v of list) {
+      if (v === c || v.bird || v.dead > 0 || v.prot > 0) continue
+      const q = assistReach(c, G, v, ox, oy, oz, extra)
+      if (!q) continue
+      const [dx, dy, dz, d] = q, b = Math.atan2(-dx, -dz)
+      const a = Math.hypot(dx, dz) < v.r + 0.3 ? 0 : Math.min(y1 === null ? Infinity : Math.abs(wrapPi(b - y1)), y2 === null ? Infinity : Math.abs(wrapPi(b - y2)))
+      const wide = a > ASSIST_ARC ? 100 : 0
+      if (wide && !(G.lead && d - v.r < ASSIST_NEAR && a <= 1.75) || a * 2 + d + wide >= score) continue
+      score = a * 2 + d + wide; best = [b, assistPitch(G, v, dx, dy, dz, d), true, v]
+    }
+    return best
   }
-  return best || [yaw, G.lead ? clamp(pitch, -0.45, 0.2) : pitch, false]
+  return pick(yaw, head) || head === null && Number.isFinite(c.face) && pick(null, c.face) || [yaw, G.lead ? clamp(pitch, -0.45, 0.2) : pitch, false]
+}
+function committedAim(c, list, G) {
+  const id = c.swingTgt
+  c.swingTgt = null
+  if (id == null) return null
+  const v = list.find(o => !o.street && (o.live || o).id === id), L = v?.live || v
+  if (!v || v.dead > 0 || v.prot > 0 || L.dead > 0 || L.prot > 0) return null
+  const [ox, oy, oz] = eyeAt(c), dx = v.x - ox, dy = v.y - oy, dz = v.z - oz, d = Math.hypot(dx, dy, dz)
+  return [Math.atan2(-dx, -dz), assistPitch(G, v, dx, dy, dz, d)]
 }
 function swingMark(c, G, gunId, aimed) {
-  const [ox, oy, oz] = eyeAt(c), [yaw, pitch] = assistAim(c, aimed, G, G.step || 0), f = [r2(ox), r2(oy), r2(oz), r2(ox), r2(oy), r2(oz), gunId, 0]
+  const [ox, oy, oz] = eyeAt(c), [yaw, pitch, on, v] = assistAim(c, aimed, G, (G.step || 0.5) + STEP_IN.close), f = [r2(ox), r2(oy), r2(oz), r2(ox), r2(oy), r2(oz), gunId, 0]
+  c.swingTgt = on && !v.street ? (v.live || v).id : null
   const [dx, dy, dz] = aimDir(yaw, pitch)
   f[3] = r2(ox + dx); f[4] = r2(oy + dy); f[5] = r2(oz + dz)
   f.swing = true
@@ -38737,7 +38761,8 @@ function resolveShot(shooter, targets, onKill, viewT, G, gunId) {
   let hits = 0
   const hitPts = []
   const shots = profPellets(shooter, G.name, G.pellets), hitObjs = shots > 1 ? new Set() : null, slHits = !G.melee && shots > 1 ? new Map() : null
-  const [aimYaw, aimPitch] = assistAim(shooter, aimed, G)
+  let [aimYaw, aimPitch] = assistAim(shooter, aimed, G)
+  if (G.lead && !shooter.bot) { const k = committedAim(shooter, aimed, G); if (k) [aimYaw, aimPitch] = k }
   meleeKickV = null
   if (G.kick && !shooter.bot) { const k = aimDir(aimYaw + G.kick[0], 0), n = Math.hypot(k[0], G.kick[1], k[2]); const s = (G.kick[2] ?? 1) / n; meleeKickV = [k[0] * s, G.kick[1] * s, k[2] * s] }
   for (let i = 0; i < shots; i++) {
@@ -60495,7 +60520,7 @@ const HOST_PHASES = {
   for (const [id, c] of SIM.players) {
     const L = c.lead
     if (!L) continue
-    if (c.dead > 0 || c.gun !== L.gun || seatOf(c) && !seatShot(c, GUNS[c.gun])) { c.lead = null; continue }
+    if (c.dead > 0 || c.gun !== L.gun || seatOf(c) && !seatShot(c, GUNS[c.gun])) { c.lead = null; c.swingTgt = null; continue }
     if ((L.t -= dt) > 0) continue
     c.lead = null
     const viewT = L.viewT === undefined ? undefined : L.viewT + L.at * 1000
