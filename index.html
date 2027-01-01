@@ -4359,6 +4359,7 @@ function rigAnimate(a, want, dt, t) {
       draw(o.clip, ct, overW, w * out); o.drawnW = overW
     }
   } else if (a.dying >= 0) R.over = null
+  const overA = bodyOf(a.spec.model) === 'maniak' ? overMark(a, R, airborne, hold) : null
   if (M.posture) {
     const on = a.dying < 0 && !down && !stag && !airborne && !swimReq && !hold && !upper && !(a.chainState?.[0] > 0) && [K.idle, K.walk, K.jog, K.sprint].includes(R.name)
     R.postureW = (R.postureW || 0) + ((on ? 1 : 0) - (R.postureW || 0)) * Math.min(1, dt / M.posture.tau)
@@ -4366,6 +4367,7 @@ function rigAnimate(a, want, dt, t) {
     if (w > 0.001) rigPosture(R, M.posture.bones, w)
   }
   if (M.stops) rigStopLean(R, t, a.dying < 0 && !down && !stag && !airborne && !swimReq && !hold, R.over && !R.over.settle ? 1 - overW : 1)
+  R.overLift = overA === null ? 0 : overMark(a, R, airborne, hold) - overA
   if (R.over && a.dying < 0) {
     const o = R.over, fx = SWING_FX[o.clip.name]
     if (fx) {
@@ -4426,6 +4428,7 @@ function rigAnimate(a, want, dt, t) {
   else { R.soleLift = 0; R.soleUp = null }
   rigStopPose(a, R, rigFloor, overW, t, stopGround)
   partsLate(a, R)
+  if (bodyOf(a.spec.model) === 'maniak') overRest(a, R, airborne)
   if (R.carryHold) rigCarry(a, R, overW)
   partsHandSave(a, R)
   if (a.dealId !== undefined) dealRig(a, R, dt, t)
@@ -5593,8 +5596,9 @@ function rigFist(R, side) {
   return f && { object: skel.bones[j], point: f.point.clone(), rest: f.rest }
 }
 function rigCarry(a, R, overW) {
-  const e = R.carryW, w = e * e * (3 - 2 * e) * (1 - overW)
+  const e = R.carryW, w = e * e * (3 - 2 * e) * (1 - overLandW(R, overW))
   if (!(w > 0)) return
+  if (R.carryOver) overFollow(a, R)
   R.palmSave = []
   for (const n of ['spine_01', 'spine_02', 'spine_03', 'neck_01', 'clavicle_l', 'clavicle_r', 'upperarm_l', 'lowerarm_l', 'upperarm_r', 'lowerarm_r']) { const b = R.bones.get(n); if (b) R.palmSave.push([b, b.quaternion.clone()]) }
   if (R.carryHold.at.K.carryGrip) carrySquare(a, R, w)
@@ -58787,6 +58791,8 @@ function hostObjectsDrawn() {
   for (let i = 0; i < SIM.objs.length; i++) {
     const o = SIM.objs[i], k = o.carryId !== undefined && o.heldBy === undefined ? carriers.get(o.carryId) : null
     let d = drawnObj(o)
+    const cp = o.heldBy !== undefined && coverPathDrawn(o, o.heldBy)
+    if (cp) d = { ...d, x: cp.p[0], y: cp.p[1], z: cp.p[2], q: cp.q.slice() }
     if (k && !k.lair && k.boat === undefined) {
       const t = drawnT(), a = k.pose(t), b = k.pose(carrierStateT(k, t))
       if (a && b && (a.x !== b.x || a.y !== b.y || a.z !== b.z || a.yaw !== b.yaw)) { if (d === o) d = { ...o }; objDrawn.set(o, carrierObjLead(d, a, b)) }
@@ -58797,6 +58803,8 @@ function hostObjectsDrawn() {
 }
 const objectsDrawn = (others = [], me = null) => (objDrawn.clear(), isHost ? hostObjectsDrawn() : carrierObjsView(objectsAt(NET.renderT)).map(o => {
   const by = NET.objHeld.get(o.id), hold = me || NET.predicted, c = by !== undefined && (hold && (by === NET.myId || by === hold.id) ? hold : others.find(p => p.id === by)), C = c && GAME.rows.of(c.cid), e = NET.objEase.get(o.id)
+  const cp = by !== undefined && coverPathDrawn(o, by)
+  if (cp) { NET.objEase.set(o.id, { at: cp.p.slice() }); return { ...o, held: true, x: cp.p[0], y: cp.p[1], z: cp.p[2], q: cp.q.slice() } }
   const hp = C?.grab && partsHeldPose(c.id, o, c.x, c.y, c.z, holdYaw(c), C, c, true)
   if (hp) { NET.objEase.set(o.id, { at: hp.p.slice() }); return { ...o, held: true, x: hp.p[0], y: hp.p[1], z: hp.p[2], q: hp.q.slice() } }
   const ph = C && partsDrawHand(o, c, C)
@@ -62047,6 +62055,7 @@ function partsRig(a, R, M, t) {
   const smash = code === 5 && !!hold?.at && partsSwingKind(hold.at.K) === 'bulk', heave = code === 2 && !!hold?.at && throwStyleOf(hold.at.K) === 'heave', over = !!hold?.at && hold.grip === 'overhead' && !code && !hold.at.K.limb, arms = over || !!hold?.at && (smash || heave) && !hold.at.K.cover && !hold.at.K.limb && R.lod < 2, dt = Math.min(0.1, Math.max(0, t - (R.carryT ?? t)) / 1000)
   R.carryT = t
   R.carryW = clamp((R.carryW || 0) + (arms ? dt / (smash ? ARM_CARRY.smash : ARM_CARRY.ease) : -dt / ARM_CARRY.out), 0, 1)
+  coverPathTick(R, hold, over, code, dt)
   R.carryHold = arms && R.carryW > 0 ? hold : null
   R.carryOver = over
   if (sweepCode(code) && hold) { sweepRig(a, R, M, t, code, age, hold); if (R.over?.parts) R.over = null; return }
@@ -62115,9 +62124,9 @@ function partsDrawHand(o, p, C) {
   if (sweepObj(p.id, p.x, p.y, p.z, holdYaw(p), C, o.K, true)) return sweepObjOut.p
   if ((carDoorRow(o.K) || dsPieceSwingRow(o.K)) && partsActOf(p.id)[0] === 5) return clubPose(DOOR_CLUB, p.id, p.x, p.y, p.z, holdYaw(p), C).p
   if (o.K.limb) return clubPose(o.K, p.id, p.x, p.y, p.z, holdYaw(p), C).p
-  if (o.K.cover && partsActOf(p.id)[0] === 6) return hammerPose(p.id, p.x, p.y, p.z, holdYaw(p), C).p
+  if (o.K.cover && partsActOf(p.id)[0] === 6) { const H = hammerPose(p.id, p.x, p.y, p.z, holdYaw(p), C); coverPathLeave(p.id, H.p, H.q); return H.p }
   const grip = partsGrip(partsKindOf(o), objR(o.K)), [k] = partsActOf(p.id)
-  if (o.K.cover && grip === 'overhead' && k !== 1) return coverHold(p.x, p.y, p.z, holdYaw(p), C).p
+  if (o.K.cover && grip === 'overhead' && k !== 1) { const P = coverHold(p.x, p.y, p.z, holdYaw(p), C).p; P[1] += overFollowBy.get(p.id) || 0; coverPathOn(p.id, o.K, k, p.x, p.y, p.z, holdYaw(p)); coverPathLeave(p.id, coverOut.p, coverOut.q); return coverOut.p }
   if (grip === 'overhead' && k !== 1) return null
   return partsCarryAt(p.id, p.x, p.y, p.z, holdYaw(p), C, grip === 'overhead' ? 'chest' : grip, objR(o.K))
 }
@@ -62712,8 +62721,40 @@ function armCarry(a, R, hold, w) {
   })
 }
 // An overhead hold's arms (plain carry, or a cover held over the head): the clavicles lift, each hand goes under the load with its palm up, and the elbows bend only moderately.
-const ARM_OVER = { raise: 0.44, elbow: 0.7, dir: [0.8, 0.9], pole: [0.6, 0, -0.3], palm: 0.03, edge: 0.05, rim: 0.03, rimAt: 0.3, rimPole: [-0.3, 0.3, -0.6], upright: 1, upMax: 1.05 }
+const ARM_OVER = { raise: 0.44, elbow: 0.7, dir: [0.8, 0.9], pole: [0.6, 0, -0.3], palm: 0.03, edge: 0.05, rim: 0.03, rimAt: 0.7, rimPole: [-0.6, -0.3, -0.3], upright: 1, upMax: 1.05, wristMax: 1.2, rimReach: 0.94, rimSlide: -0.9, skin: 0.025, follow: 1, twistMax: 1.13, pathTwist: 0.52, swivelHold: 3, swivelWrist: 0.5, pathWrist: 1.1, pathCommon: true }
+const OVER_FINGERS = ['index', 'middle', 'ring', 'pinky'].flatMap(p => ['_01_', '_02_', '_03_'].map(k => p + k))
 const overV = Array.from({ length: 6 }, () => new THREE.Vector3()), overQ = [new THREE.Quaternion(), new THREE.Quaternion()]
+const overFollowBy = new Map(), overSwing = Array.from({ length: 5 }, () => new THREE.Quaternion())
+// a landing overlay plays over the legs and spine but leaves the arms on a held cover (crates and vehicles keep the overlay's weighting)
+function overLandW(R, overW) {
+  const o = R.over, K = R.M.clips
+  return o && R.carryOver && R.carryHold?.at?.K?.cover && (o.clip === rigClip(R.M, K.land) || o.clip === rigClip(R.M, K.hopLand)) ? 0 : overW
+}
+// a cover held overhead is drawn rising and falling with his posed shoulders against their standing height (drawn only: the sim's disc and its collider stay on the capsule)
+// his shoulder midpoint over the mesh while he stands idle with nothing held (else null), read on both sides of the posture layer and the stop lean,
+// the two layers that switch off while he carries, so their lift can be taken out of the standing height
+function overMark(a, R, airborne, hold) {
+  if (hold || R.lod >= 2 || airborne || (a.v || 0) > 0.2 || R.name !== R.M.clips.idle || (a.partsAct || 0) > 0 || R.over) return null
+  const l = R.bones.get('upperarm_l'), r = R.bones.get('upperarm_r')
+  if (!l || !r || !a.mesh) return null
+  return (l.getWorldPosition(overV[0]).y + r.getWorldPosition(overV[1]).y) / 2 - a.mesh.position.y
+}
+// his standing shoulder height as carrying would see it, tracked whenever he stands idle (carrying or not; never during an act or an overlay), so a pickup into a walk starts from it
+function overRest(a, R, airborne) {
+  if (R.lod >= 2 || airborne || (a.v || 0) > 0.2 || R.name !== R.M.clips.idle || (a.partsAct || 0) > 0 || R.over) return
+  const l = R.bones.get('upperarm_l'), r = R.bones.get('upperarm_r'), m = a.mesh
+  if (!l || !r || !m) return
+  const y = (l.getWorldPosition(overV[0]).y + r.getWorldPosition(overV[1]).y) / 2 - m.position.y - (R.overLift || 0)
+  R.shoulderRest = R.shoulderRest === undefined ? y : R.shoulderRest + (y - R.shoulderRest) * 0.1
+}
+function overFollow(a, R) {
+  const l = R.bones.get('upperarm_l'), r = R.bones.get('upperarm_r'), m = a.mesh
+  if (!l || !r || !m) return
+  m.updateMatrixWorld(true)
+  const y = (l.getWorldPosition(overV[0]).y + r.getWorldPosition(overV[1]).y) / 2 - m.position.y
+  if (R.shoulderRest === undefined) R.shoulderRest = y
+  overFollowBy.set(a.partsId, (y - R.shoulderRest) * ARM_OVER.follow)
+}
 function overUpright(R, w) {
   const s1 = R.bones.get('spine_01'), nk = R.bones.get('neck_01'), [a0, a1, ax] = overV, [turn, parent] = overQ
   if (!s1 || !nk) return
@@ -62762,26 +62803,251 @@ function overPalm(R, s, sg, F0, N0, w) {
   palmM[0].makeBasis(f, n, x); palmM[1].makeBasis(F, N, X)
   palmQ[0].setFromRotationMatrix(palmM[1].multiply(palmM[0].transpose()))
   hand.parent.updateMatrixWorld(true); hand.parent.getWorldQuaternion(palmQ[1])
-  put(hand, palmQ[1].invert().multiply(palmQ[0]), w)
+  const tq = palmQ[1].invert().multiply(palmQ[0]), ang = hand.quaternion.angleTo(tq)
+  const cap = (R.coverPathK ?? 1) < 1 ? ARM_OVER.pathWrist : ARM_OVER.wristMax
+  put(hand, tq, w * (ang > cap ? cap / ang : 1))
   for (const p of ['index', 'middle', 'ring', 'pinky']) for (const k of ['_01_', '_02_', '_03_']) {
     const b = R.bones.get(p + k + s)
     if (b) put(b, palmQ[2].identity(), w * CARRY_PALM.open)
   }
 }
+// his skin near the hands, for ramp clearance: a sample of torso, head and thigh vertices, and each hand's vertices, carried rigidly by their main bone
+function overSkinSet(R) {
+  const mesh = R.lods?.[0] || R.inst?.getObjectByProperty('isSkinnedMesh', true)
+  if (!mesh?.skeleton) return null
+  const g = mesh.geometry.attributes, P = g.position, N = g.normal, I = g.skinIndex, W = g.skinWeight, B = mesh.skeleton.bones, out = { mesh, body: [], l: [], r: [] }
+  for (let i = 0; i < P.count; i++) {
+    let b = 0, m = -1
+    for (let j = 0; j < 4; j++) { const x = W.getComponent(i, j); if (x > m) { m = x; b = I.getComponent(i, j) } }
+    const n = B[b].name, to = /^(pelvis|spine_0|neck_01|Head|clavicle_|thigh_)/.test(n) ? (i % 8 ? null : out.body) : /^(hand|index|middle|ring|pinky|thumb)_/.test(n) && i % 4 === 0 ? out[n.slice(-1)] : null
+    if (to) { const m = new THREE.Matrix4().multiplyMatrices(mesh.skeleton.boneInverses[b], mesh.bindMatrix); to.push([B[b], new THREE.Vector3().fromBufferAttribute(P, i).applyMatrix4(m), N && to === out.body ? new THREE.Vector3().fromBufferAttribute(N, i).transformDirection(m) : null]) }
+  }
+  return out
+}
+// a held cover's drawn path while his arms come up (carryW under 1): it waits at a hold in front of his belly, upright like a shield, gripped at the rim's sides,
+// then rises clear of his skin past his face and over his head into its overhead hold, tilting back on the way; the grips slide to the overhead grip once it is over his head
+const COVER_PATH = { ease: 0.6, wait: 0.3, clear: 0.04, drop: 0.05, hand: 0.07, reach: 0.88, tilt: [1.2, 1.2], mid: 0.5, run: 2, chest: 0.5, settle: 0.3, hold: 0.3, errLo: 0.01, errHi: 0.015, lead: 0.1, fade: 0.1, slew: 0.1, leave: 0.15, carry: 3, after: 0.2 }
+const coverPathV = [new THREE.Vector3(), new THREE.Vector3(), new THREE.Matrix4(), new THREE.Vector3()], coverPathQ = [0, 0, 0, 1]
+const hermite = (a, b, ta, tb, t) => { const t2 = t * t, t3 = t2 * t; return (2 * t3 - 3 * t2 + 1) * a + (t3 - 2 * t2 + t) * ta + (-2 * t3 + 3 * t2) * b + (t3 - t2) * tb }
+// the path's progress and the grips' slide for the path's own clock k (0 to 1 over COVER_PATH.ease from the pickup; carryW keeps its ramp)
+function coverPathAt(k) {
+  const P = COVER_PATH, v = clamp((k - P.wait) / (1 - P.wait), 0, 1), e = clamp((v - P.mid) / (1 - P.mid), 0, 1)
+  return [v, e * e * (3 - 2 * e)]
+}
+// his skin's reach in his frame (from the capsule centre: forward, up): the front of his torso and face where the rising cover and the hands behind it pass
+// (heights from the start hold to the top of his head, across the hands' width), and the top of his head
+function coverPathBody(R, x, y, z, fx, fz, lo, wide) {
+  const S = R.overSkin ||= overSkinSet(R), out = [0.2, 0.9]
+  if (!S) return out
+  const [v] = coverPathV, M = coverPathV[2].copy(S.mesh.matrixWorld).multiply(S.mesh.bindMatrixInverse), rx = -fz, rz = fx
+  let front = -Infinity, top = -Infinity
+  for (const [bone, p] of S.body) {
+    if (bone.name.startsWith('thigh_')) continue
+    v.copy(p).applyMatrix4(bone.matrixWorld).applyMatrix4(M)
+    const f = (v.x - x) * fx + (v.z - z) * fz, u = v.y - y, r = (v.x - x) * rx + (v.z - z) * rz
+    if (u > lo && Math.abs(r) < wide) front = Math.max(front, f)
+    if (bone.name === 'Head') top = Math.max(top, u)
+  }
+  if (front > -Infinity) out[0] = front
+  if (top > -Infinity) out[1] = top
+  return out
+}
+// the start hold's height: as low as his shoulders let both hands reach the rim's sides
+function coverPathLow(R, x, y, z, fx, fz, f0, Rc, y0) {
+  const sh = coverPathV[0], el = coverPathV[1], rx = -fz, rz = fx
+  let low = y0
+  for (const s of ['l', 'r']) {
+    const u = R.bones.get('upperarm_' + s), l = R.bones.get('lowerarm_' + s), h = R.bones.get('hand_' + s)
+    if (!u || !l || !h) continue
+    u.getWorldPosition(sh); l.getWorldPosition(el); const L = (sh.distanceTo(el) + el.distanceTo(h.getWorldPosition(coverPathV[3]))) * COVER_PATH.reach
+    const f = (sh.x - x) * fx + (sh.z - z) * fz, r = Math.abs((sh.x - x) * rx + (sh.z - z) * rz), d2 = L * L - (f0 - f) ** 2 - (Rc - r) ** 2
+    low = Math.max(low, (sh.y - y) - (d2 > 0 ? Math.sqrt(d2) : 0))
+  }
+  return low
+}
+// writes the path's pose into coverOut (which holds the overhead hold, follow included)
+function coverPath(R, x, y, z, yaw, K, pk, speed) {
+  const P = COVER_PATH, Rc = objR(K), T = armUnder(K), fx = -Math.sin(yaw), fz = -Math.cos(yaw), [v] = coverPathAt(pk), run = speed > P.run
+  const t0 = P.tilt[0], t1 = P.tilt[1], t2 = HAMMER.heldTilt, yr = (R.shoulderRest ?? 0.6) - Rc * (run ? P.chest : 1) - P.drop
+  const [front, top] = coverPathBody(R, x, y, z, fx, fz, yr - Rc, Rc + P.hand)
+  // the keys (forward, up, tilt of the disc's normal from straight up, toward his front): straight up in front of him, then back over his head into the overhead hold
+  // (running, he leans far over it: the start is from his chest up, as high as both hands need to reach it clear of him, and its place is smoothed so it doesn't bob with his shoulders)
+  let f0 = front + P.hand + T + P.clear + Rc * Math.cos(t0), u0 = coverPathLow(R, x, y, z, fx, fz, f0, Rc, yr)
+  const S0 = R.coverStart ||= [f0, u0, -1, null]
+  // (once per rig frame, however many draw calls ask for the path: R.carryT is partsRig's frame time)
+  if (S0[2] !== R.coverPathGen) { S0[0] = f0; S0[1] = u0; S0[2] = R.coverPathGen; S0[3] = R.carryT } else if (S0[3] !== R.carryT) { S0[3] = R.carryT; S0[0] += (f0 - S0[0]) * P.settle; S0[1] += (u0 - S0[1]) * P.settle }
+  if (run) { f0 = S0[0]; u0 = S0[1] }
+  const f1 = Math.max(f0, front + P.hand + T + P.clear + Rc * Math.cos(t1)) + (run ? 0 : 0), u1 = top + P.clear + Rc * Math.sin(Math.PI / 2 - t1)
+  const ex = coverOut.p[0] - x, ez = coverOut.p[2] - z, f2 = ex * fx + ez * fz, r2 = ex * -fz + ez * fx, u2 = coverOut.p[1] - y
+  const seg = v < P.mid ? 0 : 1, s = seg ? (v - P.mid) / (1 - P.mid) : v / P.mid, k = (a, b, c) => seg ? hermite(b, c, (c - a) / 2, 0, s) : hermite(a, b, 0, (c - a) / 2, s)
+  const f = k(f0, f1, f2), u = k(u0, u1, u2), tilt = k(t0, t1, t2), r = r2 * (seg ? s * s * (3 - 2 * s) : 0)
+  coverOut.p[0] = x + fx * f - fz * r; coverOut.p[1] = y + u; coverOut.p[2] = z + fz * f + fx * r
+  coverPathQ[0] = -Math.sin(tilt / 2); coverPathQ[3] = Math.cos(tilt / 2)
+  coverQy[1] = Math.sin(yaw / 2); coverQy[3] = Math.cos(yaw / 2)
+  qmulTo(coverOut.q, coverQy, coverPathQ)
+  const L = R.coverLast ||= { p: [0, 0, 0], q: [0, 0, 0, 1] }
+  for (let i = 0; i < 4; i++) { if (i < 3) L.p[i] = coverOut.p[i]; L.q[i] = coverOut.q[i] }
+  return coverOut
+}
+// the drawn pose a held cover's pickup ease heads for: on the path (the grab, then until the path's clock runs out) it is the path's pose, from the carrier's drawn place,
+// so the cover rises once from where it lay to the path's start; null otherwise (the entry keeps its pose). Shared by the host's and the guest's drawn lists.
+const coverDrawnH = { t: 0, x: 0, y: 0, z: 0, yaw: 0, C: null, who: null }
+function coverPathDrawn(o, by) {
+  if (!o?.K?.cover || by === undefined) return null
+  const a = avatars.get(by), R = a?.rig
+  if (!R || !a.mesh || bodyOf(a.spec?.model) !== 'maniak') return null
+  const [k] = partsActOf(by)
+  if (!(k === 4 || k === 0 && (R.coverPathK ?? 1) < 1)) return null
+  const H = coverDrawnH, m = a.mesh.position
+  H.x = m.x; H.y = m.y; H.z = m.z; H.yaw = a.mesh.rotation.y; H.C = a.spec
+  return partsCarryDrawn(by, o, H)
+}
+// the path's clock: from 0 at the pickup (through the grab) to 1, back to 0 once no cover is held
+// (an act other than the grab ends it: the cover then stays in its overhead hold, as before)
+function coverPathTick(R, hold, over, code, dt) {
+  const P = COVER_PATH, was = R.coverPathK ?? 1
+  if (!(hold?.at?.K?.cover && hold.grip === 'overhead')) { if (was) R.coverPathGen = (R.coverPathGen || 0) + 1; R.coverPathK = 0; R.coverHeld = 0; R.coverErr = 0; R.coverRate = 1; R.coverLeave = undefined; R.coverAfter = undefined; R.coverWaiting = false; return }
+  if (R.coverAfter !== undefined) R.coverAfter = R.coverAfter + dt / P.after >= 1 ? undefined : R.coverAfter + dt / P.after
+  if (code === 5 || code === 6) { if (was < 1) R.coverLeave = 0; R.coverPathK = 1; R.coverAfter = undefined }
+  else if (over && was < 1) {
+    // from phase B on, the clock slows while a hand is short of its grip: the rate is 1 at the worse full-weight hand's error <= errLo, 0 at >= errHi (smooth between),
+    // eased in over the last P.lead of clock before phase B and out over the last P.fade of the P.hold budget of lost time; the error itself can jump between frames,
+    // so in phase B (where the cover moves on the clock) the rate moves at most dt / P.slew a frame; before it the cover waits at its start and the arms' ramp is flat, so it follows the error
+    const C = R.coverCarry, sm = e => { e = clamp(e, 0, 1); return e * e * (3 - 2 * e) }
+    if (C) C.n = Math.max(0, C.n - 1)
+    const r0 = R.coverRate ?? 1, want = 1 - sm(((R.coverErr || 0) - P.errLo) / (P.errHi - P.errLo)) * sm((was - P.wait + P.lead) / P.lead) * sm((P.hold - (R.coverHeld || 0)) / P.fade)
+    const rate = was < P.wait ? want : clamp(want, r0 - dt / P.slew, r0 + dt / P.slew), slow = 1 - rate
+    R.coverHeld = (R.coverHeld || 0) + dt * slow
+    // the hand's offset left when the hold ends is carried out over COVER_PATH.carry frames
+    const waiting = slow > 1e-3
+    if (!waiting && R.coverWaiting && C) C.n = P.carry
+    R.coverWaiting = waiting; R.coverRate = rate
+    R.coverPathK = Math.min(1, was + dt / P.ease * rate)
+    if (R.coverPathK >= 1) R.coverAfter = 0
+  }
+  if (R.coverLeave !== undefined) R.coverLeave = R.coverLeave + dt / P.leave >= 1 ? undefined : R.coverLeave + dt / P.leave
+}
+// an act that ends the path mid-way (club swing, whirl) starts from where the cover was on it, blending into the act's pose
+function coverPathLeave(id, p, q) {
+  const R = avatars.get(id)?.rig, e = R?.coverLeave, L = R?.coverLast
+  if (e === undefined || !L) return
+  const w = e * e * (3 - 2 * e)
+  for (let i = 0; i < 3; i++) p[i] = L.p[i] + (p[i] - L.p[i]) * w
+  nlerpTo(q, L.q, q, w)
+}
+// the drawn path is on while a Maniak-bodied carrier's arms come up to a held cover (during the grab, and until the path's clock runs out), else the overhead hold as before
+function coverPathOn(id, K, k, x, y, z, yaw) {
+  const av = avatars.get(id), R = av?.rig
+  if (!R || !(k === 0 || k === 4) || bodyOf(av.spec?.model) !== 'maniak' || !((k === 4 ? 0 : R.coverPathK ?? 1) < 1)) return
+  coverPath(R, x, y, z, yaw, K, k === 4 ? 0 : R.coverPathK, av.v || 0)
+}
+// on the drawn path: the arm's swivel about its shoulder-to-hand line (the hand stays put) picked so the upper arm's twist from rest is nearest the overhead hold's own
+const overSwivelQ = [new THREE.Quaternion(), new THREE.Quaternion(), new THREE.Quaternion(), new THREE.Quaternion()], overSwivelV = Array.from({ length: 5 }, () => new THREE.Vector3())
+const smooth01 = e => { e = clamp(e, 0, 1); return e * e * (3 - 2 * e) }
+function overSwivel(R, s, ref, first, dn, mix) {
+  const up = R.bones.get('upperarm_' + s), lo = R.bones.get('lowerarm_' + s), hand = R.bones.get('hand_' + s), rest = (R.overBind ||= rigRestQ(R, ['upperarm_l', 'upperarm_r'])).get('upperarm_' + s)
+  if (!up || !lo || !hand || !rest) return
+  const [q0, par, rot, d] = overSwivelQ, [sh, ax, bx, el] = overSwivelV, was = (R.overElbow ||= { l: new THREE.Vector3(), r: new THREE.Vector3() })[s], cont = !first && was.lengthSq() > 0
+  up.getWorldPosition(sh); hand.getWorldPosition(ax).sub(sh).normalize(); bx.copy(lo.position).normalize()
+  q0.copy(up.quaternion); up.parent.getWorldQuaternion(par)
+  // cost: the twist's distance from ref, plus the elbow's move since the last frame (so it never jumps to another branch)
+  // (mix 0 -> 1, after the path: the target becomes the plain pole solution's own twist and the other terms fade, so the ease ends on the hold's pose)
+  const twistAt = k => { rot.setFromAxisAngle(ax, k); up.quaternion.copy(q0).premultiply(rot.premultiply(d.copy(par).invert()).multiply(par)); d.copy(rest).invert().multiply(up.quaternion); return 2 * Math.atan2(d.x * bx.x + d.y * bx.y + d.z * bx.z, d.w) }
+  const th0 = twistAt(0), keep = 1 - (mix || 0), want = th0 + Math.atan2(Math.sin(ref - th0), Math.cos(ref - th0)) * keep
+  const at = k => { const th = twistAt(k)
+    let c = Math.abs(Math.atan2(Math.sin(th - want), Math.cos(th - want)))
+    if (cont || dn) { up.updateWorldMatrix(false, true); lo.getWorldPosition(el) }
+    // and the forearm's lean out of the disc's plane (the wrist bends that much to put the palm on it)
+    if (dn) { const fa = hand.getWorldPosition(overSwivelV[4]).sub(el).normalize(); c += keep * ARM_OVER.swivelWrist * Math.asin(Math.min(1, Math.abs(fa.dot(dn)))) }
+    if (cont) c += keep * ARM_OVER.swivelHold * el.sub(sh).distanceTo(was)
+    return c }
+  let best = 0, bv = at(0)
+  for (let i = -23; i <= 24; i++) { const k = i * Math.PI / 24, v = at(k); if (v < bv) { bv = v; best = k } }
+  for (let h = Math.PI / 48; h > 0.004; h /= 2) for (const k of [best - h, best + h]) { const v = at(k); if (v < bv) { bv = v; best = k } }
+  at(best); up.updateWorldMatrix(false, true); lo.getWorldPosition(was).sub(sh)
+}
 function armOver(a, R, hold, at, w, fx, fz, rx, rz) {
   const K = at.K, O = ARM_OVER, [, , , , , , , , goal, pole, s0] = armV
   if (K.cover) {
-    const q = armQ[5].set(at.q[0], at.q[1], at.q[2], at.q[3]), [ax, dn, bk] = overV, k = objR(K) - O.rim, t = armUnder(K) + O.palm, c = Math.cos(O.rimAt) * k, b = Math.sin(O.rimAt) * k
-    ax.set(1, 0, 0).applyQuaternion(q); dn.set(0, 1, 0).applyQuaternion(q); bk.set(0, 0, 1).applyQuaternion(q)
-    ;[['l', -1], ['r', 1]].forEach(([s, sg]) => {
-      goal.set(at.x + ax.x * c * sg + bk.x * b - dn.x * t, at.y + ax.y * c * sg + bk.y * b - dn.y * t, at.z + ax.z * c * sg + bk.z * b - dn.z * t)
-      R.bones.get('upperarm_' + s).getWorldPosition(s0)
+    const q = armQ[5].set(at.q[0], at.q[1], at.q[2], at.q[3]), [ax, dn, bk, p1, p2] = overV, k = objR(K) - O.rim, t = armUnder(K) + O.palm
+    dn.set(0, 1, 0).applyQuaternion(q); if (dn.y < 0) dn.negate()
+    ax.set(rx, 0, rz).addScaledVector(dn, -(rx * dn.x + rz * dn.z)).normalize(); bk.set(-fx, 0, -fz).addScaledVector(dn, fx * dn.x + fz * dn.z).normalize()
+    // on the drawn path (carryW under 1) the grips hold the rim's sides until the cover is over his head, then slide to the overhead grip;
+    // the arms come in at the path's start while the cover waits there, then ride it at full weight
+    const onPath = (R.coverPathK ?? 1) < 1 && bodyOf(a.spec?.model) === 'maniak', [, slide] = onPath ? coverPathAt(R.coverPathK) : [1, 1], rimAt = O.rimAt * slide, rimSlide = O.rimSlide * slide
+    if (onPath) { const e = clamp(R.coverPathK / COVER_PATH.wait, 0, 1); w = e * e * (3 - 2 * e) }
+    const after = !onPath && bodyOf(a.spec?.model) === 'maniak' ? R.coverAfter : undefined
+    R.coverErrN = 0
+    // on the path both hands' goals move along the normal by one common offset (the larger of the two loops'), so the grips mirror on the cover
+    const arm = ([s, sg], common, measure) => {
+      // the grip slides along the rim toward the front (its low edge) only as far as the arm needs to reach it (bisection: no jump between frames)
+      const rim = a => goal.set(at.x + (ax.x * Math.cos(a) * sg + bk.x * Math.sin(a)) * k - dn.x * t, at.y + (ax.y * Math.cos(a) * sg + bk.y * Math.sin(a)) * k - dn.y * t, at.z + (ax.z * Math.cos(a) * sg + bk.z * Math.sin(a)) * k - dn.z * t)
+      R.bones.get('upperarm_' + s).getWorldPosition(s0); R.bones.get('lowerarm_' + s).getWorldPosition(p1); R.bones.get('hand_' + s).getWorldPosition(p2)
+      const far = (s0.distanceTo(p1) + p1.distanceTo(p2)) * O.rimReach
+      // (on the path both grips keep the path's common slide, mirrored: no per-hand slide for reach)
+      if (rim(rimAt).distanceTo(s0) > far && !onPath) { let lo = rimAt, hi = rimAt + rimSlide; if (rim(hi).distanceTo(s0) <= far) { for (let i = 0; i < 6; i++) { const m = (lo + hi) / 2; if (rim(m).distanceTo(s0) > far) lo = m; else hi = m } } rim(hi) }
       pole.set(s0.x + rx * sg * O.rimPole[0] + fx * O.rimPole[2], s0.y + O.rimPole[1], s0.z + rz * sg * O.rimPole[0] + fz * O.rimPole[2])
-      armReach(R, 'upperarm_' + s, 'lowerarm_' + s, 'hand_' + s, goal, pole, w)
-      const fa = overV[4]
-      R.bones.get('lowerarm_' + s).getWorldPosition(s0); R.bones.get('hand_' + s).getWorldPosition(fa).sub(s0)
-      overPalm(R, s, sg, fa, dn, w)
-    })
+      // then close the loop on contact: the hand's highest bone (wrist, knuckles or fingertips) is kept a skin's depth under the disc
+      // the goal is found at full weight, so a part-weight ramp can't push it through the disc, and the layer's weight is applied once at the end
+      const keep = ['upperarm_', 'lowerarm_', 'hand_', ...OVER_FINGERS].map(n => R.bones.get(n + s)).filter(Boolean).map(b => [b, b.quaternion.clone()])
+      const tips = ['hand_', 'middle_01_', 'index_01_', 'pinky_01_', 'middle_03_', 'index_03_', 'pinky_03_'].map(n => R.bones.get(n + s)).filter(Boolean)
+      const reach = k => {
+        armReach(R, 'upperarm_' + s, 'lowerarm_' + s, 'hand_' + s, goal, pole, k)
+        if (onPath) { const e = coverPathAt(R.coverPathK)[0]; overSwivel(R, s, -sg * O.pathTwist * e * e * (3 - 2 * e), R.coverPathK <= 1 / 30 / COVER_PATH.ease + 1e-6, dn) }
+        // after the path ends, the hold's arm swivels from the path's end twist into its own over COVER_PATH.after (the twists differ at a run)
+        else if (after !== undefined) overSwivel(R, s, -sg * O.pathTwist, false, dn, smooth01(after))
+        const fa = overV[4]
+        R.bones.get('lowerarm_' + s).getWorldPosition(s0); R.bones.get('hand_' + s).getWorldPosition(fa).sub(s0)
+        overPalm(R, s, sg, fa, dn, k)
+      }
+      // (on the path the goal may only move toward his side: a hand that can't reach keeps its rim point, mirrored with the other)
+      if (common !== null) { goal.addScaledVector(dn, -common); reach(1) }
+      else {
+        let moved = 0
+        for (let i = 0; i < 3; i++) {
+          if (i) for (const [b, q] of keep) b.quaternion.copy(q)
+          reach(1)
+          if (i === 2) break
+          let d = -Infinity
+          for (const b of tips) { b.getWorldPosition(p1); d = Math.max(d, (p1.x - at.x) * dn.x + (p1.y - at.y) * dn.y + (p1.z - at.z) * dn.z + armUnder(K) + O.skin) }
+          if (onPath) d = Math.max(0, d)
+          if (Math.abs(d) < 0.004) break
+          goal.addScaledVector(dn, -d); moved += d
+        }
+        if (measure) { for (const [b, q] of keep) b.quaternion.copy(q); return moved }
+      }
+      // (on the path, the worse full-weight hand's distance to its goal sets the clock's rate in coverPathTick: it slows while a hand is short of its grip)
+      if (onPath) {
+        R.bones.get('hand_' + s).getWorldPosition(p2); R.coverErrN = Math.max(R.coverErrN, p2.distanceTo(goal))
+        // what's left of the hand's offset when the wait ends is carried out over COVER_PATH.carry frames (the hand eases onto its grip instead of snapping)
+        const C = R.coverCarry ||= { l: new THREE.Vector3(), r: new THREE.Vector3(), n: 0 }
+        if (R.coverWaiting) C[s].subVectors(p2, goal).clampLength(0, 0.015)
+        else if (C.n > 0) { goal.addScaledVector(C[s], C.n / COVER_PATH.carry); for (const [b, q] of keep) b.quaternion.copy(q); reach(1) }
+      }
+      // a part-weight ramp blends the upper arm's swing and its twist about the bone apart, both from its rest pose (one slerp takes the twist route on a long arc and spins the arm), the forearm and hand as a plain blend
+      if (w < 1) {
+        const up = R.bones.get('upperarm_' + s), lo = R.bones.get('lowerarm_' + s), rest = (R.overBind ||= rigRestQ(R, ['upperarm_l', 'upperarm_r'])).get('upperarm_' + s)
+        const [tU, tL, cS, tS, tw] = overSwing, ax = overV[5].copy(lo.position).normalize()
+        const split = (q, S) => { S.copy(rest).invert().multiply(q); let th = 2 * Math.atan2(S.x * ax.x + S.y * ax.y + S.z * ax.z, S.w); th = Math.atan2(Math.sin(th), Math.cos(th)); S.multiply(tw.setFromAxisAngle(ax, -th)); return th }
+        tU.copy(up.quaternion); tL.copy(lo.quaternion)
+        for (const [b, q] of keep) b.quaternion.copy(q)
+        if (rest) {
+          const tc = split(up.quaternion, cS), tt = split(tU, tS), th = clamp(tc + Math.atan2(Math.sin(tt - tc), Math.cos(tt - tc)) * w, -O.twistMax, O.twistMax)
+          up.quaternion.copy(rest).multiply(cS.slerp(tS, w)).multiply(tw.setFromAxisAngle(ax, th))
+        } else up.quaternion.slerp(tU, w)
+        lo.quaternion.slerp(tL, w)
+        const fa = overV[4]
+        lo.getWorldPosition(s0); R.bones.get('hand_' + s).getWorldPosition(fa).sub(s0)
+        overPalm(R, s, sg, fa, dn, w)
+      }
+    }
+    const sides = [['l', -1], ['r', 1]]
+    if (onPath && O.pathCommon) {
+      const n0 = (R.palmSave ||= []).length, m = Math.max(arm(sides[0], null, true), arm(sides[1], null, true))
+      R.palmSave.length = n0
+      for (const S of sides) arm(S, m, false)
+    } else for (const S of sides) arm(S, null, false)
+    if (onPath) R.coverErr = R.coverErrN
     return
   }
   const B = armBounds(at), G = K.carryGrip
