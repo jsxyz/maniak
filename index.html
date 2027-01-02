@@ -4641,7 +4641,98 @@ function soleLine(T, x, z, flat) {
 function soleEdge(f, z) {
   return f.y0 + clamp(((f.up > 0 ? z - f.z0 : f.z1 - z) / f.tread + 1) * f.rise, 0, f.steps * f.rise)
 }
-const soleFoot = [0, 1].map(() => ({ low: 0, need: 0, ahead: 0, front: 0, shift: 0, glide: 0, gz: 0, base: 0, off: 0, all: 0, len: 0, slack: 0, hip: new THREE.Vector3(), knee: new THREE.Vector3(), ank: new THREE.Vector3(), q: new THREE.Quaternion() }))
+// A settled lying pedestrian (knocked down and lying, or dead) is ground for the Maniak's soles: its drawn top surface, baked once per body, detail level,
+// clip frame and gore marks from the skinned mesh in the body's own frame (a height per SOLE_BODY.cell square; cut limbs and hidden layers are left out, as drawn). Falling, getting up, fading, rolled, dogs and ragdolls are not ground.
+const SOLE_BODY = { near: 2.2, level: 0.6, cell: 0.04, notes: 64, work: 4000 }
+const soleLie = [], soleBody = [], soleBodyM = new Float32Array(12), soleAt = []
+let soleWork = 0
+// Only bodies near a drawn Maniak are noted: the city keeps far more lying bodies than SOLE_BODY.notes.
+function soleMarks() {
+  soleAt.length = 0; soleWork = SOLE_BODY.work
+  for (const a of avatars.values()) if (a.mesh?.visible && bodyOf(a.spec?.model) === 'maniak') soleAt.push(a.mesh.position.x, a.mesh.position.z)
+}
+function soleNear(x, z) {
+  const r = SOLE_BODY.near + 1
+  for (let i = 0; i < soleAt.length; i += 2) if (Math.abs(x - soleAt[i]) < r && Math.abs(z - soleAt[i + 1]) < r) return true
+  return false
+}
+// The bake is spread over frames: each frame all bakes share SOLE_BODY.work steps (a vertex, a triangle, or 8 grid cells each), and a body is no ground until its bake is done.
+function soleBodyProfile(n) {
+  const fr = n.im.userData.frame.array, a = fr[n.i * 4], b = fr[n.i * 4 + 1], u = Math.round(fr[n.i * 4 + 2] * 100) / 100, mk = Math.floor(fr[n.i * 4 + 3] + 0.001) | 0
+  const key = n.k + ':' + a + ':' + b + ':' + u + ':' + mk, C = n.km.soleTop ||= new Map()
+  let J = C.get(key)
+  if (J?.H) return J
+  if (soleWork <= 0) return null
+  const g = n.im.geometry, pos = g.attributes.position, si = g.attributes.skinIndex, sw = g.attributes.skinWeight, lb = g.attributes.slLimb, ly = g.attributes.slLayer, N = pos.count, M = soleBodyM
+  if (!J) {
+    const d = n.km.tex.image.data, W = n.km.tex.image.width, h = THREE.DataUtils.fromHalfFloat, nb = Math.floor(W / 3), BM = new Float32Array(nb * 12)
+    for (let j = 0; j < nb; j++) for (const [row, k] of [[a, 1 - u], [b, u]]) { if (!k) continue; const o = (row * W + j * 3) * 4; for (let e = 0; e < 12; e++) BM[j * 12 + e] += k * h(d[o + e]) }
+    C.set(key, J = { BM, X: new Float32Array(N), Y: new Float32Array(N), Z: new Float32Array(N), v: 0, t: 0, x0: Infinity, z0: Infinity, x1: -Infinity, z1: -Infinity, G: null, f: 0, c: 0, nb })
+  }
+  J.f++
+  const X = J.X, Y = J.Y, Z = J.Z, BM = J.BM
+  for (; J.v < N && soleWork > 0; J.v++, soleWork--) {
+    const v = J.v, L = ly ? Math.round(ly.getX(v)) : 0
+    if (lb && (mk & Math.round(lb.getX(v))) || L > 0 && (mk & (16 << L))) { X[v] = Y[v] = Z[v] = NaN; continue }
+    M.fill(0)
+    for (let c = 0; c < 4; c++) { const w = sw.getComponent(v, c); if (!w) continue; const o = si.getComponent(v, c) * 12; for (let e = 0; e < 12; e++) M[e] += w * BM[o + e] }
+    const px = pos.getX(v), py = pos.getY(v), pz = pos.getZ(v)
+    X[v] = M[0] * px + M[1] * py + M[2] * pz + M[3]; Y[v] = M[4] * px + M[5] * py + M[6] * pz + M[7]; Z[v] = M[8] * px + M[9] * py + M[10] * pz + M[11]
+    J.x0 = Math.min(J.x0, X[v]); J.x1 = Math.max(J.x1, X[v]); J.z0 = Math.min(J.z0, Z[v]); J.z1 = Math.max(J.z1, Z[v])
+  }
+  if (J.v < N) return null
+  const s = SOLE_BODY.cell, x0 = J.x0, z0 = J.z0, nx = Math.max(1, Math.ceil((J.x1 - x0) / s) + 1), nz = Math.max(1, Math.ceil((J.z1 - z0) / s) + 1), H = J.G ||= new Float32Array(nx * nz).fill(-Infinity)
+  const put = (i, j, y) => { if (i >= 0 && i < nx && j >= 0 && j < nz && y > H[j * nx + i]) H[j * nx + i] = y }
+  const idx = g.index ? g.index.array : null, T = idx ? idx.length : N
+  for (; J.t + 2 < T && soleWork > 0; J.t += 3, soleWork--) {
+    const t = J.t, p = idx ? idx[t] : t, q = idx ? idx[t + 1] : t + 1, r = idx ? idx[t + 2] : t + 2
+    const ax = X[p], az = Z[p], bx = X[q], bz = Z[q], cx = X[r], cz = Z[r], den = (bz - cz) * (ax - cx) + (cx - bx) * (az - cz)
+    if (ax !== ax || bx !== bx || cx !== cx) continue
+    for (const v of [p, q, r]) put(Math.round((X[v] - x0) / s), Math.round((Z[v] - z0) / s), Y[v])
+    if (Math.abs(den) < 1e-9) continue
+    const i0 = Math.max(0, Math.floor((Math.min(ax, bx, cx) - x0) / s)), i1 = Math.min(nx - 1, Math.ceil((Math.max(ax, bx, cx) - x0) / s))
+    const j0 = Math.max(0, Math.floor((Math.min(az, bz, cz) - z0) / s)), j1 = Math.min(nz - 1, Math.ceil((Math.max(az, bz, cz) - z0) / s))
+    const cells = (i1 - i0 + 1) * (j1 - j0 + 1)
+    J.c += cells; soleWork -= cells >> 3
+    for (let j = j0; j <= j1; j++) for (let i = i0; i <= i1; i++) {
+      const x = x0 + i * s, z = z0 + j * s, l0 = ((bz - cz) * (x - cx) + (cx - bx) * (z - cz)) / den, l1 = ((cz - az) * (x - cx) + (ax - cx) * (z - cz)) / den, l2 = 1 - l0 - l1
+      if (l0 >= 0 && l1 >= 0 && l2 >= 0) put(i, j, l0 * Y[p] + l1 * Y[q] + l2 * Y[r])
+    }
+  }
+  if (J.t + 2 < T) return null
+  const out = { x0, z0, nx, nz, H, cost: [J.nb, N, T / 3, J.c, J.f] }
+  C.set(key, out)
+  return out
+}
+// The settled lying bodies near a Maniak at P on this floor, each with its profile and its drawn instance transform (yaw and scale only), or null.
+function soleBodiesNear(P, floor) {
+  soleBody.length = 0
+  for (const n of soleLie) {
+    if (Math.abs(n.y - floor) > SOLE_BODY.level) continue
+    const dx = Math.abs(n.x - P.x), dz = Math.abs(n.z - P.z)
+    if (dx > SOLE_BODY.near + 1 || dz > SOLE_BODY.near + 1) continue
+    const pr = soleBodyProfile(n)
+    if (!pr || dx > SOLE_BODY.near || dz > SOLE_BODY.near) continue
+    const e = n.im.instanceMatrix.array, o = n.i * 16, w2 = e[o] * e[o] + e[o + 2] * e[o + 2]
+    if (!(w2 > 0)) continue
+    const f = n.im.userData.frame.array[n.i * 4 + 3], drop = (f - Math.floor(f + 0.001)) * 2 * 0.85
+    soleBody.push({ pr, a0: e[o] / w2, a2: e[o + 2] / w2, a8: e[o + 8] / w2, a10: e[o + 10] / w2, sy: e[o + 5], x: e[o + 12], y: e[o + 13], z: e[o + 14], drop })
+  }
+  return soleBody.length ? soleBody : null
+}
+// The highest body top under a world point, or -Infinity.
+function soleBodyTop(BD, x, z) {
+  let top = -Infinity
+  for (const b of BD) {
+    const dx = x - b.x, dz = z - b.z, lx = b.a0 * dx + b.a2 * dz, lz = b.a8 * dx + b.a10 * dz, pr = b.pr, s = SOLE_BODY.cell
+    const i = Math.round((lx - pr.x0) / s), j = Math.round((lz - pr.z0) / s)
+    if (i < 0 || j < 0 || i >= pr.nx || j >= pr.nz) continue
+    const y = pr.H[j * pr.nx + i]
+    if (y > -Infinity) top = Math.max(top, b.y + (y - b.drop) * b.sy)
+  }
+  return top
+}
+const soleFoot = [0, 1].map(() => ({ low: 0, need: 0, ahead: 0, front: 0, shift: 0, glide: 0, gz: 0, base: 0, off: 0, all: 0, len: 0, slack: 0, hip: new THREE.Vector3(), knee: new THREE.Vector3(), ank: new THREE.Vector3(), q: new THREE.Quaternion(), bx: 0, bz: 0 }))
 const soleFwd = new THREE.Vector3(), soleGoal = new THREE.Vector3(), solePole = new THREE.Vector3(), soleQ = new THREE.Quaternion()
 let soleP = new Float32Array(0)
 function soleLegs(R) {
@@ -4685,6 +4776,7 @@ function rigSoleFloor(a, R, floor, dt) {
     if (L) L[i][2].getWorldPosition(f.ank)
   }
   if (soleP.length < S.length * 3) soleP = new Float32Array(S.length * 3)
+  const BD = L ? soleBodiesNear(P, floor) : null, ak = R.soleAnk ||= [NaN, NaN, NaN, NaN]
   let last = null, f = F[0], n = 0
   for (const s of S) {
     if (s.bone !== last) { soleM.multiplyMatrices(m.matrixWorld, m.bindMatrixInverse).multiply(s.bone.matrixWorld); last = s.bone; f = F[s.bone.name.endsWith('_l') ? 0 : 1] }
@@ -4702,6 +4794,9 @@ function rigSoleFloor(a, R, floor, dt) {
     if (known && fl) { const held = st[6 + i] || 0, give = SOLE.yield * dt * f.glide; f.shift = Math.max(f.shift, clamp(held - clamp(held, -give, give) + up * (f.ank.z - was) * (1 - f.glide), -SOLE.hold, SOLE.hold)) }
     st[6 + i] = f.shift
     f.gz = f.ank.z - up * f.shift
+    f.bx = f.bz = 0
+    if (BD && dt > 0 && ak[2 * i] === ak[2 * i]) { const vx = (f.ank.x - ak[2 * i]) / dt * SOLE.lead, vz = (f.ank.z - ak[2 * i + 1]) / dt * SOLE.lead, v = Math.hypot(vx, vz), c = v > 0.35 ? 0.35 / v : 1; f.bx = vx * c; f.bz = vz * c }
+    ak[2 * i] = f.ank.x; ak[2 * i + 1] = f.ank.z
   }
   last = null; n = 0
   for (const s of S) {
@@ -4710,6 +4805,7 @@ function rigSoleFloor(a, R, floor, dt) {
     let top = T ? soleTop(T, x, z, flat) : flat
     if (f.glide && x > fl.x0 - 0.1 && x < fl.x1 + 0.1) top += f.glide * Math.max(0, soleEdge(fl, z) - top)
     if (f.ahead) top = Math.max(top, soleTop(T, x, z + f.ahead, flat))
+    if (BD) { top = Math.max(top, soleBodyTop(BD, x, z)); if (f.bx || f.bz) top = Math.max(top, soleBodyTop(BD, x + f.bx, z + f.bz)) }
     f.need = Math.max(f.need, top + SOLE.pad - y)
   }
   if (!L) {
@@ -4730,12 +4826,12 @@ function rigSoleFloor(a, R, floor, dt) {
   }
   goal = Math.min(goal, hi)
   if (T) { const line = soleLine(T, P.x, P.z, flat) + SOLE.pad - floor, free = SOLE.dip * (1 - clamp((a.v || 0) / SOLE.still, 0, 1)); goal = clamp(goal, line - free, line + free) }
-  const top = T ? SOLE.raise : SOLE.cap, r = SOLE.climb * dt, B0 = R.soleLift || 0
+  const top = T || BD ? SOLE.raise : SOLE.cap, r = SOLE.climb * dt, B0 = R.soleLift || 0
   const e = (Math.abs(goal - B0) > SOLE.soft ? SOLE.climb : SOLE.ease) * dt
   let B = T ? (st[0] === st[0] || back ? B0 + clamp(goal - B0, -r, r) : goal) : B0 + clamp(goal - B0, -e, e)
   for (let i = 0; i < 2; i++) {
     const f = F[i], held = st[i] - floor, rode = st[i] - st[4], n0 = held + clamp(f.off - held, -r, 2 * r), n1 = rode + clamp(f.off - rode, -r, 2 * r)
-    f.all = st[i] !== st[i] ? f.off : !T ? Math.max(f.off, rode - r) : Math.abs(f.off - n0) < Math.abs(f.off - n1) ? n0 : n1
+    f.all = st[i] !== st[i] ? f.off : !T ? (BD ? Math.min(Math.max(f.off, rode - r), rode + 2 * r) : Math.max(f.off, rode - r)) : Math.abs(f.off - n0) < Math.abs(f.off - n1) ? n0 : n1
     st[i] = floor + f.all
     B = Math.max(B, f.off - top)
   }
@@ -72202,6 +72298,8 @@ function slDrawSkinned(kitm, p, d, tint, scale = 1, gone = 0, agLook = null) {
   if (gone) im.userData.frame.array[i * 4 + 3] = gone
   if (kitm.look && (agLook || tint)) slLookWrite(im, i, tint, kitm, agLook)
   if (tint) im.setColorAt(i, slCol.setRGB(tint[0], tint[1], tint[2]))
+  if ((p.down || p.dead) && kitm !== slKit?.dog && !p.roll && !p.pitch && !(p.fw > 0) && (p.rec?.kind === 11 && p.clip === 'death' || p.rec?.kind === 1 && p.clip === 'knockback' && p.ct === SL_KO.ct) && soleLie.length < SOLE_BODY.notes && soleNear(p.x, p.z))
+    soleLie.push({ km: kitm, k, im, i, x: p.x, y: p.y, z: p.z })
 }
 const SL_NUDGE = { char: 1.1, clear: 0.5, look: 1, lookMax: 10, hold: 0.35, out: 3, outCar: 4.5, back: 0.9, max: 2.6, moving: 0.15, offFrames: 30, acc: 14 }
 const SL_AVOID = { passes: 3, width: { d: 0.3, 4: 0.3, 5: 0.45 }, move: 0.4, idle: 0.62, still: 0.8, lookMax: 3, max: 1.1, out: 1.5, cell: 6, still_v: 0.05, body: 0.45 }
@@ -73035,7 +73133,7 @@ function slFrame(t, dt, obl) {
   const T = isHost ? drawNow() : NET.renderT, kit = slKit, cam = camera
   if (st.view) { cam.position.set(...st.view.p); cam.lookAt(...st.view.t) }
   cam.updateMatrixWorld(); slPM.multiplyMatrices(cam.projectionMatrix, cam.matrixWorldInverse); slFrus.setFromProjectionMatrix(slPM)
-  slDropFrame = slDrops - slDropPrev; slDropPrev = slDrops; slVw.ok = true; slVw.x = cam.position.x; slVw.y = cam.position.y; slVw.z = cam.position.z; slLie.length = 0; slRetire(st, T)
+  slDropFrame = slDrops - slDropPrev; slDropPrev = slDrops; slVw.ok = true; slVw.x = cam.position.x; slVw.y = cam.position.y; slVw.z = cam.position.z; slLie.length = 0; soleLie.length = 0; soleMarks(); slRetire(st, T)
   for (const c of kit.root.children) if (c.isInstancedMesh) c.count = 0
   const qn = STREET.scale ?? 1, D = STREET.draw
   const cx = cam.position.x, cy = cam.position.y, cz = cam.position.z, A = st.S * 48, seen = (x, y, z, r) => slFrus.intersectsSphere(slSph.set(slV.set(x, y, z), r))
