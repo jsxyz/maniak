@@ -59117,7 +59117,7 @@ function takeSeats(s) {
 let objVel = null, vehHp = null
 const exactRow = e => Array.isArray(e) && e.length === 14 && Number.isInteger(e[0]) && e[0] >= 0 && e[0] < OBJ_MAX && e.every(Number.isFinite) &&
   e.slice(1, 4).every(x => Math.abs(x) <= WORLD.half) && Math.abs(Math.hypot(...e.slice(4, 8)) - 1) < 0.01 && e.slice(8).every(x => Math.abs(x) < 200)
-let ownExact = null, ownHold = 0, ownHoldUsed = 0, ownBlend = null, ownMoved = 0, replayN = 0, ownLateAt = 0, ownOwed = null
+let ownExact = null, ownHold = 0, ownHoldUsed = 0, ownBlend = null, ownMoved = 0, replayN = 0, ownLateAt = 0, ownOwed = null, ownDue = null, ownLast = null, ownLearnT = NaN
 const takeOwn = v => { ownExact = Array.isArray(v) && v.length === 6 && v.every(Number.isFinite) && Math.abs(v[0]) <= WORLD.half + 8 && Math.abs(v[2]) <= WORLD.half + 8 &&
   v[1] >= VOID_Y && v[1] <= LV.theme.lid && v.slice(3).every(x => Math.abs(x) < 200) ? v : null }
 function takeVel(v) {
@@ -59929,7 +59929,7 @@ function startJoin(code, again) {
   rigEnsure(RIG_BASES[0])
   scarsLater = false; if (!scarMesh) prepareScars()
   NET.roomCodeStr = code.trim().toUpperCase()
-  NET.predicted = newChar(NET.myCid, 6, 0); NET.admitted = false; NET.readySent = false; NET.helloAt = 0; NET.helloDue = true; rttLog.length = 0; rtt = rttMax = -1
+  NET.predicted = newChar(NET.myCid, 6, 0); ownOwed = ownDue = ownLast = null; NET.admitted = false; NET.readySent = false; NET.helloAt = 0; NET.helloDue = true; rttLog.length = 0; rtt = rttMax = -1
   clearTimeout(relinkTimer); relinkTimer = 0; relinkTries = 0
   const t0 = now(), stage = t => NET.phase === 'connecting' && setStatus('Connecting… ' + t)
   stage('to the signaling server')
@@ -60172,6 +60172,7 @@ const GUEST_MSGS = {
   if (!guestLoading && d.lv === WORLD.levelId && Array.isArray(d.cr) && !craterHeld(d.cr) && now() - levelSwitchAt >= LEVEL_SWITCH_MS) {
     levelSwitchAt = now(); loadLevel(WORLD.levelId, WORLD.levelGen) }
   if (d.lv === WORLD.levelId && !guestLoading) takeCraters(d.cr, d.cv)
+  if (ownDue && !(d.P || []).some(p => Array.isArray(p) && p[GAME.schema.col.id] === NET.myId)) ownDueRun()
   takeHeld(d.oh)
   takeSeats(d.od)
   takeVel(d.ov)
@@ -60195,9 +60196,25 @@ const GUEST_MSGS = {
     burnSound(f[10], f[0], f[1], f[2])
   }
   const mine = (d.P || []).find(p => p[GAME.schema.col.id] === NET.myId)
+  if (mine && !simView()) { NET.admitted ||= NET.myId > 0
+    const k = mine[GAME.schema.col.ack] | 0, L = ownDue?.L || []
+    if (ownDue && ownDue.k !== k) L.push([ownDue.lt, ownDue.k])
+    ownDue = { a: mine, t: d.t, sp: ownSpOk(d.sp) ? d.sp : ownDue?.sp, k, lt: ownDue?.k === k ? ownDue.lt : d.t, L }; return }
   if (mine) { NET.admitted ||= NET.myId > 0; carrierSnapT = d.t; reconcile(mine) }
-  if (NET.predicted) NET.predicted.spawnPick = NET.predicted.dead > 0 && Array.isArray(d.sp) && d.sp.length === 2 && d.sp.every(v => Number.isFinite(v) && Math.abs(v) <= WORLD.half) ? [d.sp[0], 0, d.sp[1]] : NET.predicted.dead > 0 ? NET.predicted.spawnPick : null
+  ownSpawn(d.sp)
   } },
+}
+// Snapshots that queue behind a long frame are all applied as they arrive, but the own row is reconciled once per frame, from the newest of them.
+function ownDueRun() {
+  const o = ownDue
+  ownDue = ownOwed = null
+  for (const [t, k] of o.L) { const e = NET.pending.find(p => p.seq === k); if (e) carrierLearn(t, e) }
+  carrierSnapT = o.t; ownLearnT = o.lt; reconcile(o.a); ownLearnT = NaN
+  ownSpawn(o.sp)
+}
+const ownSpOk = sp => Array.isArray(sp) && sp.length === 2 && sp.every(v => Number.isFinite(v) && Math.abs(v) <= WORLD.half)
+function ownSpawn(sp) {
+  if (NET.predicted) NET.predicted.spawnPick = NET.predicted.dead > 0 && ownSpOk(sp) ? [sp[0], 0, sp[1]] : NET.predicted.dead > 0 ? NET.predicted.spawnPick : null
 }
 function onGuestData(d) {
   if (!d) return
@@ -60422,7 +60439,7 @@ function reconcile(a) {
     stallSettle(t)
   }
   if (now() - last <= (gapUsual + 2 * TICK) * 1000) pendLast = NET.pending.length
-  carrierLearn(carrierSnapT, predAt)
+  carrierLearn(Number.isFinite(ownLearnT) ? ownLearnT : carrierSnapT, predAt)
   const faceIn = a.length <= F.face ? 0 : a[F.face]
   if (predAt && Number.isFinite(faceIn) && Number.isFinite(predAt.face)) NET.predicted.faceFix = wrapPi(faceIn - predAt.face)
 
@@ -60498,6 +60515,7 @@ function reconcile(a) {
     return
   }
 
+  if (ownLast && ownLast.ack === ack && ownLast.a.length === a.length && ownLast.a.every((v, i) => Object.is(v, a[i])) && ownHold === ownHoldUsed && objErr <= REWIND_EPS) { follow(); blend(); return }
   NET.reconcileErr = predAt
     ? OWN_PREDICTION.err(predAt, a)
     : Infinity
@@ -60508,7 +60526,7 @@ function reconcile(a) {
   if (late && lateT - ownLateAt < OWN_LATE_MS + Math.max(rtt, 0)) { follow(); blend(); return }
   if (replayN && replayN + NET.pending.length > MAX_PENDING) { ownOwed = a; follow(); blend(); return }
   ownHoldUsed = ownHold
-  if (!held && NET.reconcileErr <= REWIND_EPS && objErr <= REWIND_EPS && OWN_PREDICTION.agrees(predAt, a, web)) { follow(); blend(); NET.replaySteps = 0; return }
+  if (!held && NET.reconcileErr <= REWIND_EPS && objErr <= REWIND_EPS && OWN_PREDICTION.agrees(predAt, a, web)) { follow(); blend(); NET.replaySteps = 0; ownLast = { ack, a: a.slice() }; return }
 
   const pre = [NET.predicted.x, NET.predicted.y, NET.predicted.z, NET.predicted.warp || 0], useKeep = NET.predicted.useT || 0
   INSPECT_SINK?.pushNet(netRoleNow(), 'reconcile', Math.max(0, rttMax - rtt), Number.isFinite(NET.reconcileErr) ? NET.reconcileErr : 99, 0, Math.max(1, NET.roster.size))
@@ -60536,7 +60554,7 @@ function reconcile(a) {
   if (predAt?.sp === undefined) NET.predicted.useT = useKeep
   if (partsKeep) { for (const k of Object.keys(NET.predicted.parts)) if (!(k in partsKeep)) delete NET.predicted.parts[k]; Object.assign(NET.predicted.parts, partsKeep) }
   follow(); blend()
-  NET.replaySteps = n; replayN += n; NET.predJump = true
+  NET.replaySteps = n; replayN += n; NET.predJump = true; ownLast = { ack, a: a.slice() }
   const bx = pre[0] - NET.predicted.x, by = pre[1] - NET.predicted.y, bz = pre[2] - NET.predicted.z, pp = prevPose.get(NET.predicted)
   if (pre[3] === (NET.predicted.warp || 0)) {
     if (pp) { pp[0] -= bx; pp[1] -= by; pp[2] -= bz }
@@ -60609,7 +60627,7 @@ function clearSession() {
   clearTimeout(churnLater); churnLater = 0; churnAt = -Infinity; churnN = { joined: 0, left: 0 }; churnOne = ''
   clearTimeout(linesLater); linesLater = 0; linesDropped = 0; lineTokens = LINE_BURST; lineAt = now()
   NET.outSeq = 0; spawnAvoid = []
-  NET.pending.length = 0; NET.replaySteps = 0; NET.reconcileErr = 0; NET.predJump = false; tickSamples.clear(); ownHold = ownHoldUsed = 0; ownBlend = null; ownLateAt = 0; ownOwed = null
+  NET.pending.length = 0; NET.replaySteps = 0; NET.reconcileErr = 0; NET.predJump = false; tickSamples.clear(); ownHold = ownHoldUsed = 0; ownBlend = null; ownLateAt = 0; ownOwed = ownDue = ownLast = null
   lagOwed = 0; lagGive = 0; lagNow = 0; lagSlow = 0; heldN = 0; heldInp = null; stallN = 0; stallGiven = 0; idleN = 0; gapUsual = 0; snapSeen = null; heldSeq = 0; tickOk = false; ffAt = 0; pendLast = 0; stallDrop = 0
   if (ENV.isPage) { document.body.classList.remove('playing'); releasePointer() }
 }
@@ -90308,7 +90326,8 @@ function simLap(name, s) { const t = realNow(); background.simAdd(name, t - s); 
 function stepSim(t) {
   if (SIM) SIM.simFrameN++
   ownMoved = replayN = 0
-  if (ownOwed) { const r = ownOwed; ownOwed = null; reconcile(r) }
+  if (ownDue) ownDueRun()
+  else if (ownOwed) { const r = ownOwed; ownOwed = null; reconcile(r) }
   let dt = (t - last) / 1000, own = dt > 1
   const hid = ENV.hidden()
   if (!hid && dt < 1) { spiralRun = dt > spiralDt * 1.05 && lastSteps >= 3 ? spiralRun + 1 : Math.max(0, spiralRun - 1); spiralDt = dt }
