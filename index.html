@@ -3100,6 +3100,18 @@ function rigFloatAttrs(g) {
     for (const list of Object.values(geo.morphAttributes || {})) for (let i = 0; i < list.length; i++) list[i] = fl(list[i])
   }
 }
+function rigAliasOrm(g) {
+  try {
+    g.scene.traverse(o => {
+      for (const m of [].concat(o.material || [])) {
+        const r = m.roughnessMap, a = m.metalnessMap
+        if (r && a && r !== a && r.source === a.source && r.channel === a.channel && r.flipY === a.flipY && r.wrapS === a.wrapS && r.wrapT === a.wrapT && r.colorSpace === a.colorSpace
+          && r.rotation === a.rotation && r.offset.equals(a.offset) && r.repeat.equals(a.repeat) && r.center.equals(a.center)) m.metalnessMap = r
+      }
+    })
+  } catch (e) { reportError('rig', 'ormAlias', e, 'warn') }
+  return g
+}
 function rigFetch(file) {
   if (serverPage()) return Promise.reject(new Error('a dedicated server draws no models'))
   if (!rigGets.has(file)) rigGets.set(file, rigLib.then(loader => {
@@ -3107,7 +3119,7 @@ function rigFetch(file) {
     const once = base => new Promise((ok, no) => loader.load(base + file, ok, undefined, no))
     const at = base => new Promise((ok, no) => {
       let done = false, retry = false
-      const win = g => { if (!done) { done = true; D.state = 'loaded'; D.ms = Date.now() - D.t0; ok(g) } }
+      const win = g => { if (!done) { done = true; D.state = 'loaded'; D.ms = Date.now() - D.t0; ok(rigAliasOrm(g)) } }
       const lose = (e, last) => { if (!done && (last || !retry)) { done = true; D.state = 'failed'; D.err = String(e?.message || e).slice(0, 120); no(e) } }
       once(base).then(win, e => lose(e, false))
       setTimeout(() => { if (done) return; D.state = 'slow'
@@ -46462,15 +46474,16 @@ const skipStill = g => { g.skipStill = true; g.updateMatrixWorld = force => { fo
 const still = root => { root.updateMatrixWorld(true); root.traverse(n => { n.matrixAutoUpdate = false; n.matrixWorldAutoUpdate = false }) }
 const VIEW_DIST = { short: 0.6, normal: 1, far: 1.6 }
 const GOV_LEVELS = [{ s: 1 }, { s: 0.7 }, { s: 0.5 }, { s: 0.5 }, { s: 0.35 }, { s: 0.35 }, { s: 0.25 }]
-const GOV_PIX = [1, 0.8, 0.67, 0.5], GOV_PIX_GPU_MS = 28, GOV_PIX_UP_MS = 24
+const GOV_PIX = [1, 0.8, 0.67, 0.5], GOV_PIX_GPU_MS = 28, GOV_PIX_UP_MS = 24, GOV_SLOW_MS = 33, GOV_KEEP = 0.9
 let govLevel = 0, govAt = 0, govPixD = 1, govApply = false
 const govPix = { at: 0, cut: 0, up: 0, slow: 0, shift: 0, gpu: false, probe: null, done: new Map() }
 function memReport() {
   const pm = performance.memory, im = renderer?.info.memory || {}, ir = renderer?.info.render || {}
-  const tex = new Set(), geo = new Set(), bufs = new Set()
+  const tex = new Set(), geo = new Set(), bufs = new Set(), srcSeen = new Set()
   let texBytes = 0, geoBytes = 0, objs = 0
   const addTex = t => {
     if (!t || !t.isTexture || tex.has(t)) return
+    if (t.source) { if (srcSeen.has(t.source)) return; srcSeen.add(t.source) }
     tex.add(t)
     const im2 = t.image, w = im2?.width || im2?.videoWidth || 0, h = im2?.height || im2?.videoHeight || 0
     texBytes += w * h * 4 * (t.generateMipmaps ? 1.33 : 1) * (t.isCubeTexture ? 6 : 1)
@@ -46558,7 +46571,7 @@ function govPixSet(d, why, ms) {
 const govMean = (rows, k) => rows.reduce((n, r) => n + r[k], 0) / rows.length
 const govMedian = (rows, f = r => r.ms) => { const v = rows.map(f).sort((a, b) => a - b); return v[v.length >> 1] }
 const govRest = r => r.ms - (r.js || 0)
-const GOV_REJECT_DAYS = 7
+const GOV_REJECT_DAYS = 0.125
 function govRejectSave(key, from, to) {
   if (!settings.govRejects || typeof settings.govRejects !== 'object') settings.govRejects = {}
   settings.govRejects[key] = { b: buildId(), at: Date.now(), from, to }
@@ -46579,16 +46592,15 @@ function govPixels(t, f) {
   const P = govPix, k = Math.max(0, GOV_PIX.indexOf(govPixD)), last = GOV_PIX.length - 1, fr = background.frames(240), t1 = f.t
   P.play ||= t
   const sec = fr.filter(r => t1 - r.t <= 1000), timed = sec.filter(r => r.gpuMs != null), fresh = t - P.at > 1000
-  const slow = sec.length >= 5 && sec.filter(r => r.ms > 40).length >= sec.length * 0.7
-  if (!P.probe && fr.some(r => r.gpuMs != null)) {
-    if (timed.length < 8 || !background.gate.open) return false
-    const g = govMean(timed, 'gpuMs'), js = govMean(sec, 'js'), up = k > 0 ? g * (GOV_PIX[k - 1] / govPixD) ** 2 : Infinity
+  const slow = sec.length >= 5 && sec.filter(r => r.ms > GOV_SLOW_MS).length >= sec.length * 0.7
+  if (!P.probe && timed.length >= 8 && background.gate.open) {
+    const g = govMean(timed, 'gpuMs'), js = govMean(sec, 'js'), wait = govMean(sec, 'ms') - js, up = k > 0 ? g * (GOV_PIX[k - 1] / govPixD) ** 2 : Infinity
     P.gpu = g >= GOV_PIX_GPU_MS
     P.cut = fresh && P.gpu && k < last ? P.cut || t : 0
-    P.up = fresh && k > 0 && up < GOV_PIX_UP_MS * 0.78 ? P.up || t : 0
+    P.up = fresh && k > 0 && !slow && up < GOV_PIX_UP_MS * 0.78 ? P.up || t : 0
     if (P.cut && t - P.cut >= 8000 && t - P.at >= 12000) { govPixSet(GOV_PIX[k + 1], 'GPU ' + g.toFixed(1) + ' ms, script ' + js.toFixed(1) + ' ms: pixels cut', f.ms); return true }
     if (P.up && t - P.up >= 25000 && t - P.at >= 25000) { govPixSet(GOV_PIX[k - 1], 'GPU ' + up.toFixed(1) + ' ms expected at x' + GOV_PIX[k - 1] + ', script ' + js.toFixed(1) + ' ms: pixels raised', f.ms); return true }
-    return false
+    if (!(slow && !P.gpu && wait >= GOV_PIX_GPU_MS)) { if (!slow) P.slow = 0; return false }
   }
   const key = activeLook + '/' + settings.quality, R = P.probe
   if (R) {
@@ -46602,7 +46614,7 @@ function govPixels(t, f) {
     }
     if (t1 - R.t2 < 2500) return true
     const back = fr.filter(r => r.t >= R.t2 + 500), a = back.length >= 5 ? govMedian(back) : R.base
-    const keep = R.down ? R.m <= Math.min(R.base, a) * 0.85 : R.m <= Math.max(R.base, a) * 1.05
+    const keep = R.down ? R.m <= Math.min(R.base, a) * GOV_KEEP : R.m <= Math.max(R.base, a) * 1.05
     P.probe = null; P.gpu = R.down === keep
     P.done.set(key, { ms: keep ? R.m : a, rest: R.rest, down: R.down, keep })
     const why = 'probe x' + R.to + ': ' + R.m.toFixed(1) + ' ms against ' + R.base.toFixed(1) + ' ms before and ' + a.toFixed(1) + ' ms after at x' + R.from
@@ -46618,7 +46630,7 @@ function govPixels(t, f) {
   P.gpu = !!D && D.down === D.keep
   if (!median || t - P.at < 3000 || t - P.play < 30000) return false
   const slowLong = P.slow && t - P.slow >= 3000
-  const up = k > 0 && (!D || !D.down && D.keep), down = !up && k < last && slowLong && (!D || D.down && D.keep)
+  const up = k > 0 && !slow && median <= GOV_SLOW_MS && (!D || !D.down && D.keep), down = !up && k < last && slowLong && !(D && D.down && !D.keep)
   if (!down && !up) return false
   const to = GOV_PIX[down ? k + 1 : k - 1]
   P.probe = { key, down, from: govPixD, to, base: median, rest, t0: t1, phase: 'cut' }
@@ -64639,13 +64651,13 @@ function slRigInst(km, ag, T_sl, lazy) {
   const inst = cloneSkinned(km.scene), lk = !ag || ag.dancer ? null : (ag.look || slLookForAgent(ag))
   const c = km.look && ag ? slLookOf(ag.tint || [1, 1, 1], km, lk) : null, bh = c ? c[4] : 1, bw = c ? c[5] : 1
   const tint = !ag ? null : ag.dancer && slKit.dancer ? slDancerTint(ag, T_sl) : ag.shimmer ? slShimmer(ag, T_sl) : ag.tint
-  const mapSrc = km.mapImage ? new THREE.Source(km.mapImage) : null
+  const mapOn = !!km.mapImage
   const bakeKey = ag && (km.look || tint) ? slBakeKey(km, tint, lk) : null, pend = []
   inst.traverse(n => {
     if (!n.isMesh) return
     n.frustumCulled = false; n.castShadow = true; n.receiveShadow = true
     const m = n.material = n.material.clone()
-    if (mapSrc && m.map) { const tm = m.map.clone(); tm.source = mapSrc; tm.needsUpdate = true; m.map = tm }
+    if (mapOn && m.map) m.map = slMapShare(km, m.map)
     if (!bakeKey || !m.map) return
     const hit = slBakedMaps.get(bakeKey)
     if (hit || !lazy) m.map = hit || slBakeLookMap(km, m.map, tint, lk)
@@ -64657,7 +64669,7 @@ function slRigInst(km, ag, T_sl, lazy) {
     background.run('sl-bake:' + bakeKey, () => slBakeLookSteps(km, raw, tint, lk), { priority: 1 }).then(() => {
       const tex = slBakedMaps.get(bakeKey)
       if (!tex?.isDataTexture) return
-      for (const [m, rm, col] of pend) { if (m.map === rm) { m.map = tex; m.color.copy(col) } if (mapSrc) rm.dispose() }
+      for (const [m, rm, col] of pend) { if (m.map === rm) { m.map = tex; m.color.copy(col) } }
     }).catch(e => frameFailed('street look', e))
   }
   const lods = rigLods(inst)
@@ -72352,6 +72364,12 @@ function slBakePose(skel, root, kind, u, t, dogPaws) {
   }
   return saved
 }
+function slMapShare(km, base) {
+  const S = km.mapShare || (km.mapShare = new Map())
+  let T = S.get(base)
+  if (!T) { T = base.clone(); T.source = km.mapSrc || (km.mapSrc = new THREE.Source(km.mapImage)); T.needsUpdate = true; S.set(base, T) }
+  return T
+}
 function* slSkinnedSteps(g, clipSrc, want, cap, tag, out, mapImage) {
   const root = cloneSkinned(g.scene); root.updateMatrixWorld(true)
   const lods = rigLods(root).filter(Boolean); if (!lods.length) lods.push(root.getObjectByProperty('isSkinnedMesh', true))
@@ -72407,7 +72425,8 @@ function* slSkinnedSteps(g, clipSrc, want, cap, tag, out, mapImage) {
     yield
   }
   const tex = new THREE.DataTexture(data, W, rows, THREE.RGBAFormat, THREE.HalfFloatType); tex.needsUpdate = true
-  const mapSrc = mapImage ? new THREE.Source(mapImage) : null, ims = []
+  const mapSrc = mapImage ? (out.mapSrc = new THREE.Source(mapImage)) : null, ims = []
+  if (mapSrc) { out.mapImage = mapImage; out.mapShare = new Map() }
   for (const [k, m] of lods.entries()) {
     yield
     const geo = m.geometry.clone()
@@ -72449,7 +72468,7 @@ function* slSkinnedSteps(g, clipSrc, want, cap, tag, out, mapImage) {
       geo.setAttribute('slLayer', new THREE.BufferAttribute(ly, 1))
     }
     const mat = m.material.clone(), blend = k === 0
-    if (mapSrc && mat.map) { const T = mat.map.clone(); T.source = mapSrc; T.needsUpdate = true; mat.map = T }
+    if (mapSrc && mat.map) mat.map = slMapShare(out, mat.map)
     mat.defines = { ...mat.defines, USE_SKINNING: '', ...tag === 'dancer' ? { SL_DANCER: '' } : {}, ...(look ? { SL_LOOK: '' } : {}) };
     mat.onBeforeCompile = slSkinPatch(tex, blend, gore, look);
     mat.customProgramCacheKey = () => 'sl-skin' + (blend ? '-b' : '') + (tag === 'dancer' ? '-d' : '') + (look ? '-l' : '')
