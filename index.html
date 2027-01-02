@@ -1407,6 +1407,7 @@ const createSimState = () => Object.seal({
   restSent: new Map(),
   inSeenAt: new Map(),
   inClaim: new Map(),
+  inKind: new Map(),
   objSent: new Map(),
   tierSent: new Map(),
   trafficSeen: new Map(),
@@ -59467,7 +59468,7 @@ function openHostPeer(attempt) {
       if (SIM.players.has(id)) { clearSeat(SIM.players.get(id)); chainClear(SIM.players.get(id)); detachBody(SIM.players.get(id)) }
       SIM.players.delete(id); NET.roster.delete(id); GAME.lifecycle.left(id); SIM.inputs.delete(id); SIM.pkSent.delete(id); SIM.tierSent.delete(id); SIM.objSent.delete(id); SIM.trafficSeen.delete(id)
       SIM.inputSeq.delete(id); lastChatSeq.delete(id); lastChatAt.delete(id); lastSeen.delete(id); nickForget(id)
-      SIM.inQ.delete(id); SIM.inAck.delete(id); SIM.holdN.delete(id); SIM.holdSent.delete(id); SIM.restSent.delete(id); SIM.inSeenAt.delete(id); SIM.inClaim.delete(id)
+      SIM.inQ.delete(id); SIM.inAck.delete(id); SIM.holdN.delete(id); SIM.holdSent.delete(id); SIM.restSent.delete(id); SIM.inSeenAt.delete(id); SIM.inClaim.delete(id); SIM.inKind.delete(id)
       INSPECT_SINK?.pushNet(netRoleNow(), 'leave', 0, 0, 0, NET.conns.size)
       if (p) churnSay(p.name, 'left')
       if (gone) hookEmit('player.leave', gone)
@@ -59755,7 +59756,7 @@ const HOST_MSGS = {
     NET.roster.set(id, { cid, name })
     GAME.rows.joined(SIM.players.get(id), cid)
     SIM.inputs.set(id, { f: 0, r: 0, j: false, fire: false, yaw: 0, pitch: 0 })
-    SIM.inQ.set(id, []); SIM.inAck.set(id, 0); SIM.holdN.set(id, 0); SIM.holdSent.delete(id); SIM.restSent.delete(id); SIM.inSeenAt.delete(id); SIM.inClaim.delete(id); SIM.propHits.delete(id)
+    SIM.inQ.set(id, []); SIM.inAck.set(id, 0); SIM.holdN.set(id, 0); SIM.holdSent.delete(id); SIM.restSent.delete(id); SIM.inSeenAt.delete(id); SIM.inClaim.delete(id); SIM.inKind.delete(id); SIM.propHits.delete(id)
     churnSay(name, 'joined')
     pushRoster()
     if (isleWire) { const cn = NET.conns.get(id); if (cn?.open) cn.send({ k: 'isle', ...isleWire }) }
@@ -60492,7 +60493,7 @@ function clearSession() {
   NET.conns.clear(); lastChatSeq.clear(); lastChatAt.clear()
   if (SIM) {
     SIM.inputs.clear(); SIM.inputSeq.clear()
-    SIM.inQ.clear(); SIM.inAck.clear(); SIM.holdN.clear(); SIM.holdSent.clear(); SIM.restSent.clear(); SIM.inSeenAt.clear(); SIM.inClaim.clear()
+    SIM.inQ.clear(); SIM.inAck.clear(); SIM.holdN.clear(); SIM.holdSent.clear(); SIM.restSent.clear(); SIM.inSeenAt.clear(); SIM.inClaim.clear(); SIM.inKind.clear()
     for (const c of SIM.players.values()) moveReset(c)
     SIM.players.clear()
     SIM.pkSent.clear(); SIM.pkRefreshAt = 0
@@ -61670,7 +61671,7 @@ function partsLaunch(c, how, m, from, body) {
 
 function partsStep(c, inp, dt) {
   if (!GAME.participantOf(c)?.grab) return false
-  const S = c.parts ||= { act: 0, age: 0, done: false, useWas: false, press: -1 }
+  const S = c.parts ||= { act: 0, age: 0, done: false, useWas: false, press: -1 }, kind = isHost ? SIM.inKind.get(c.id) : undefined, counts = kind !== 'h', decides = kind === undefined || kind === 'r'
   if (lockInput(c, inp) !== inp) { S.qFire = S.qAlt = false; S.tapAt = undefined }
   const raw = !!(inp.pf ?? inp.fire), fire = raw || !seatSeq && !!S.qFire, alt = inp.pa ?? inp.alt, useEdge = !!inp.use, gripping = !!(inp.grip || inp.use)
   const tap = raw && !S.fireWas && !seatSeq, tapAlt = !!alt && !S.altWas && !seatSeq; if (!seatSeq) { S.fireWas = raw; S.altWas = !!alt }
@@ -61697,7 +61698,7 @@ function partsStep(c, inp, dt) {
     const person = held.src === 'char' || held.src === 'street' && held.kind === 'passerby', cover = held.src === 'object' && !!held.ref.K.cover, pole = held.src === 'object' && SWEEP_POLE.has(held.ref.K.name)
     if (person && S.rip >= 0) {
       if (!gripping) { const kept = S.ripGrab; S.rip = -1; S.ripGrab = false; if (!kept) { c.useT = USE_S; partsLetGo(c, held, 'drop') } }
-      else { S.rip += dt; if (S.rip >= GRAB.pull) { S.rip = -1; S.ripGrab = false; Object.assign(S, { act: 3, age: 0, done: false, pull: { src: 'limb', held } }); c.useT = USE_S } }
+      else { if (counts) S.rip += dt; if (decides && S.rip >= GRAB.pull) { S.rip = -1; S.ripGrab = false; Object.assign(S, { act: 3, age: 0, done: false, pull: { src: 'limb', held } }); c.useT = USE_S } }
       return true
     }
     if (useEdge && c.useT <= 0) { if (person) { S.rip = 0; S.ripGrab = false } else { c.useT = USE_S; partsLetGo(c, held, 'drop') } }
@@ -61728,8 +61729,8 @@ function partsStep(c, inp, dt) {
   }
   if (S.press >= 0) {
     if (gripping) {
-      S.press += dt
-      if (S.press >= GRAB.pull && !S.pulled) {
+      if (counts) S.press += dt
+      if (decides && S.press >= GRAB.pull && !S.pulled) {
         S.pulled = true
         const p = partsNear(c, 'pull')[0]
         if (p) { S.press = -1; S.pulled = false; Object.assign(S, { act: 3, age: 0, done: false, pull: p }); c.useT = USE_S; return true }
@@ -89878,7 +89879,7 @@ let ticksRun = 0, tickRate = 0, snapsOut = 0, snapOutRate = 0, bytesUpAll = 0, b
 const IDLE_INPUT = INPUT_SCHEMA.empty()
 
 function heldInput(id) {
-  SIM.holdN.set(id, (SIM.holdN.get(id) || 0) + 1)
+  SIM.holdN.set(id, (SIM.holdN.get(id) || 0) + 1); SIM.inKind.set(id, 'h')
   return heldStandIn(id)
 }
 function heldStandIn(id) {
@@ -89892,7 +89893,8 @@ function heldStandIn(id) {
   return r
 }
 function skipInputs(id, q, keep) {
-  const gone = q.splice(0, q.length - keep), h = SIM.inputs.get(id) || IDLE_INPUT
+  const gone = q.splice(0, q.length - keep), h = SIM.inputs.get(id) || IDLE_INPUT, S = SIM.players.get(id)?.parts, held = gone.filter(e => e.grip || e.use).length * TICK
+  if (S && held) { if (S.press >= 0) S.press += held; if (S.rip >= 0) S.rip += held }
   for (const b of ['sh', 'sw', 'use', 'dis', 'pipe', 'car']) {
     let n = gone.reduce((n, e) => n + (e[b] ? 1 : 0), 0)
     for (const e of q) if (n > 0 && !e[b]) { e[b] = true; n-- }
@@ -89910,7 +89912,7 @@ function claimInput(id) {
   const last = SIM.inputs.get(id)
   if (NET.conns.get(id)?.local || C.run >= HOLD_CLAIM || !last?.tick || !(last.f || last.r)) { C.held++; return heldInput(id) }
   const s = (SIM.inAck.get(id) || 0) + 1, h = heldStandIn(id)
-  C.run++; C.win++; C.used.set(s, h); SIM.inAck.set(id, s)
+  C.run++; C.win++; C.used.set(s, h); SIM.inAck.set(id, s); SIM.inKind.set(id, 'c')
   return h
 }
 function claimLate(id, t, seq) {
@@ -89923,7 +89925,7 @@ function claimLate(id, t, seq) {
 }
 function takeInput(id) {
   const q = SIM.inQ.get(id)
-  if (!q) return SIM.inputs.get(id) || IDLE_INPUT
+  if (!q) { SIM.inKind.delete(id); return SIM.inputs.get(id) || IDLE_INPUT }
   if (NET.conns.get(id)?.local) while (q.length > 1 && q[0].s === (SIM.inAck.get(id) || 0) + 1 && INPUT_SCHEMA.alike(q[0], q[1])) SIM.inAck.set(id, q.shift().s)
   if (q.length && q[0].s !== (SIM.inAck.get(id) || 0) + 1 && q.length < MAX_INQ) return claimInput(id)
   if (q.length > MAX_INQ) { SIM.holdN.set(id, (SIM.holdN.get(id) || 0) + 1); skipInputs(id, q, INQ_FLOOR + 1) }
@@ -89932,7 +89934,7 @@ function takeInput(id) {
   if (!SIM.inSeenAt.has(id)) { const c = SIM.players.get(id); if (c && !(c.dead > 0) && Number.isFinite(got.yaw)) c.face = got.yaw }
   SIM.inSeenAt.set(id, tickAt)
   SIM.inAck.set(id, got.s)
-  SIM.inputs.set(id, got)
+  SIM.inputs.set(id, got); SIM.inKind.set(id, 'r')
   const C = SIM.inClaim.get(id)
   if (C) {
     C.run = 0
