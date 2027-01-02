@@ -66776,7 +66776,7 @@ function fitRows() {
   for (const N of Object.values(MODELS)) if (N.fitAs && N.height !== undefined && MODELS[N.fitAs]?.height !== undefined) N.height = MODELS[N.fitAs].height
 }
 
-const STREET_FILES = { anims: 'anims_street.81da7bad.glb', bike: 'bike.9b59aabf.glb', pram: 'pram.4b8575f8.glb', stagger: 'anims_stagger.e55892dd.glb', baby: 'baby.d56501e1.glb', dog: 'dog.f8b8105a.glb', pigeon: 'pigeon.b13d236f.glb' }
+const STREET_FILES = { anims: 'anims_street.6ddb24fb.glb', gaits: 'anims_gaits.34c1f726.glb', bike: 'bike.9b59aabf.glb', pram: 'pram.4b8575f8.glb', stagger: 'anims_stagger.e55892dd.glb', baby: 'baby.d56501e1.glb', dog: 'dog.f8b8105a.glb', pigeon: 'pigeon.b13d236f.glb' }
 const STREET = {
   density: { core: 64, civic: 54, tenement: 42, industrial: 16, plaza: 68 }, avoidR: 60,
   share: { idle: 0.18, junction: 0.3, pram: 0.05, dog: 0.04 }, strays: 0.12, flocks: [1, 3], cyclistGap: 38,
@@ -69747,6 +69747,31 @@ function slFreeze(ag, r, t, o) {
   if (a.bikeDown || a.pramAt) return
   slFrozen.set(ag.id, { p: a, r, t0: t, st: slState })
 }
+// #670 pedestrian gaits (motion capture: CMU, ACCAD, 100STYLE; see SOURCES): per body, the gaits baked for it. Every gait clip
+// keeps the walk clock (ct = s / (0.57 H)). An agent's gait is fixed from its id among the gaits whose natural speed suits its
+// route speed (0.85-1.35x), memoised off the agent: no rng draw, nothing on the wire, the same on every peer.
+const SL_GAITS = { m_suit: ['g_proud', 'g_brisk', 'g_fast'], m_coat: ['g_brisk', 'g_sad', 'g_quick'], m_worker: ['g_casual', 'g_quick', 'g_sad'],
+  m_heavy: ['g_heavy', 'g_casual', 'g_proud'], m_trench: ['g_brisk', 'g_sad', 'g_casual'], m_vagrant: ['g_old', 'g_limp', 'g_low'],
+  f_dress: ['g_proud_f', 'g_sad_f', 'g_fast_f'], f_coat: ['g_sad_f', 'g_brisk_f', 'g_fast_f'], f_suit: ['g_proud_f', 'g_brisk_f', 'g_fast_f'] }
+const SL_GAIT_V = { walk_m: 1.263, walk_f: 1.188, g_proud: 1.164, g_brisk: 1.337, g_fast: 1.383, g_sad: 1.053, g_quick: 1.259, g_casual: 0.971,
+  g_heavy: 1.011, g_old: 0.889, g_limp: 0.604, g_low: 0.66, g_proud_f: 1.148, g_sad_f: 1.039, g_brisk_f: 1.304, g_fast_f: 1.365 }
+const SL_GAIT_ALL = [...new Set(Object.values(SL_GAITS).flat())]
+const SL_GAIT_TAG = ['m_suit', 'm_coat', 'm_worker', 'f_dress', 'f_coat', 'f_dress', 'm_heavy', 'm_trench', 'f_suit', 'm_vagrant']
+const slGaitMemo = new WeakMap()
+function slGait(ag) {
+  let g = slGaitMemo.get(ag); if (g) return g
+  const list = !ag.fm && ag.fest === undefined && SL_GAITS[SL_GAIT_TAG[ag.body]], K = (ag.route || ag.home)?.keys
+  let v = 0; if (K) for (let i = 4; i < K.length; i += 5) v = Math.max(v, K[i])
+  const fits = n => v >= 0.85 * SL_GAIT_V[n] && v <= 1.35 * SL_GAIT_V[n]
+  const pool = list && v > 0 ? [...(fits(slFemBody(ag.body) ? 'walk_f' : 'walk_m') ? ['walk'] : []), ...list.filter(fits)] : []
+  let h = Math.imul((ag.id | 0) ^ 0x9e3779b9, 0x85ebca6b); h ^= h >>> 13; h = Math.imul(h, 0xc2b2ae35); h = (h ^ (h >>> 16)) >>> 0
+  g = pool.length ? pool[h % pool.length] : 'walk'; slGaitMemo.set(ag, g); return g
+}
+// the fastest an agent walks in its own gait without overplaying the clip: the top of its band, never above w
+function slGaitTop(ag, w) {
+  const g = slGait(ag)
+  return Math.min(w, 1.35 * SL_GAIT_V[g === 'walk' ? (slFemBody(ag.body) ? 'walk_f' : 'walk_m') : g])
+}
 function slClip(ag, o, t) {
   const H = slFemBody(ag.body) ? 1.66 : 1.78
   if (ag.vend && vendClip(ag, o, t, H)) return
@@ -69767,8 +69792,8 @@ function slClip(ag, o, t) {
     case SL_K.vendor: o.clip = ag.clip || 'talk'; o.ct = t / 1000 + (ag.ph || 0) * 3; break
     case SL_K.jogger: o.clip = o.mode === 1 ? 'idle' : 'run'; o.ct = o.mode === 1 ? t / 1000 : o.s / (1.55 * H); break
     case SL_K.dockhand: o.clip = ag.route ? (o.mode === 1 ? 'arms_folded' : 'walk') : (ag.clip || 'idle'); o.ct = o.mode === 1 || !ag.route ? t / 1000 + (ag.ph || 0) * 3 : o.s / (0.57 * H); break
-    case SL_K.vagrant: o.clip = ag.route ? (o.mode === 1 ? 'idle' : 'walk') : (ag.clip || 'idle'); o.ct = o.mode === 1 || !ag.route ? t / 1000 + (ag.ph || 0) * 3 : o.s / (0.5 * H); break
-    default: o.clip = o.mode === 1 ? (ag.stand && (ag.standAt === undefined || o.i === ag.standAt) ? ag.stand : 'idle') : 'walk'; o.ct = o.mode === 1 ? t / 1000 + (ag.id % 7) : o.s / (0.57 * H)
+    case SL_K.vagrant: o.clip = ag.route ? (o.mode === 1 ? 'idle' : slGait(ag)) : (ag.clip || 'idle'); o.ct = o.mode === 1 || !ag.route ? t / 1000 + (ag.ph || 0) * 3 : o.s / (0.57 * H); break
+    default: o.clip = o.mode === 1 ? (ag.stand && (ag.standAt === undefined || o.i === ag.standAt) ? ag.stand : 'idle') : slGait(ag); o.ct = o.mode === 1 ? t / 1000 + (ag.id % 7) : o.s / (0.57 * H)
   }
 }
 const SL_PUSH = 0.25
@@ -69973,7 +69998,7 @@ function slDetached(ag, r, t, o) {
     o.yaw = Math.atan2(r.x - ax, r.z - az); o.clip = 'cower'; o.ct = tau; return
   }
   const v = ag.kind === SL_K.pram ? 3 : dog ? 5.5 : S.run, tf = tau - cow, tr = Math.min(tf, S.fleeS), v0 = cow ? 0 : clamp(av, 0, v), late = tf > S.fleeS
-  const wv = dog ? S.dogWalk : ag.kind === SL_K.pram ? S.pram : S.walk[1] - 0.1, run = slPushOff(tr, v0, v) + (late ? (tf - S.fleeS) * wv : 0)
+  const wv = dog ? S.dogWalk : ag.kind === SL_K.pram ? S.pram : ag.kind === SL_K.walker ? S.walk[1] - 0.1 : slGaitTop(ag, S.walk[1] - 0.1), run = slPushOff(tr, v0, v) + (late ? (tf - S.fleeS) * wv : 0)
   if (run < d0) { const f = run / d0; o.x = ax + (qx - ax) * f; o.z = az + (qz - az) * f; o.yaw = Math.atan2(qx - ax, qz - az) }
   else { const sp = s0 + dir * (run - d0); slAlong(R, sp, o); if (dir < 0) o.yaw = slWrap(o.yaw + Math.PI); slTurnAlong(R, sp, dir, o) }
   o.v = late ? wv : slPushV(tr, v0, v)
@@ -69981,7 +70006,7 @@ function slDetached(ag, r, t, o) {
   if (ag.kind === SL_K.pram) { o.clip = 'push'; o.ct = run / (0.57 * H) * (late ? 1 : 0.55) }
   else if (dog) { o.clip = late ? 'walk' : 'run'; o.ct = late ? run / 0.95 : run / 1.55 }
   else if (ag.kind === SL_K.walker) { o.clip = late ? 'leash_walk' : 'flee'; o.ct = late ? run / (0.57 * H) : run / (3.25 * H) }
-  else { o.clip = late ? 'walk' : 'flee'; o.ct = late ? run / (0.57 * H) : run / (3.25 * H) }
+  else { o.clip = late ? slGait(ag) : 'flee'; o.ct = late ? run / (0.57 * H) : run / (3.25 * H) }
 }
 
 function slAround(x, z, R, T, fn, skip, warm = false, sink = null) {
@@ -71257,7 +71282,7 @@ function slAccDraw(kit, ag, K, p, agLook, gone) {
     }
   }
   if (ag.fest) return festAccDraw(kit, ag, K, p, agLook, gone)
-  const openHand = p.clip === 'walk' || p.clip === 'idle' || p.clip === 'talk' || p.clip === 'run' || p.clip === 'vend_serve'
+  const openHand = p.clip === 'walk' || p.clip.startsWith('g_') || p.clip === 'idle' || p.clip === 'talk' || p.clip === 'run' || p.clip === 'vend_serve'
   if ((p.food || ag.prop) && openHand && !(gone & 2) && C.handR) {
     const pool = p.food ? (acc[p.food] ? p.food : 'prop_bag') : ag.prop === 'prop_bag' || ag.prop === 'prop_toolbox' ? 'prop_bag' : ag.prop === 'prop_bundle' ? 'prop_bundle' : ag.prop === 'prop_bottle' ? 'prop_bottle' : 'prop_rod'
     const im = acc[pool]
@@ -71452,6 +71477,7 @@ function* slSkinnedSteps(g, clipSrc, want, cap, tag, out, mapImage) {
   const list = want.map(([name, fps, loop]) => { const nm = name.endsWith('_') ? name + tag : name === 'walk' && /^[mf]_/.test(tag) && clipSrc.some(c => c.name === 'walk_' + tag[0]) ? 'walk_' + tag[0] : name
     const c = name === 'run' && run ? run : clipSrc.find(c => c.name === nm)
     return c && { name: name.replace(/_$/, ''), c, fps, loop, n: Math.max(2, Math.round(c.duration * fps) + (loop ? 0 : 1)) } }).filter(Boolean)
+  for (const g of SL_GAITS[tag] || []) { const c = clipSrc.find(c => c.name === g); if (c) list.push({ name: g, c, fps: 30, loop: 1, n: Math.max(2, Math.round(c.duration * 30)) }) }
   const sitSrc = list.find(l => l.name === 'sit')
   if (sitSrc && !list.some(l => l.name === 'sit_cower')) list.push({ name: 'sit_cower', c: sitSrc.c, fps: 15, loop: 1, n: 12, dur: 0.8, pose: 'sit_cower' })
   const normB = s => s.replace(/\./g, ''), isDog = skel.bones.some(b => normB(b.name) === 'FrontUpperLegL'), idleSrc = list.find(l => l.name === 'idle')
@@ -71557,6 +71583,7 @@ function* slSkinnedSteps(g, clipSrc, want, cap, tag, out, mapImage) {
   if (idle) { mixer.stopAllAction(); const a = mixer.clipAction(idle.c); a.play(); a.time = 0; mixer.update(0); root.updateMatrixWorld(true); const b = yield* boundsSteps(root); if (b && Number.isFinite(b.minY)) footY = b.minY }
   mixer.stopAllAction(); mixer.uncacheRoot(root)
   for (const [k, C] of clips) C.abs = /^cycle/.test(k)
+  if (clips.has('walk')) for (const g of SL_GAIT_ALL) if (!clips.has(g)) clips.set(g, clips.get('walk'))
   Object.assign(out, { tex, clips, ims, nb, rows, footY, look: !!tag && tag !== 'dancer' && !mapImage, fem: !!tag && tag[0] === 'f', dress: tag === 'f_dress', vee: /^m_(suit|coat|worker|heavy|trench|vagrant)$/.test(tag) ? 768 : tag === 'f_suit' ? 256 : 0, scene: g.scene, mapImage, tag })
 }
 function slPart(g, name, cap, metal) {
@@ -71607,7 +71634,7 @@ function slLoadKit() {
   const opt = new Set([...runFamilies.map(k => RUN_PLANTS[k]), STREET_FILES.stagger, RIG_FILES.dancer, RIG_FILES.strip_anims, RIG_FILES.enforcer, RIG_FILES.enforcer_heavy])
   const get = f => rigFetch(f).catch(e => { if (opt.has(f)) return null; throw e })
   for (const k of runFamilies) streetRunLoads.set(k, get(RUN_PLANTS[k]))
-  const coreP = Promise.all([get(RIG_FILES.anims), get(STREET_FILES.anims), get(STREET_FILES.stagger), get(RIG_FILES.performer_anims), get(RIG_FILES.strip_anims), vendAnimFetch(), get(RIG_FILES[STREET.bodies[0]]), get(RIG_FILES[STREET.bodies[3]]), get(STREET_FILES.bike), get(STREET_FILES.pram)])
+  const coreP = Promise.all([get(RIG_FILES.anims), Promise.all([get(STREET_FILES.anims), get(STREET_FILES.gaits)]).then(([s, g]) => ({ ...s, animations: [...g.animations, ...s.animations] })), get(STREET_FILES.stagger), get(RIG_FILES.performer_anims), get(RIG_FILES.strip_anims), vendAnimFetch(), get(RIG_FILES[STREET.bodies[0]]), get(RIG_FILES[STREET.bodies[3]]), get(STREET_FILES.bike), get(STREET_FILES.pram)])
   const restPs = {
     bodies: Promise.all([get(RIG_FILES[STREET.bodies[1]]), get(RIG_FILES[STREET.bodies[2]]), get(RIG_FILES[STREET.bodies[4]]), slDancerMap()]),
     extras: Promise.all(STREET.extra.map(b => get(RIG_FILES[b]))),
