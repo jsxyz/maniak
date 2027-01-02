@@ -5764,7 +5764,7 @@ function rigShown(id, dead) {
     if (!(dead > 0)) a.limp = false
   }
   if (dead > 0 && ((a?.goreMask | 0) & 12) === 12) return false
-  return !(dead > 0) || !!a?.rig && a.dying < (a.rig.M.deathShow ?? RESPAWN_S)
+  return !(dead > 0) || !!a?.rig && (a.dying < (a.rig.M.deathShow ?? RESPAWN_S) || ropeFlights.has('fc' + id))
 }
 const RIG_HANDS = { r: /^(hand_r|hand\.r|right_?hand|.*:righthand)$/i, l: /^(hand_l|hand\.l|left_?hand|.*:lefthand)$/i }
 function rigFist(R, side) {
@@ -32548,6 +32548,7 @@ function chainImpactBurst(f,t) {
   burst('dust',...f.slice(0,3),...n,0xbdb6a7,scale);burst('chip',...f.slice(0,3),...n,0x969084,scale)
   if(slam){for(let i=0;i<8;i++){const a=i*Math.PI/4;burst('dust',f[0]+Math.cos(a)*.5,f[1]+.1,f[2]+Math.sin(a)*.5,Math.cos(a),.25,Math.sin(a),0xbdb6a7,1.4)}burst('spark',...f.slice(0,3),...n,0xffc36a,1)}
   kick(slam?.24:(f[12]===1?.025:.08+.08*scale),...f.slice(0,3),slam?14:9,slam?380:280,t)
+  if (slam || f[12] >= 2) { const me = avatars.get(NET.myId); comicThump(me, f[0], f[1], f[2], f[3], f[4], f[5], slam ? 1 : 0.55 + scale * 0.35) }
 }
 const CHAIN_WHIRL = { layers: ['Chain whirl', 'Chain whirl mid', 'Chain whirl fast'], at: [0, 0.5, 1], span: 0.5, rate: [0.92, 1.08], gain: [0.5, 0.9], fade: 0.1 }
 function chainWhirlSound(id, at, on, u) {
@@ -33128,10 +33129,9 @@ function deadIntent(c, dt) {
       const R = c.knRam && c.knx === c.knHoldX && c.knz === c.knHoldZ ? c.knRam : null, held = !!R && c.knHold > 0, k = held ? 1 : c.knT / KNOCK_S, v = c.body.getLinearVelocity()
       velVec.setValue(R ? (R[0] * R[2] + R[3] * R[5]) * k : c.knx * k, c.knUp ? Math.max(v.y(), 0) + c.knUp : v.y(), R ? (R[1] * R[2] + R[4] * R[5]) * k : c.knz * k); c.knUp = 0
       c.body.setLinearVelocity(velVec); if (held) c.knHold -= dt; else c.knT -= dt
-    } else if (!c.grounded && c.grabBy === undefined && !seatOf(c) && c.y > VOID_Y) {
+    } else if ((!c.grounded || c.body.getLinearVelocity().y() > 0.5) && c.grabBy === undefined && !seatOf(c) && c.y > VOID_Y) {
       c.deadGroundN = 0
-      const v = c.body.getLinearVelocity()
-      velVec.setValue(0, Math.min(0, v.y()), 0); c.body.setLinearVelocity(velVec); c.body.activate()
+      c.body.activate()
     } else {
       c.body.setLinearVelocity(zeroVec); c.vx = c.vy = c.vz = 0
       if (c.poolLate) { c.poolLate = false; GORE.emit(1, c.x, c.y - c.h - c.r + 0.1, c.z, 0, 1, 0, clamp((c.r || 0.4) / 0.4, 0.6, 2)) }
@@ -33976,6 +33976,22 @@ function botCorpseSettle(e, a) {
   updateCap(a, e.cap, e.id)
   ghost(a.mesh, 0, 1)
   a.goreMask = e.gm | 0
+  const [wx0, , wz0] = botCorpseWorld(e)
+  const rag = ropeTakeDeadFlight(e.id, wx0, wz0)
+  if (rag && a.rig) {
+    const R = a.rig
+    a.dying = 2.2; R.over = null; a.ropeOn = true; a.corpseRag = rag
+    if (R.eyeFire) { R.eyeFire.visible = false; R.eyeFire.material.opacity = 0 }
+    rag.L = ropeRestOf(R)?.L || rag.L || ROPE_DEFAULT_L
+    if (e.ck) rag.ckRef = botCorpseWorld(e)
+    else { e.x = r2(rag.px[2]); e.y = r2(rag.py[2]); e.z = r2(rag.pz[2]) }
+    const gL = ropeV[16], gR = ropeV[17]
+    ropeFlightGrips(rag, gL, gR)
+    ropePose(a, R, rag, gL, gR, 1)
+    rag.posed = true
+    goreBones(a, R)
+    return
+  }
   if (a.rig) {
     const R = a.rig, dn = R.M.clips.death, dc = rigAction(R, dn)
     a.dying = 2.2; R.over = null
@@ -34015,7 +34031,7 @@ function botCorpseClaim(id, a) {
     const e = botCorpses[i]
     if (e.id !== id || e.cid !== a.cid || botCorpseAv.has(e.k)) continue
     const [wx, , wz] = botCorpseWorld(e)
-    if (Math.hypot(a.mesh.position.x - wx, a.mesh.position.z - wz) > 8) continue
+    if (Math.hypot(a.mesh.position.x - wx, a.mesh.position.z - wz) > 28) continue
     drawHealth(id, 0)
     botCorpseSettle(e, a)
     botCorpseAv.set(e.k, { a })
@@ -34169,7 +34185,7 @@ function botCorpsesClear(testOnly = false) {
     const rec = botCorpseAv.get(e.k)
     if (rec) { disposeAvatarObj(rec.a); botCorpseAv.delete(e.k) }
   }
-  if (!testOnly) { botCorpseOut.length = 0; botCorpseSyncIdx = 0; botCorpseUp.length = 0; botCorpseGone.clear(); botCorpseStale(botCorpseDue, -1); botCorpseStale(botCorpseLate, -1) }
+  if (!testOnly) { botCorpseOut.length = 0; botCorpseSyncIdx = 0; botCorpseUp.length = 0; botCorpseGone.clear(); botCorpseStale(botCorpseDue, -1); botCorpseStale(botCorpseLate, -1); ropeDeadCache.clear() }
 }
 function botCorpsesFrame() {
   if (!LV.faust || renderHeadless || !camera || !avatarGroup) return
@@ -34181,8 +34197,9 @@ function botCorpsesFrame() {
   const cx = camera.position.x, cz = camera.position.z, maxD = (STREET.draw?.ped || 140) + 20
   for (const e of botCorpses) {
     const [wx, wy, wz, wry] = botCorpseWorld(e), d = Math.hypot(wx - cx, wz - cz)
-    const liveAv = !isHost && Math.abs(slNow() - e.t) < 600 ? avatars.get(e.id) : null
-    const waitLive = !!(liveAv?.mesh?.visible && liveAv.dying >= 0 && Math.hypot(liveAv.mesh.position.x - wx, liveAv.mesh.position.z - wz) < 1.5)
+    const hasRec = botCorpseAv.has(e.k)
+    const liveAv = !hasRec ? avatars.get(e.id) : null
+    const waitLive = !!(liveAv?.mesh?.visible && (liveAv.dying >= 0 || ropeFlights.get('fc' + e.id)?.how === 'death') && Math.hypot(liveAv.mesh.position.x - wx, liveAv.mesh.position.z - wz) < 28)
     const vis = !waitLive && d < maxD && slFrus.intersectsSphere(slSph.set(slV.set(wx, wy, wz), 2.4))
     let rec = botCorpseAv.get(e.k)
     if (!rec && vis) {
@@ -34199,14 +34216,41 @@ function botCorpsesFrame() {
     const m = rec.a.mesh
     m.visible = vis
     if (!vis) continue
-    m.position.set(wx, wy, wz); m.rotation.set(0, wry, 0)
-    const R = rec.a.rig
-    if (R) {
-      R.inst.position.y = R.inst.userData.y + (R.corpseLift || 0) - (typeof e.ck?.[0] === 'string' && e.ck[0].startsWith('zboat:') ? boatWellDrop(wx, wy, wz, rec.a.spec.h + rec.a.spec.r) : 0)
-      if (rec.fl === undefined) { m.updateMatrixWorld(true); rec.fl = e.ck ? 0 : bodyFloatLift(R, wx, wz) }
-      R.inst.position.y += rec.fl
-      const lod = d < R.M.lods[0] ? 0 : d < R.M.lods[1] ? 1 : 2
-      if (lod !== R.lod) { R.lod = lod; R.lods.forEach((lm, i) => { if (lm) { lm.visible = i === lod; lm.castShadow = i < 2 } }) }
+    const R = rec.a.rig, rag = rec.a.corpseRag
+    if (rag && R) {
+      if (e.ck && rag.ckRef) {
+        const dx = wx - rag.ckRef[0], dy = wy - rag.ckRef[1], dz = wz - rag.ckRef[2]
+        if (dx || dy || dz) {
+          for (let i = 0; i < 11; i++) { rag.px[i] += dx; rag.ox[i] += dx; rag.py[i] += dy; rag.oy[i] += dy; rag.pz[i] += dz; rag.oz[i] += dz }
+          rag.ckRef = [wx, wy, wz, wry]; rag.posed = false
+        }
+      }
+      const rd = Math.hypot(rag.px[2] - cx, rag.pz[2] - cz)
+      const lod = rd < R.M.lods[0] ? 0 : rd < R.M.lods[1] ? 1 : 2
+      if (lod !== R.lod) { R.lod = lod; R.lods.forEach((lm, i) => { if (lm) { lm.visible = i === lod; lm.castShadow = i < 2 } }); rag.posed = false }
+      if (!rag.sleep) {
+        ropeFlightStepSt(rag, now() / 1000, ropePerf.activeSolves < ROPE_DEATH_PERF.activeCap)
+        if (!e.ck) { e.x = r2(rag.px[2]); e.y = r2(rag.py[2]); e.z = r2(rag.pz[2]) }
+      } else {
+        ropePerf.sleepers++
+      }
+      if (!rag.posed) {
+        const gL = ropeV[16], gR = ropeV[17]
+        ropeFlightGrips(rag, gL, gR)
+        ropePose(rec.a, R, rag, gL, gR, 1)
+        rag.posed = true
+      }
+      ropePerf.botCorpses = botCorpseAv.size
+    } else {
+      m.position.set(wx, wy, wz); m.rotation.set(0, wry, 0)
+      if (R) {
+        R.inst.position.y = R.inst.userData.y + (R.corpseLift || 0) - (typeof e.ck?.[0] === 'string' && e.ck[0].startsWith('zboat:') ? boatWellDrop(wx, wy, wz, rec.a.spec.h + rec.a.spec.r) : 0)
+        if (rec.fl === undefined) { m.updateMatrixWorld(true); rec.fl = e.ck ? 0 : bodyFloatLift(R, wx, wz) }
+        R.inst.position.y += rec.fl
+        if (!e.ck) { m.updateMatrixWorld(true); ropeBoneFloorLift(R, m) }
+        const lod = d < R.M.lods[0] ? 0 : d < R.M.lods[1] ? 1 : 2
+        if (lod !== R.lod) { R.lod = lod; R.lods.forEach((lm, i) => { if (lm) { lm.visible = i === lod; lm.castShadow = i < 2 } }) }
+      }
     }
     slLie.push({ id: e.id, corpseKey: e.k, kind: -1, x: wx, y: wy, z: wz, yaw: wry, roll: 0, pitch: 0, base: [wx, wy, wz], lift: 0, path: 'corpse', lod: R?.lod ?? 0, dist: d,
       clip: 'death', ct: 2.39, fw: 0, rec: 11, tau: (slNow() - e.t) / 1000, dead: true, down: true, bike: null })
@@ -39455,11 +39499,21 @@ function deathSlide(c) {
     const ps = faustPrisonCorpseSafe(c.x, c.y, c.z, c.face ?? c.yaw ?? c.ai?.yaw ?? 0, c.h || 0.54, c.r || 0.38)
     if (ps) { c.x = ps.x; c.y = ps.y; c.z = ps.z; c.face = c.yaw = ps.ry; if (c.ai) c.ai.yaw = ps.ry; const av = avatars.get(c.id); if (av?.mesh) { av.mesh.position.set(ps.x, ps.y, ps.z); av.mesh.rotation.y = ps.ry } c.knx = c.knz = c.knT = 0; return }
   }
-  if (c.ramFlung === ramClock && c.knT > 0) return
-  const sp = Math.hypot(c.knx || 0, c.knz || 0)
-  if (!(c.knT > 0) || sp < 1) return
-  const k = 2 * clamp(sp * LAUNCH.k, LAUNCH.min, LAUNCH.max) / KNOCK_S / sp
-  c.knx *= k; c.knz *= k; c.knT = KNOCK_S
+  if (!(c.ramFlung === ramClock && c.knT > 0)) {
+    const sp = Math.hypot(c.knx || 0, c.knz || 0)
+    if (c.knT > 0 && sp >= 1) {
+      const k = 2 * clamp(sp * LAUNCH.k, LAUNCH.min, LAUNCH.max) / KNOCK_S / sp
+      c.knx *= k; c.knz *= k; c.knT = KNOCK_S
+    }
+  }
+  if (c.knT > 0) {
+    const R = c.knRam && c.knx === c.knHoldX && c.knz === c.knHoldZ ? c.knRam : null
+    const lx = R ? R[0] * R[2] + R[3] * R[5] : (c.knx || 0)
+    const lz = R ? R[1] * R[2] + R[4] * R[5] : (c.knz || 0)
+    const ly = c.knUp ? Math.max(c.vy || 0, 0) + c.knUp : (c.vy || 0)
+    c.vx = lx; c.vy = ly; c.vz = lz; c.knUp = 0
+    if (c.body && !c.out) { velVec.setValue(lx, ly, lz); c.body.setLinearVelocity(velVec); c.body.activate() }
+  }
 }
 const downed = c => c.hp <= 0 && c.dead <= 0 && !rageHold(c) && (isFaustBoss(c) && !((tickAt || now()) - (c.faustMortalAt ?? -1e9) < 1500) && c.y > -50 ? (c.hp = FAUST_DISROBE_HP, faustDisrobe(c, true), false) : (isFaustBoss(c) && (skyLairState.bossDead = true), c.dead = RESPAWN_S, c.kdT = c.stagT = 0, goreDeath(c), deathSlide(c), econDeath(c), true))
 
@@ -49766,6 +49820,8 @@ function dropAvatar(id, wait) {
   if (!a) return
   for (const [k, v] of soleKeep) if (now() - v[2] > 1000) soleKeep.delete(k)
   if (a.rig && (bodyOf(a.spec.model) === 'maniak' || a.rig.M.boxGuard) && Math.abs(a.rig.soleLift || 0) + Math.abs(a.rig.soleG || 0) > 1e-4) soleKeep.set(id, [a.rig.soleLift || 0, a.rig.soleG || 0, now()])
+  const df = ropeFlights.get('fc' + id)
+  if (df && df.how === 'death') { ropeCacheDead(id, df, now()); ropeFlights.delete('fc' + id) }
   if (id >= BOT_ID0 && botCorpseClaim(id, a)) { avatars.delete(id); return }
   if (wait && id >= BODY_ID0 && id < BODY_ID0 + BODY_SLOTS && a.model && a.dying >= 0) {
     const was = botCorpseLate.get(id)
@@ -52776,6 +52832,7 @@ function goreStreetOver(r, ag, x0, z0, x1, z1, y, L, rn = 0) {
   const ram = ((r?.cause ?? r?.a?.[7]) & 31) === 2, O = GORE_CFG.over[ram ? 'ram' : GUNS[r?.gun]?.name], ux = L > 0.01 ? (x1 - x0) / L : 1, uz = L > 0.01 ? (z1 - z0) / L : 0, b = y - 2
   const headless = renderHeadless || NET.serving
   if (!headless && ram && rn <= 2) {
+    if (!r.fromRam) comicThump(avatars.get(NET.myId), x0, b + 1, z0, ux, 0.12, uz, clamp(L / 8, 0.42, 1))
     const rc = r.a?.length === 12 ? drawOblById.get(r.a[9]) : null
     if (rc?.q) {
       const f = rotq(rc.q, [0, 0, -1]), n = Math.hypot(f[0], f[2]) || 1, fx = f[0] / n, fz = f[2] / n, al = r.a[10], ac = r.a[11]
@@ -53513,6 +53570,7 @@ function goreIntakeIn(list, t) {
     goreSrcT = f.firedAt ?? list.ft ?? NaN
     if (f[7] === 11) {
       if ([0, 1, 2].every(i => Number.isFinite(f[i])) && [3, 4, 5, 10].every(i => Number.isFinite(f[i])) && Number.isInteger(f[9]) && n++ < 24) try { GORE.codes[f[9]]?.(f, t) } catch (e) { reportError('gore', 'intake', e) }
+      if (f[9] === 7 || f[9] === 8) { const me = avatars.get(NET.myId); comicThump(me, f[0], f[1], f[2], -f[3], 0.12, -f[5], clamp((f[10] || 1) / 2.2, 0.42, 1)) }
       continue
     }
     if (f[7] === 3 || f[7] === 4) {
@@ -53958,6 +54016,16 @@ const boomTake = (list, live) => { const ids = [6, 7].map(k => new Set(live.filt
     return Number.isInteger(i) && (f[7] === 7 ? i >= -1 : i >= 0 && i < OBJ_MAX + SL_BOOM_IDS) && s.size < 16 && !s.has(key) && s.add(key) }) }
 const kicks = Array.from({ length: 16 }, () => ({ a: 0, x: 0, y: 0, z: 0, far: 1, ms: 0, born: -Infinity, dip: false }))
 let kickAt = 0
+const COMIC_IMPACT = { stop: 44, kick: 0.12, far: 17, holdFar: 16, ms: 255 }
+function comicThump(at, x, y, z, ux, uy, uz, w) {
+  if (w < 0.32) return
+  const t = now(), f = Math.hypot(ux, uz) || 1, nx = ux / f, nz = uz / f, k = clamp(w, 0, 1)
+  const me = avatars.get(NET.myId), mp = me?.mesh?.position
+  const near = !!(mp && Math.hypot(mp.x - x, mp.y - y, mp.z - z) <= COMIC_IMPACT.holdFar)
+  if (at && near) { at.holdFrom = t; at.holdTo = Math.max(at.holdTo || 0, t + COMIC_IMPACT.stop * k) }
+  kick(COMIC_IMPACT.kick * k, x - nx * 0.3, y + 0.38, z - nz * 0.3, COMIC_IMPACT.far, COMIC_IMPACT.ms, t, [nx, clamp(uy, -0.2, 0.45), nz])
+}
+
 function kick(a, x, y, z, far, ms, born = now(), dip = false) {
   let k = kicks[kickAt++ % kicks.length]
   for (let i = 0; i < kicks.length && born - k.born < k.ms; i++) k = kicks[kickAt++ % kicks.length]
@@ -53974,16 +54042,27 @@ function shake(cam, t) {
   const S = SHAKE, dtm = Math.min(100, Math.max(0, t - S.t))
   S.t = t
   if (!settings.shake) return
-  let a = 0, dy = 0
+  let a = 0, dy = 0, tx = 0, ty = 0, tz = 0
   for (const k of kicks) { const T = Math.max(0, t - k.born)
     if (T >= k.ms) continue
     const near = Math.max(0, 1 - Math.hypot(cam.position.x - k.x, cam.position.y - k.y, cam.position.z - k.z) / k.far)
-    if (k.dip) dy -= k.a * near * (k.dip === 'land' ? landDip(T / k.ms) : k.dip === 'bounce' ? slamBounce(T) : Math.sin(Math.PI * T / k.ms)); else a = Math.max(a, k.a * near * (1 - T / k.ms) * Math.min(1, T / SHAKE.attack)) }
+    if (k.dip) {
+      if (Array.isArray(k.dip)) {
+        const f = k.a * near * (1 - T / k.ms) * Math.min(1, T / S.attack)
+        tx += k.dip[0] * f; ty += k.dip[1] * f; tz += k.dip[2] * f
+      } else dy -= k.a * near * (k.dip === 'land' ? landDip(T / k.ms) : k.dip === 'bounce' ? slamBounce(T) : Math.sin(Math.PI * T / k.ms))
+    } else a = Math.max(a, k.a * near * (1 - T / k.ms) * Math.min(1, T / S.attack)) }
   a = Math.min(a, S.max)
+  const tl = Math.hypot(tx, ty, tz)
+  if (tl > S.max) { const sc = S.max / tl; tx *= sc; ty *= sc; tz *= sc }
   const k = a > 0 ? Math.min(1, S.step / (a * 33 * S.w[1])) : 1
   for (let i = 0; i < 3; i++) S.ph[i] += S.w[i] * k * dtm
-  const o = S.o, m = S.step * Math.max(0.05, dtm / 33)
-  o[0] += clamp(a * Math.sin(S.ph[0]) - o[0], -m, m); o[1] += clamp(a * Math.sin(S.ph[1]) - o[1], -m, m); o[2] += clamp(a * Math.cos(S.ph[2]) - o[2], -m, m)
+  const o = S.o, m = S.step * clamp(dtm / 33, 0.05, 1)
+  let gx = a * Math.sin(S.ph[0]) + tx, gy = a * Math.sin(S.ph[1]) + ty, gz = a * Math.cos(S.ph[2]) + tz
+  const gl = Math.hypot(gx, gy, gz)
+  if (gl > S.max) { const gs = S.max / gl; gx *= gs; gy *= gs; gz *= gs }
+  const ex = gx - o[0], ey = gy - o[1], ez = gz - o[2], el = Math.hypot(ex, ey, ez), sc = el > m ? m / el : 1
+  o[0] += ex * sc; o[1] += ey * sc; o[2] += ez * sc
   if (o[0] || o[1] || o[2] || dy) cam.position.set(cam.position.x + o[0], cam.position.y + o[1] + dy, cam.position.z + o[2])
 }
 
@@ -53991,6 +54070,7 @@ const STRUCK_MS = 90
 function strikeWeight(arc, t) {
   const f = arc[0], z = arc[arc.length - 1], gun = GUNS[f[6]], a = avatars.get(f[8]), ours = f[8] < BOT_ID0, d = clamp((ours && gun?.combo ? PUNCHES[a?.strikeStage || 0].dmg * 2 : gun?.hayWind ? 60 : gun?.dmg || 20) * (a?.raging ? RAGE.weight : 1) / 60, 0.3, 1), hs = Math.max(t, now()), hold = hs + (ours ? 55 + 65 * d : 66 + 34 * d), pt = f.length >= 15 && [12, 13, 14].every(i => Number.isFinite(f[i])) ? f.slice(12, 15) : null
   kick(0.04 + 0.1 * d, z[3], z[4], z[5], 12, 220, t)
+  if (gun?.hayWind || gun?.name === 'Haymaker' || gun?.name === 'Overhand') comicThump(null, z[3], z[4], z[5], z[3] - f[0], z[4] - f[1], z[5] - f[2], d)
   let hit = null, best = 0.5
   if (arc.some(g => g[7])) for (const [id, b] of avatars) if (id >= 0 && b !== a && b.mesh.visible) {
     const p = b.mesh.position
@@ -61532,7 +61612,7 @@ function reconcile(a) {
 
   if (NET.predicted.dead > 0) {
     restore(); blend()
-    restoreChar(NET.predicted, a[F.x], a[F.y], a[F.z], 0, 0, 0, a[F.fuel])
+    restoreChar(NET.predicted, a[F.x], a[F.y], a[F.z], a[F.vx], a[F.vy], a[F.vz], a[F.fuel])
     untie(NET.predicted)
     NET.pending.length = 0; NET.predJump = true
     NET.replaySteps = 0; NET.reconcileErr = 0
@@ -62037,17 +62117,32 @@ function weakenNear(list) {
 const RAM_STEP = 2, RAM_GAP = 0.2, RAM_PIN = 0.5
 const RAM_THROW = { clear: 0.5, up: 0.45, shove: 0.3, down: 9, hop: [1, 0.15, 4], stagger: 0.45, slow: 6, nose: 1.6, lane: 1.5, fwd: 1.03, lead: 1.12, clearT: 0.15, lateral: 0.5, stagHold: 0.4 }
 function ramKnock(o, c, v, dx, dz, d, into) {
-  const T = RAM_THROW, vs = Math.hypot(v.x(), v.z()), hx = vs > 0.5 ? v.x() / vs : dx / d, hz = vs > 0.5 ? v.z() / vs : dz / d
-  const off = dz * hx - dx * hz, sg = off < 0 ? -1 : 1, hw = Math.max(...o.V.wheels.at.map(w => Math.abs(w[0]))) + T.clear + (c.r || 0.4)
-  const lvl = vs >= T.down || into >= (rowOf(c)?.poise ? 11 : 7) ? 2 : 1
-  const need = Math.max(0, hw - Math.abs(off)), f = vs * T.fwd, H = T.hop, hop = lvl === 1 ? 0 : Math.min(clamp(H[0] + H[1] * vs, H[0], H[2]), Math.sqrt(Math.max(0, (T.lead * vs) ** 2 - f * f)))
-  const room = Math.sqrt(Math.max(0, (T.lead * vs) ** 2 - f * f - hop * hop))
-  const s = need > 0 ? Math.min(need / T.clearT, Math.max(T.lateral, room)) : 0
-  const kx = hx * f - hz * sg * s, kz = hz * f + hx * sg * s, km = Math.hypot(kx, kz) || 1
-  knockChar(c, kx / km, lvl === 2 ? T.up : T.shove, kz / km, km, lvl)
-  c.knUp = Math.min(Math.max(c.knUp || 0, hop), Math.sqrt(Math.max(0, (T.lead * Math.max(vs, 1)) ** 2 - km * km)))
-  if (lvl === 1) c.stagT = Math.max(c.stagT || 0, 2 * c.knUp / -GRAV + T.stagger)
-  c.knHold = s > 0 ? Math.min(need / s, lvl === 1 ? T.stagHold : Infinity) : 0; c.knHoldX = c.knx; c.knHoldZ = c.knz; c.knRam = [hx, hz, f, -hz * sg, hx * sg, s]; c.ramFlung = ramClock
+  const T = RAM_THROW, vx0 = v.x(), vz0 = v.z(), vCar = Math.hypot(vx0, vz0)
+  const hx = vCar > 0.5 ? vx0 / vCar : dx / d, hz = vCar > 0.5 ? vz0 / vCar : dz / d
+  const w = o.body?.getAngularVelocity?.(), wy = w ? w.y() : 0
+  const rxV = wy * dz, rzV = -wy * dx, rSp = Math.hypot(rxV, rzV)
+  const spinCap = vCar > 0.5 ? Math.min(rSp, vCar * 0.25) : Math.min(rSp, 3)
+  const spinScale = rSp > 1e-4 ? spinCap / rSp : 0
+  const vs = Math.max(vCar, Math.min(Math.hypot(vx0 + rxV * spinScale, vz0 + rzV * spinScale), Math.max(vCar, 1) * 1.18))
+  const al = dx * hx + dz * hz, off = dz * hx - dx * hz, sg = off < 0 ? -1 : 1
+  const hl = (o.V?.l || 4.8) / 2, hwCar = (o.V?.w || 1.9) / 2
+  const hw = Math.max(...o.V.wheels.at.map(ww => Math.abs(ww[0]))) + T.clear + (c.r || 0.4)
+  const hit = slCarHit(vs, slCharMass(c), o.K?.mass)
+  const dir = slCarDir(hx, hz, al, off, sg, hl, hwCar)
+  let ux = dir.ux, uz = dir.uz
+  if (spinScale > 0 && dir.sideMix > 0.15) {
+    const sx = ux * hit.v + rxV * spinScale * 0.5, sz = uz * hit.v + rzV * spinScale * 0.5, sn = Math.hypot(sx, sz) || 1
+    ux = sx / sn; uz = sz / sn
+  }
+  const lvl = vs >= 5.5 || into >= (rowOf(c)?.poise ? 11 : 7) ? 2 : 1
+  const launchV = hit.v * (1 - 0.15 * dir.sideMix)
+  const f = launchV * (ux * hx + uz * hz), s = launchV * (ux * dir.nx + uz * dir.nz)
+  const need = Math.max(0, hw - Math.abs(off))
+  knockChar(c, ux, 0, uz, launchV, lvl)
+  c.knUp = lvl === 1 ? (vs >= 5 ? hit.up * 0.5 : 0) : hit.up
+  if (lvl === 1) c.stagT = Math.max(c.stagT || 0, T.stagger)
+  c.knHold = need > 0 ? Math.min(0.35, need / Math.max(Math.abs(s), 0.5)) : 0
+  c.knHoldX = c.knx; c.knHoldZ = c.knz; c.knRam = [hx, hz, f, dir.nx, dir.nz, s]; c.ramFlung = ramClock; c.ramSpin = +(wy * Math.hypot(dx, dz)).toFixed(2)
 }
 function ramAhead(o, c) {
   const f = rotq(o.q, [0, 0, -1]), dx = c.x - o.x, dz = c.z - o.z, W = o.V.wheels.at, T = RAM_THROW
@@ -62107,6 +62202,7 @@ function vehicleTick(list, credit, touch, dt) {
       knockChar(c, kx / kn, -0.1, kz / kn, Math.max(7, into * 0.55), into >= (rowOf(c)?.poise ? 11 : 7) ? 2 : 1)
     } else { ramKnock(o, c, v, dx, dz, d, into); R.hold = ramClock + c.knHold + KNOCK_S; ramBlock(o, v, dx / d, dz / d, into / (1 + (o.K.mass || 12))) }
     if (downed(c)) { by ? credit(by.id, by)(c, L ? GUNS[o.launchG] : { name: o.K.name }) : fell(c, gameText('runOver', { vehicle: o.K.name }), o.K.name); goreRam(o, c, dx / d, dz / d, into) }
+    else if (!o.V.fly) GORE.emit(8, c.x, c.y, c.z, -dx / d, 0.2, -dz / d, clamp(into / 8, 0.6, 3), -1, o.id)
   }
   for (const o of SIM.objs) if (o.V) {
     if (o.v0) {
@@ -63311,6 +63407,14 @@ const partsWrap = a => Math.atan2(Math.sin(a), Math.cos(a))
 const partsTurnS = d => Math.max(0.15, Math.abs(d) * 0.36 / Math.PI)
 const PARTS_REL = { T: 0.4, C: [0.3, -0.45], dead: { c: [1.0, -0.08], tilt: 1.50, low: 0.57 }, live: { c: [0.57, 0], tilt: 2.53, low: 0 } }
 function partsRelease(r, ag, u, H, yaw, th, o) {
+  const rf = ropeFlights.get('fs' + ag.id)
+  if (rf) {
+    o.ragdoll = true
+    o.x = rf.px[2]; o.y = Math.max(0, rf.py[2] - 0.9); o.z = rf.pz[2]
+    o.yaw = Math.atan2(rf.px[5] - rf.px[2], rf.pz[5] - rf.pz[2])
+    o.pitch = th + (rf.twist || 0) * (1 - partsEase(Math.min(1, u)))
+    return
+  }
   const e = partsEase(u), w = 1 - e, P = slDeathOf(ag.id, r.t - 1) ? PARTS_REL.dead : PARTS_REL.live, [Cy, Cz] = PARTS_REL.C
   const sY = Math.sin(yaw), cY = Math.cos(yaw), s0 = Math.sin(r.yaw0 ?? yaw), c0 = Math.cos(r.yaw0 ?? yaw)
   const off = A => { const ly = Cy * Math.cos(A) - Cz * Math.sin(A), lz = Cy * Math.sin(A) + Cz * Math.cos(A); return [lz * sY, ly, lz * cY] }
@@ -63366,6 +63470,12 @@ function partsStreetPose(ag, r, t, o) {
   const tl = r.tl / 1000
   if (ag.kind === SL_K.pram) o.pramAt = r.from ? [r.from.x, r.from.z, r.from.yaw] : null
   if (ag.kind === SL_K.cyclist) { o.bikeDown = r.from ? [r.from.x, r.from.z, r.from.yaw] : [r.x0, r.z0, r.yaw]; o.wheel = 0 }
+  const rfly = !dog && !r.what ? ropeFlights.get('fs' + ag.id) : null
+  if (rfly) {
+    o.ragdoll = true; o.x = rfly.px[2]; o.y = Math.max(0, rfly.py[2] - 0.9); o.z = rfly.pz[2]
+    o.yaw = Math.atan2(rfly.px[5] - rfly.px[2], rfly.pz[5] - rfly.pz[2]); o.pitch = rfly.twist || 0
+    return
+  }
   if (tau < tl) {
     const c = partsFlyAt(r, tau, partsTmp, H), spin = Math.hypot(r.vx, r.vy, r.vz) > 3 ? GRAB.punt.spin * 0.45 : 0
     const th = -2 * Math.PI * Math.round(spin * tl / (2 * Math.PI)) * tau / tl, s = Math.sin(th), k = Math.cos(th)
@@ -63439,6 +63549,7 @@ function partsBuildAll(me, others) {
     partsMeWrap.id = NET.myId
     partsMeWrap.grab = isHost ? partsPack(me) : me.grabBy !== undefined ? me.grabBy + 1 : me.puntedNet ? -1 : 0
     partsMeWrap.gm = me.gm | 0
+    partsMeWrap.vx = me.vx || 0; partsMeWrap.vy = me.vy || 0; partsMeWrap.vz = me.vz || 0
     partsAllScratch.push(partsMeWrap)
   }
   for (let i = 0; i < others.length; i++) if (others[i]) partsAllScratch.push(others[i])
@@ -63469,6 +63580,7 @@ function partsDraw(me, others, t, dt, meD) {
     d.x = a.mesh.position.x; d.y = a.mesh.position.y; d.z = a.mesh.position.z; d.yaw = yaw; d.at = T
   }
   const all = partsBuildAll(me, others)
+  ropeReleaseScan(all, T)
   for (let pi = 0; pi < all.length; pi++) { const p = all[pi]
     const a = avatars.get(p.id)
     if (!a?.mesh) continue
@@ -63495,14 +63607,16 @@ function partsDraw(me, others, t, dt, meD) {
       a.partsSpin = 0
     } else {
       if (a.ropeOn) { a.ropeOn = false; a.mesh.rotation.set(0, a.mesh.rotation.y, 0, 'XYZ') }
-      if (g === -1 && !(a.limp && a.dying >= 0)) {
+      if (ropeCharFlightDraw(a, T)) { a.partsSpin = 0 }
+      else if (g === -1 && !(a.limp && a.dying >= 0)) {
         a.partsSpin = (a.partsSpin || 0) + dt * GRAB.punt.spin * 0.5
         a.mesh.rotation.x = a.partsSpin
       } else if (a.partsSpin) { a.partsSpin = 0; a.mesh.rotation.x = 0 }
     }
-    if (g <= 0 && a.mesh.rotation.order !== 'XYZ') { a.mesh.rotation.order = 'XYZ'; a.mesh.rotation.x = 0; a.mesh.rotation.z = 0 }
+    if (g <= 0 && !a.ropeOn && a.mesh.rotation.order !== 'XYZ') { a.mesh.rotation.order = 'XYZ'; a.mesh.rotation.x = 0; a.mesh.rotation.z = 0 }
   }
   ropeStreetFrame(T)
+  ropeFlightFrame(T)
 }
 const PARTS_CLIPS = { grab: 'maniak_grab', hold: 'maniak_hold', scruff: 'maniak_hold_scruff', pull: 'maniak_pull', throw: 'maniak_throw', punt: 'maniak_punt', slam: 'maniak_slam', club: 'maniak_club', spear: 'maniak_spear', disc: 'maniak_disc' }
 function partsRig(a, R, M, t) {
@@ -64781,6 +64895,525 @@ function sweepRig(a, R, M, t, code, age0, hold) {
 }
 
 const ropeStates = new Map(), ropeGroundHit = [], ropeDecP = new THREE.Vector3(), ropeDecS = new THREE.Vector3()
+const ROPE_FLIGHT = { T: 1.08, settleT: 0.58, fling: 2.4 }
+const ROPE_FLY_INVM = [1.1, 1.1, 0.72, 0.85, 0.82, 1.12, 1.1, 1.35, 1.65, 1.35, 1.65]
+const ropeFlights = new Map()
+const ROPE_DEATH_PERF = { activeCap: 8, cloneCap: 16, cullDist: 38, sleepAge: 0.45, sleepV: 0.14, sleepHold: 0.35, solveMaxAge: 4.5, maxSpawnAgeMs: 3500 }
+const ropePerf = { activeSolves: 0, liveClones: 0, sleepers: 0, flights: 0, botCorpses: 0, frozenOverCap: 0, culled: 0, activeCap: ROPE_DEATH_PERF.activeCap, cloneCap: ROPE_DEATH_PERF.cloneCap, cullDist: ROPE_DEATH_PERF.cullDist }
+const ropeDeadCache = new Map()
+let ropeDeadSeq = 0
+function ropePerfBegin() {
+  ropePerf.activeSolves = 0; ropePerf.sleepers = 0; ropePerf.frozenOverCap = 0; ropePerf.culled = 0
+}
+function ropeCacheDead(id, st, tMs) {
+  if (!st) return
+  ropeDeadCache.set(++ropeDeadSeq, { id, st, t: tMs })
+  if (ropeDeadCache.size > 32) {
+    for (const [k, v] of ropeDeadCache) { if (tMs - v.t > 120000 || ropeDeadCache.size > 32) ropeDeadCache.delete(k) }
+  }
+}
+function ropeTakeDeadFlight(id, wx, wz) {
+  const okD = st => !Number.isFinite(wx) || !Number.isFinite(wz) || Math.hypot(st.px[2] - wx, st.pz[2] - wz) < 28
+  const key = 'fc' + id, cur = ropeFlights.get(key)
+  if (cur && cur.how === 'death' && okD(cur)) { ropeFlights.delete(key); return cur }
+  const tNow = now()
+  let hitKey = null, hitSt = null
+  for (const [k, v] of ropeDeadCache) {
+    if (tNow - v.t >= 120000) { ropeDeadCache.delete(k); continue }
+    if (v.id === id && okD(v.st)) { hitKey = k; hitSt = v.st }
+  }
+  if (hitKey !== null) { ropeDeadCache.delete(hitKey); return hitSt }
+  return null
+}
+const ROPE_FLOOR_BONES = ['pelvis', 'spine_01', 'spine_02', 'spine_03', 'Head', 'calf_l', 'calf_r', 'foot_l', 'foot_r', 'hand_l', 'hand_r']
+function ropeBoneFloorLift(R, m) {
+  if (!R?.bones || !m) return 0
+  const bp = ropeV[14]
+  let def = 0
+  for (let i = 0; i < ROPE_FLOOR_BONES.length; i++) {
+    const b = R.bones.get(ROPE_FLOOR_BONES[i])
+    if (!b) continue
+    b.getWorldPosition(bp)
+    const gy = slDrawnGround(bp.x, bp.z)
+    if (!Number.isFinite(gy)) continue
+    const d = gy - 0.01 - bp.y
+    if (d > def) def = d
+  }
+  if (def > 1e-4 && def < 1.1) {
+    m.position.y += def
+    m.updateMatrixWorld(true)
+    return def
+  }
+  return 0
+}
+function ropeFloorUpdate(st) {
+  const gy = slDrawnGround(st.px[2], st.pz[2])
+  if (Number.isFinite(gy)) st.groundY = gy
+  if (world && st.py[2] > (st.groundY || 0) + 0.35) {
+    st.rayN = (st.rayN || 0) + 1
+    if (st.floorY === undefined || (st.rayN & 3) === 1) {
+      let fy = -Infinity
+      try {
+        const rayY = Math.max(st.py[2] + 0.7, st.py[4] + 0.7)
+        const d = staticRay(st.px[2], rayY, st.pz[2], 0, -1, 0, 4.2, ropeGroundHit)
+        if (d < 4.2 && ropeGroundHit.length >= 6 && ropeGroundHit[4] > 0.45 && ropeGroundHit[1] > (st.groundY || 0) + 0.35) fy = ropeGroundHit[1]
+      } catch (e) {}
+      st.floorY = fy
+    }
+  } else {
+    st.floorY = -Infinity
+  }
+}
+function ropeSyncDeadSim(cur, who, tSec) {
+  if (!cur || !who) return
+  const wx = who.x, wy = who.y, wz = who.z
+  if (!Number.isFinite(wx + wy + wz)) return
+  const wvx = Number.isFinite(who.vx) ? who.vx : 0, wvy = Number.isFinite(who.vy) ? who.vy : 0, wvz = Number.isFinite(who.vz) ? who.vz : 0
+  let shifted = false
+  cur.syncLast = null
+  if (cur.simX !== undefined) {
+    const dx = wx - cur.simX, dy = wy - cur.simY, dz = wz - cur.simZ, dp = Math.hypot(dx, dy, dz)
+    const hPrev = Math.hypot(cur.simVx, cur.simVz), hNow = Math.hypot(wvx, wvz), dvh = Math.hypot(wvx - cur.simVx, wvz - cur.simVz)
+    const flung = (hNow > 2.5 && (hNow > hPrev + 2.0 || dvh > 3.5)) || (wvy > cur.simVy + 1.5 && wvy > 0.5)
+    const moved = (cur.sleep || cur.rest) ? dp > 0.06 : (dp > 0.8 && hPrev < 2.0)
+    if (flung || moved) {
+      const snap = flung && Math.hypot(wx - cur.px[2], wz - cur.pz[2]) > 0.5
+      const sx = snap ? wx - cur.px[2] : dx
+      const sz = snap ? wz - cur.pz[2] : dz
+      const sy = flung ? Math.max(dy, wy - cur.py[2] - 0.5) : dy
+      for (let i = 0; i < 11; i++) {
+        cur.px[i] += sx; cur.ox[i] += sx
+        cur.py[i] += sy; cur.oy[i] += sy
+        cur.pz[i] += sz; cur.oz[i] += sz
+      }
+      ropeFloorUpdate(cur)
+      if (flung || dp > 0.6) {
+        if (cur.sleep && Number.isFinite(tSec)) cur.t = tSec
+        cur.sleep = false; cur.rest = false; cur.stillT = 0; cur.age = Math.min(cur.age, 0.1)
+        if (flung) {
+          ropeInitVel(cur.px, cur.py, cur.pz, cur.ox, cur.oy, cur.oz, wvx, wvy, wvz, cur.subDt || 1 / 60, 0)
+          cur.vx = wvx; cur.vy = wvy; cur.vz = wvz
+        }
+      }
+      cur.posed = false
+      cur.syncShifts = (cur.syncShifts || 0) + 1
+      cur.syncLast = flung ? 'flung' : 'moved'
+      shifted = true
+    }
+  }
+  if (cur.simX === undefined || (!cur.sleep && !cur.rest) || shifted) {
+    cur.simX = wx; cur.simY = wy; cur.simZ = wz
+  }
+  cur.simVx = wvx; cur.simVy = wvy; cur.simVz = wvz
+}
+function ropeFlightStepSt(st, tSec, allowSolve = true) {
+  if (!st) return null
+  if (st.sleep) { ropePerf.sleepers++; return st }
+  const dt = clamp(tSec - st.t, 0, 0.06)
+  const isDeath = st.how === 'death'
+  if (isDeath && !allowSolve) {
+    ropeFloorUpdate(st)
+    const fl = Math.max(st.groundY || 0, Number.isFinite(st.floorY) ? st.floorY : -Infinity)
+    if (st.py[2] <= fl + 0.6) {
+      st.rest = true; st.sleep = true; st.posed = false
+      for (let i = 0; i < 11; i++) { st.ox[i] = st.px[i]; st.oy[i] = st.py[i]; st.oz[i] = st.pz[i] }
+      ropePerf.sleepers++
+    }
+    st.t = tSec; ropePerf.frozenOverCap++
+    return st
+  }
+  if (dt > 1e-5) {
+    ropeFlightIntegrate(st, dt); st.t = tSec; st.age += dt; st.lastDt = dt; st.posed = false
+    ropePerf.activeSolves++
+  }
+  const lim = st.how === 'drop' ? ROPE_FLIGHT.settleT : ROPE_FLIGHT.T
+  if (st.age > lim) st.rest = true
+  if (isDeath && dt > 1e-5) {
+    const vDt = Math.max(st.subDt || dt, 1e-4)
+    let maxSpd = 0
+    for (let i = 0; i < 11; i++) {
+      const sp = Math.hypot(st.px[i] - st.ox[i], st.py[i] - st.oy[i], st.pz[i] - st.oz[i]) / vDt
+      if (sp > maxSpd) maxSpd = sp
+    }
+    const fl = Math.max(st.groundY || 0, Number.isFinite(st.floorY) ? st.floorY : -Infinity)
+    const grounded = st.py[2] <= fl + 0.55
+    if (grounded && ((st.age >= ROPE_DEATH_PERF.sleepAge && maxSpd < ROPE_DEATH_PERF.sleepV) || st.age >= ROPE_DEATH_PERF.solveMaxAge)) {
+      st.stillT = (st.stillT || 0) + dt
+      if (st.stillT >= ROPE_DEATH_PERF.sleepHold || st.age >= ROPE_DEATH_PERF.solveMaxAge) {
+        st.sleep = true; st.rest = true; st.posed = false
+        for (let i = 0; i < 11; i++) { st.ox[i] = st.px[i]; st.oy[i] = st.py[i]; st.oz[i] = st.pz[i] }
+        ropePerf.sleepers++
+      }
+    } else {
+      st.stillT = 0
+    }
+  }
+  return st
+}
+function ropeFlightGrips(st, gL, gR) {
+  gR.set(st.px[0], st.py[0], st.pz[0])
+  gL.set(st.px[6] + st.px[0] - st.px[1], st.py[6] + st.py[0] - st.py[1], st.pz[6] + st.pz[0] - st.pz[1])
+}
+function ropeDetachFlight(holdKey, flyKey, how, launch, byId, tSec) {
+  const src = ropeStates.get(holdKey)
+  if (!src) return
+  const px = Float64Array.from(src.px), py = Float64Array.from(src.py), pz = Float64Array.from(src.pz)
+  const ox = Float64Array.from(src.ox), oy = Float64Array.from(src.oy), oz = Float64Array.from(src.oz)
+  const v = launch?.v || [0, 0, 0], fling = how !== 'drop', dt = 1 / 60
+  const v0x = px[1] - ox[1], v0y = py[1] - oy[1], v0z = pz[1] - oz[1]
+  if (Math.hypot(px[0] - ox[0], py[0] - oy[0], pz[0] - oz[0]) < 1e-8) { ox[0] = px[0] - v0x; oy[0] = py[0] - v0y; oz[0] = pz[0] - v0z }
+  if (fling) {
+    const cx = px[2], cy = py[2], cz = pz[2], wx = v[2] * 0.11, wy = 0.35, wz = -v[0] * 0.11
+    for (let i = 0; i < 11; i++) {
+      const rx = px[i] - cx, ry = py[i] - cy, rz = pz[i] - cz
+      ox[i] = px[i] - (v[0] + wy * rz - wz * ry) * dt
+      oy[i] = py[i] - (v[1] + wz * rx - wx * rz) * dt
+      oz[i] = pz[i] - (v[2] + wx * ry - wy * rx) * dt
+    }
+  }
+  let rigBy = byId
+  if (flyKey.startsWith('fs')) {
+    const agId = +flyKey.slice(2), slot = 1000000 + agId, cur = ropeStreetRigs.get(byId)
+    if (cur && cur.agId === agId) {
+      const old = ropeStreetRigs.get(slot)
+      if (old && old !== cur) ropeStreetDispose(old)
+      ropeStreetRigs.delete(byId); ropeStreetRigs.set(slot, cur)
+    }
+    rigBy = slot
+  }
+  const gx = px[2], gz = pz[2], gy = faustGroundAt(gx, gz) + faustStreetY(gx, gz)
+  ropeFlights.set(flyKey, {
+    t: tSec, age: 0, lastDt: dt, subDt: fling ? dt : 0, how, rest: false, by: rigBy, groundY: Number.isFinite(gy) ? gy : (src.groundY ?? 0), hits: src.hits || new Set(), L: src.L || ROPE_DEFAULT_L,
+    px, py, pz, ox, oy, oz, psi: src.psi, twist: src.twist || 0,
+    tx: src.tx || 0, ty: src.ty || -1, tz: src.tz || 0, rx: src.rx || 1, ry: src.ry || 0, rz: src.rz || 0,
+    vx: v[0] || 0, vy: v[1] || 0, vz: v[2] || 0
+  })
+  ropeStates.delete(holdKey)
+}
+function ropeFlightConstrain(st) {
+  const { px, py, pz, ox, oy, oz } = st, L = st.L || ROPE_DEFAULT_L, W = ROPE_FLY_INVM
+  ropeFloorUpdate(st)
+  for (let it = 0; it < 16; it++) {
+    ropeDist(px, py, pz, 0, 1, L.calf * 0.985, W[0], W[1])
+    ropeDist(px, py, pz, 1, 2, L.thigh * 0.985, W[1], W[2])
+    ropeDist(px, py, pz, 2, 3, L.spine, W[2], W[3])
+    ropeDist(px, py, pz, 3, 4, L.chest, W[3], W[4])
+    ropeDist(px, py, pz, 4, 5, L.head, W[4], W[5])
+    ropeDist(px, py, pz, 0, 6, L.calf * 0.985, W[0], W[6])
+    ropeDist(px, py, pz, 6, 2, L.thigh * 0.985, W[6], W[2] * 0.25)
+    ropeDist(px, py, pz, 1, 6, 0.14, W[1], W[6], 0.35, true)
+    ropeDist(px, py, pz, 0, 2, (L.calf + L.thigh) * 0.58, W[0], W[2], 0.38, true)
+    ropeDist(px, py, pz, 1, 3, (L.thigh + L.spine) * 0.66, W[1], W[3], 0.38, true)
+    ropeDist(px, py, pz, 2, 4, (L.spine + L.chest) * 0.70, W[2], W[4], 0.38, true)
+    ropeDist(px, py, pz, 3, 5, (L.chest + L.head) * 0.70, W[3], W[5], 0.38, true)
+    const shLx = px[4] - st.rx * L.shHalf, shLy = py[4] - st.ry * L.shHalf, shLz = pz[4] - st.rz * L.shHalf
+    const shRx = px[4] + st.rx * L.shHalf, shRy = py[4] + st.ry * L.shHalf, shRz = pz[4] + st.rz * L.shHalf
+    { const dx = px[7] - shLx, dy = py[7] - shLy, dz = pz[7] - shLz, d = Math.hypot(dx, dy, dz) || 1e-7, k = (d - L.uarm) / d; px[7] -= dx * k; py[7] -= dy * k; pz[7] -= dz * k }
+    ropeDist(px, py, pz, 7, 8, L.larm, W[7], W[8])
+    { const dx = px[9] - shRx, dy = py[9] - shRy, dz = pz[9] - shRz, d = Math.hypot(dx, dy, dz) || 1e-7, k = (d - L.uarm) / d; px[9] -= dx * k; py[9] -= dy * k; pz[9] -= dz * k }
+    ropeDist(px, py, pz, 9, 10, L.larm, W[9], W[10])
+    for (let i = 0; i < 11; i++) {
+      const gyi = slDrawnGround(px[i], pz[i])
+      const fl = Number.isFinite(st.floorY) && st.floorY > (Number.isFinite(gyi) ? gyi : st.groundY) + 0.35 && py[i] >= st.floorY - 0.35 ? st.floorY : (Number.isFinite(gyi) ? gyi : st.groundY)
+      const minY = fl + ROPE_RAD[i] - 0.02
+      if (py[i] < minY) {
+        const pen = minY - py[i]; py[i] = minY; if (oy[i] < minY) oy[i] = minY
+        const fr = Math.max(0.52, 1 - 0.38 * clamp(pen * 12, 0.2, 1))
+        ox[i] = px[i] - (px[i] - ox[i]) * fr; oz[i] = pz[i] - (pz[i] - oz[i]) * fr
+      }
+    }
+  }
+}
+function ropeFlightIntegrate(st, dt) {
+  const sub = Math.max(1, Math.min(8, Math.ceil(dt / 0.006))), h = dt / sub
+  for (let s = 0; s < sub; s++) ropeFlightSub(st, h)
+}
+function ropeFlightSub(st, dt) {
+  const grav = -18.5, settle = st.how === 'drop' || !!st.rest
+  const dampH = Math.exp(-(settle ? 5.4 : 1.15) * dt), dampY = Math.exp(-(settle ? 4.2 : 0.85) * dt)
+  const prevDt = st.subDt > 1e-4 ? st.subDt : dt, invPrev = 1 / prevDt
+  const { px, py, pz, ox, oy, oz } = st
+  if (!settle) { st.vy += grav * dt; st.vx *= Math.exp(-0.22 * dt); st.vz *= Math.exp(-0.22 * dt) }
+  else { st.vx *= Math.exp(-5.2 * dt); st.vy = (st.vy + grav * dt) * Math.exp(-3.6 * dt); st.vz *= Math.exp(-5.2 * dt) }
+  for (let i = 0; i < 11; i++) {
+    const rvx = (px[i] - ox[i]) * invPrev * dampH, rvy = (py[i] - oy[i]) * invPrev * dampY, rvz = (pz[i] - oz[i]) * invPrev * dampH
+    ox[i] = px[i]; oy[i] = py[i]; oz[i] = pz[i]
+    px[i] += rvx * dt; py[i] += rvy * dt + grav * dt * dt; pz[i] += rvz * dt
+  }
+  st.subDt = dt
+  const tnx = px[3] - px[2], tny = py[3] - py[2], tnz = pz[3] - pz[2], tn = Math.hypot(tnx, tny, tnz) || 1
+  st.tx = tnx / tn; st.ty = tny / tn; st.tz = tnz / tn
+  let rx = st.rx - st.tx * (st.rx * st.tx + st.ry * st.ty + st.rz * st.tz)
+  let ry = st.ry - st.ty * (st.rx * st.tx + st.ry * st.ty + st.rz * st.tz)
+  let rz = st.rz - st.tz * (st.rx * st.tx + st.ry * st.ty + st.rz * st.tz)
+  const rn = Math.hypot(rx, ry, rz)
+  if (rn > 1e-5) { st.rx = rx / rn; st.ry = ry / rn; st.rz = rz / rn }
+  ropeFlightConstrain(st)
+  if (!settle) st.twist += (st.vx * st.rz - st.vz * st.rx) * dt * 0.35
+}
+function ropeFlightStep(key, tSec, allowSolve = true) {
+  return ropeFlightStepSt(ropeFlights.get(key), tSec, allowSolve)
+}
+function ropeFlightKeep(agId, tMs) {
+  const own = slState?.byId.get(agId)
+  if (!own || !own.length) return false
+  let rec = null
+  for (let i = own.length - 1; i >= 0; i--) {
+    const r = own[i]
+    if (r.kind === 11) return true
+    if (!rec && (r.kind === 8 || r.kind === 9 || r.kind === 1)) rec = r
+  }
+  if (!rec) return false
+  if (rec.kind === 8) return true
+  const lie = STREET.lieS || 2.4
+  if (rec.kind === 9) {
+    const tau = (tMs - rec.t) / 1000, tl = (rec.tl || 0) / 1000
+    return tau < tl + lie + 0.15
+  }
+  const tau = (tMs - rec.t) / 1000, knock = STREET.knockS || 0.55
+  return tau < knock + lie
+}
+function ropeCharHandback(a, st, key) {
+  const p = a.partsWho
+  if (st.how === 'death' || a.dying >= 0 || (p?.dead > 0)) return 1
+  const mp = a.mesh?.position
+  if (!mp) return 1
+  const sx = mp.x, sz = mp.z
+  if (st.simX0 === undefined) { st.simX0 = sx; st.simZ0 = sz; st.lastSx = sx; st.lastSz = sz }
+  const msx = sx - st.lastSx, msz = sz - st.lastSz
+  st.lastSx = sx; st.lastSz = sz
+  const dx = sx - st.px[2], dz = sz - st.pz[2], dist = Math.hypot(dx, dz)
+  const dt = clamp(st.lastDt || 1 / 60, 0.005, 0.05)
+  const shift = (mx, mz) => { for (let i = 0; i < 11; i++) { st.px[i] += mx; st.ox[i] += mx; st.pz[i] += mz; st.oz[i] += mz } }
+  const pull = maxRate => {
+    if (!(dist > 0.01)) return
+    const f = Math.min(dist, maxRate * dt) / dist
+    shift(dx * f, dz * f)
+  }
+  if (st.how === 'drop') {
+    if (st.outAt === undefined) pull(2.4)
+    else if (msx || msz) shift(msx, msz)
+    const simMoved = Math.hypot(sx - st.simX0, sz - st.simZ0)
+    const spd = Math.hypot(p?.vx || 0, p?.vz || 0)
+    const pelSpd = Math.hypot(st.px[2] - st.ox[2], st.py[2] - st.oy[2], st.pz[2] - st.oz[2]) / Math.max(st.subDt || dt, 1e-4)
+    const settled = st.rest || (st.age >= 0.22 && st.py[2] <= st.groundY + 0.65 && pelSpd < 1.2)
+    if (st.outAt === undefined && (settled || simMoved > 0.22 || spd > 1.2)) st.outAt = st.age
+  } else if ((p?.grab | 0) !== -1 && (st.rest || st.age >= 0.25) && !(a.kdT > 0.45)) {
+    if (st.outAt === undefined) { pull(2.6); st.outAt = st.age }
+    else if (msx || msz) shift(msx, msz)
+  }
+  if (st.outAt !== undefined) {
+    const rem = Math.hypot(sx - st.px[2], sz - st.pz[2])
+    if (st.outDur === undefined) st.outDur = Math.max(0.30, Math.min(0.65, rem / 2.0))
+    const u = (st.age - st.outAt) / st.outDur
+    if (u >= 1) { ropeFlights.delete(key); return 0 }
+    return 1 - u
+  }
+  return 1
+}
+function ropeCharFlightDraw(a, T) {
+  const key = 'fc' + a.partsId
+  const who = a.partsId === NET.myId ? selfChar() : (SIM?.players?.get(a.partsId) || a.partsWho)
+  if (who && who.dead > 0 && a.rig) {
+    const cur = ropeFlights.get(key)
+    if (cur) {
+      if (cur.how !== 'death') { cur.how = 'death'; cur.outAt = undefined }
+      ropeSyncDeadSim(cur, who, T / 1000)
+    } else {
+      const vx = Number.isFinite(who.vx) ? who.vx : (who.knx || 0)
+      const vz = Number.isFinite(who.vz) ? who.vz : (who.knz || 0)
+      const vy = Number.isFinite(who.vy) ? who.vy : (who.knUp || 0)
+      const ns = ropeSpawnFromRig(key, a, who.x, who.y, who.z, who.yaw || who.face || 0, vx, vy, vz, 'death', a.partsId, T / 1000)
+      if (ns && Number.isFinite(who.x + who.y + who.z)) {
+        ns.simX = who.x; ns.simY = who.y; ns.simZ = who.z; ns.simVx = vx; ns.simVy = vy; ns.simVz = vz
+      }
+    }
+  }
+  const st0 = ropeFlights.get(key)
+  if (!st0 || !a.rig) return false
+  if (st0.how === 'death' && who && !(who.dead > 0)) {
+    ropeCacheDead(a.partsId, st0, T)
+    ropeFlights.delete(key)
+    if (a.ropeOn) { a.ropeOn = false; a.mesh.rotation.set(0, a.mesh.rotation.y, 0, 'XYZ') }
+    return false
+  }
+  const rest = ropeRestOf(a.rig); st0.L = rest ? rest.L : ROPE_DEFAULT_L
+  const allow = st0.how !== 'death' || a.partsId === NET.myId || ropePerf.activeSolves < ROPE_DEATH_PERF.activeCap
+  const st = ropeFlightStep(key, T / 1000, allow)
+  if (!st) return false
+  if (st.how !== 'death' && st.rest && st.age > (st.how === 'drop' ? ROPE_FLIGHT.settleT : ROPE_FLIGHT.T) + 3.4) {
+    ropeFlights.delete(key)
+    return false
+  }
+  const w = ropeCharHandback(a, st, key)
+  if (w <= 0) return false
+  const gL = ropeV[16], gR = ropeV[17]
+  ropeFlightGrips(st, gL, gR)
+  ropePose(a, a.rig, st, gL, gR, w)
+  a.ropeOn = true
+  return true
+}
+function ropeStreetRec(agId) {
+  const own = slState?.byId.get(agId)
+  if (!own) return null
+  for (let i = own.length - 1; i >= 0; i--) if (own[i].kind === 9) return own[i]
+  return null
+}
+function ropeSpawnAir(flyKey, x, y, z, yaw, vx, vy, vz, how, byId, tSec, gy) {
+  if (ropeFlights.has(flyKey)) return ropeFlights.get(flyKey)
+  const L = ROPE_DEFAULT_L, dt = 1 / 60
+  const px = new Float64Array(11), py = new Float64Array(11), pz = new Float64Array(11)
+  const ox = new Float64Array(11), oy = new Float64Array(11), oz = new Float64Array(11)
+  const fx = Math.sin(yaw), fz = Math.cos(yaw), rx = Math.cos(yaw), rz = -Math.sin(yaw)
+  const ground = Number.isFinite(gy) ? gy : 0
+  const pelY = Math.max(ground + L.calf + L.thigh, Number.isFinite(y) ? y : ground + 0.95)
+  px[2] = x; py[2] = pelY; pz[2] = z
+  px[3] = x; py[3] = pelY + L.spine; pz[3] = z
+  px[4] = x; py[4] = pelY + L.spine + L.chest; pz[4] = z
+  px[5] = x; py[5] = pelY + L.spine + L.chest + L.head; pz[5] = z
+  px[1] = x + rx * L.hipHalf; py[1] = pelY - L.thigh; pz[1] = z + rz * L.hipHalf
+  px[0] = px[1]; py[0] = py[1] - L.calf; pz[0] = pz[1]
+  px[6] = x - rx * L.hipHalf; py[6] = pelY - L.thigh; pz[6] = z - rz * L.hipHalf
+  px[7] = px[4] - rx * L.shHalf; py[7] = py[4] - L.uarm; pz[7] = pz[4] - rz * L.shHalf
+  px[8] = px[7]; py[8] = py[7] - L.larm; pz[8] = pz[7]
+  px[9] = px[4] + rx * L.shHalf; py[9] = py[4] - L.uarm; pz[9] = pz[4] + rz * L.shHalf
+  px[10] = px[9]; py[10] = py[9] - L.larm; pz[10] = pz[9]
+  for (let i = 0; i < 11; i++) {
+    ox[i] = px[i] - vx * dt; oy[i] = py[i] - vy * dt; oz[i] = pz[i] - vz * dt
+  }
+  const st = {
+    t: tSec, age: 0, lastDt: dt, subDt: dt, how, rest: false, by: byId, groundY: ground, hits: new Set(), L,
+    px, py, pz, ox, oy, oz, psi: yaw, twist: 0,
+    tx: 0, ty: 1, tz: 0, rx, ry: 0, rz, vx, vy, vz
+  }
+  ropeFlights.set(flyKey, st)
+  return st
+}
+function ropeJackEnsure(ag, rec, tMs) {
+  if (!ag || !rec || rec.kind !== 9 || rec.what || ag.kind !== SL_K.exit) return null
+  const key = 'fs' + ag.id
+  if (ropeFlights.has(key)) return ropeFlights.get(key)
+  if (rec.roped || !ropeFlightKeep(ag.id, tMs)) return null
+  rec.roped = true
+  const x = rec.x0 ?? rec.x, z = rec.z0 ?? rec.z, y = rec.y0 ?? 0.95
+  const yaw = rec.yaw0 ?? rec.yaw ?? Math.atan2(rec.vx || 0, rec.vz || 1)
+  const gy = faustGroundAt(x, z) + faustStreetY(x, z)
+  return ropeSpawnAir(key, x, y, z, yaw, rec.vx || 0, rec.vy || 0, rec.vz || 0, 'throw', 1000000 + ag.id, tMs / 1000, gy)
+}
+function ropeReleaseScan(all, T) {
+  ropePerfBegin()
+  const tSec = T / 1000, heldChar = new Set(), heldStreetBy = new Set()
+  if (all) for (let i = 0; i < all.length; i++) { const p = all[i]; if ((p.grab | 0) > 0) { heldChar.add(p.id); ropeFlights.delete('fc' + p.id) } }
+  for (const r of partsGrabbed.values()) if (r.kind === 8 && !r.what) { heldStreetBy.add(r.by); ropeFlights.delete('fs' + r.id) }
+  for (const [key, st] of [...ropeStates]) {
+    if (key.charCodeAt(0) === 99) {
+      if (!all || heldChar.has(st.victim)) continue
+      let how = 'drop', vx = 0, vy = 0, vz = 0, grab = 0, found = false
+      for (let i = 0; i < all.length; i++) if (all[i].id === st.victim) {
+        const p = all[i]; found = true; grab = p.grab | 0; vx = p.vx || 0; vy = p.vy || 0; vz = p.vz || 0; break
+      }
+      if (!found) continue
+      if (grab === -1) how = 'throw'
+      ropeDetachFlight(key, 'fc' + st.victim, how, { v: [vx, vy, vz] }, +key.slice(1), tSec)
+    } else if (key.charCodeAt(0) === 115) {
+      const by = +key.slice(1)
+      if (heldStreetBy.has(by)) continue
+      const agId = st.victim < 0 ? -1 - st.victim : st.victim
+      const rec = ropeStreetRec(agId)
+      const fly = partsFlights.find(F => (F.ag?.id ?? F.rec?.id) === agId)
+      if (!rec && !fly && tSec - (st.t || 0) < 0.12) continue
+      const vx = rec?.vx ?? fly?.rec?.vx ?? 0, vy = rec?.vy ?? fly?.rec?.vy ?? 0, vz = rec?.vz ?? fly?.rec?.vz ?? 0
+      const how = (fly && fly.how && fly.how !== 'drop') || Math.hypot(vx, vy, vz) > ROPE_FLIGHT.fling ? 'throw' : 'drop'
+      ropeDetachFlight(key, 'fs' + agId, how, { v: [vx, vy, vz] }, by, tSec)
+    }
+  }
+}
+function ropeFlightFrame(T) {
+  const tSec = T / 1000, tSl = slNow()
+  const cam = camera?.position || null
+  ropeDeathScan(T)
+  const fsKeys = []
+  for (const key of ropeFlights.keys()) if (key.startsWith('fs')) fsKeys.push(key)
+  if (cam && fsKeys.length > 1) {
+    fsKeys.sort((a, b) => {
+      const sa = ropeFlights.get(a), sb = ropeFlights.get(b)
+      const da = (sa.how === 'death' ? 1 : 0) - (sb.how === 'death' ? 1 : 0)
+      if (da) return da
+      return Math.hypot(sa.px[2] - cam.x, sa.pz[2] - cam.z) - Math.hypot(sb.px[2] - cam.x, sb.pz[2] - cam.z)
+    })
+  }
+  for (let i = 0; i < fsKeys.length; i++) {
+    const key = fsKeys[i], st = ropeFlights.get(key)
+    if (!st) continue
+    if (st.how === 'death' && cam && Math.hypot(st.px[2] - cam.x, st.pz[2] - cam.z) > ROPE_DEATH_PERF.cullDist + 8) {
+      const agId = +key.slice(2), dr = slDeathOf(agId, tSl)
+      if (dr) {
+        if (!isHost) { dr.x1 = st.px[2]; dr.z1 = st.pz[2] }
+        dr.ragDone = true
+      }
+      ropeFlights.delete(key)
+      const v = ropeStreetRigs.get(st.by)
+      if (v && v.agId === agId) { ropeStreetDispose(v); ropeStreetRigs.delete(st.by) }
+      ropePerf.culled++
+      continue
+    }
+    ropeFlightStep(key, tSec, st.how !== 'death' || ropePerf.activeSolves < ROPE_DEATH_PERF.activeCap)
+  }
+  const flyingBy = new Set()
+  for (const [key, live] of ropeFlights) {
+    if (!key.startsWith('fs')) continue
+    const agId = +key.slice(2)
+    let v = ropeStreetRigs.get(live.by)
+    const ag = partsAgent(agId)
+    if (!ag) {
+      if (live.how === 'death') { const dr = slDeathOf(agId, tSl); if (dr) dr.ragDone = true }
+      ropeFlights.delete(key)
+      if (v && v.agId === agId) { ropeStreetDispose(v); ropeStreetRigs.delete(live.by) }
+      continue
+    }
+    if (live.rest && !ropeFlightKeep(agId, tSl)) {
+      ropeFlights.delete(key)
+      continue
+    }
+    if (!v || v.agId !== agId) {
+      v = ropeStreetEnsure(live.by, ag, tSl)
+      if (!v) continue
+      live.posed = false
+    }
+    if (live.rest) {
+      const rec = ropeStreetRec(agId)
+      if (rec) { rec.x1 = live.px[2]; rec.z1 = live.pz[2]; rec.x0 = rec.x1; rec.z0 = rec.z1 }
+      if (live.how === 'death' && !live.wroteBack) {
+        if (!isHost) {
+          const dr = slDeathOf(agId, tSl)
+          if (dr) { dr.x1 = live.px[2]; dr.z1 = live.pz[2] }
+        }
+        if (live.sleep) live.wroteBack = true
+      }
+    }
+    flyingBy.add(live.by)
+    const gm = partsGoreOf(agId)
+    v.mesh.visible = true
+    if (!live.sleep || !live.posed || v.av.goreMask !== gm) {
+      live.L = ropeRestOf(v.rig)?.L || ROPE_DEFAULT_L
+      v.av.goreMask = gm
+      const gL = ropeV[16], gR = ropeV[17]
+      ropeFlightGrips(live, gL, gR)
+      ropePose(v.av, v.rig, live, gL, gR, 1)
+      live.posed = true
+    }
+    ropeStreetLive.set(agId, live)
+  }
+  for (const [by, v] of [...ropeStreetRigs]) {
+    if (flyingBy.has(by)) continue
+    let held = false
+    for (const r of partsGrabbed.values()) if (r.by === by && r.kind === 8 && !r.what) { held = true; break }
+    if (!held) { ropeStreetDispose(v); ropeStreetRigs.delete(by) }
+  }
+  ropePerf.liveClones = ropeStreetRigs.size
+  ropePerf.flights = ropeFlights.size
+}
+
 const ropeV = Array.from({ length: 18 }, () => new THREE.Vector3())
 const ropeQ = Array.from({ length: 8 }, () => new THREE.Quaternion())
 const ropeM = Array.from({ length: 4 }, () => new THREE.Matrix4())
@@ -65086,6 +65719,8 @@ function ropePose(a, R, st, grL, grR, w) {
     m.position.set((px[2] + px[3]) * 0.5, (py[2] + py[3]) * 0.5, (pz[2] + pz[3]) * 0.5)
     m.quaternion.copy(qFrame)
     if (w < 0.999) { m.position.lerpVectors(mPosWas, m.position, w); m.quaternion.slerpQuaternions(mQuatWas, m.quaternion, w) }
+    m.updateMatrixWorld(true)
+    if (R && st.how !== undefined && py[2] <= (st.groundY || 0) + 1.25) ropeBoneFloorLift(R, m)
     return
   }
 
@@ -65136,7 +65771,10 @@ function ropePose(a, R, st, grL, grR, w) {
     pTmp.add(goal).multiplyScalar(0.5)
     const fn = pole.sub(pTmp).dot(fwdP)
     if (fn < 0.16) pole.addScaledVector(fwdP, 0.16 - fn)
+    if (fwdP.y < -0.25) pole.addScaledVector(rPelv, sg * 0.24 * clamp(-fwdP.y, 0, 1))
     pole.add(pTmp)
+    const gLegPole = slDrawnGround(pole.x, pole.z)
+    if (Number.isFinite(gLegPole) && pole.y < gLegPole + 0.08) pole.y = gLegPole + 0.08
     armReach(R, 'thigh_' + s, 'calf_' + s, 'foot_' + s, goal, pole, 1)
     if (ft?.parent && cf) {
       th.updateMatrix(); th.matrixWorld.multiplyMatrices(th.parent.matrixWorld, th.matrix)
@@ -65166,7 +65804,10 @@ function ropePose(a, R, st, grL, grR, w) {
     pTmp.add(goal).multiplyScalar(0.5)
     const fn = pole.sub(pTmp).dot(fwdC)
     if (fn > -0.06) pole.addScaledVector(fwdC, -0.06 - fn)
+    if (fwdC.y > 0.25) pole.addScaledVector(rSeg, sg * 0.22 * clamp(fwdC.y, 0, 1))
     pole.addScaledVector(rSeg, sg * 0.08).add(pTmp)
+    const gArmPole = slDrawnGround(pole.x, pole.z)
+    if (Number.isFinite(gArmPole) && pole.y < gArmPole + 0.06) pole.y = gArmPole + 0.06
     armReach(R, 'upperarm_' + s, 'lowerarm_' + s, 'hand_' + s, goal, pole, 1)
     if (hd && mid && lo) {
       up.updateMatrix(); up.matrixWorld.multiplyMatrices(up.parent.matrixWorld, up.matrix)
@@ -65189,6 +65830,7 @@ function ropePose(a, R, st, grL, grR, w) {
     for (let i = 0; i < ROPE_BONES.length; i++) { const b = R.bones.get(ROPE_BONES[i]); if (b) b.quaternion.slerpQuaternions(ropeWasQ[i], b.quaternion, w) }
   }
   m.updateMatrixWorld(true)
+  if (st.how !== undefined && py[2] <= (st.groundY || 0) + 1.25) ropeBoneFloorLift(R, m)
   if (a.goreMask) goreBones(a, R)
 }
 
@@ -65283,7 +65925,14 @@ function ropeStreetEnsure(by, ag, T_sl) {
 
 function ropeStreetFrame(T) {
   ropeStreetLive.clear()
-  if (!partsGrabbed.size || !slKit) {
+  if (!slKit) {
+    if (ropeStreetRigs.size) {
+      for (const v of ropeStreetRigs.values()) ropeStreetDispose(v)
+      ropeStreetRigs.clear()
+    }
+    return
+  }
+  if (!partsGrabbed.size && !ropeFlights.size) {
     if (ropeStreetRigs.size) {
       for (const v of ropeStreetRigs.values()) ropeStreetDispose(v)
       ropeStreetRigs.clear()
@@ -65325,7 +65974,7 @@ function ropeStreetFrame(T) {
     ropePose(v.av, v.rig, st, gL, gR, k === 14 ? partsEase(age / SWEEP.from) : 1)
     ropeStreetLive.set(ag.id, st)
   }
-  for (const [by, v] of ropeStreetRigs) if (!seenBy.has(by)) {
+  for (const [by, v] of ropeStreetRigs) if (!seenBy.has(by) && !ropeFlights.has('fs' + v.agId)) {
     ropeStreetDispose(v); ropeStreetRigs.delete(by)
   }
 }
@@ -68839,6 +69488,8 @@ function slJunctionCorners(jx, jz, near) {
 let slState = null
 function slReset() {
   partsGrabbed.clear(); partsFlights.length = 0
+  ropeFlights.clear(); ropeStates.clear(); ropeDeadCache.clear()
+  if (ropeStreetRigs.size) { for (const v of ropeStreetRigs.values()) ropeStreetDispose(v); ropeStreetRigs.clear() }
   slHold.clear(); slHeldKeys.clear(); slGone.clear(); slFrozen.clear(); slUnderBots.clear(); botCorpsesClear()
   slMemSeen.clear(); slMemBloodQ.length = 0; RING.gone.clear()
   const F = faustState
@@ -70819,31 +71470,29 @@ function slRamParkedOut(x, z, boxes) {
 function slRamSolve(x0, z0, cyc, id, t, cx, cz, vx, vz, carId, lethal) {
   const sp = Math.max(1.5, Math.hypot(vx, vz)), fx = vx / sp, fz = vz / sp
   const dx = x0 - cx, dz = z0 - cz, al = dx * fx + dz * fz, ac = dx * -fz + dz * fx
-  let side = Math.abs(ac) < 0.15 ? ((id & 1) ? 1 : -1) : (ac >= 0 ? 1 : -1)
-  const hs = clamp((sp - 14) / 20, 0, 1), fl = slFling(sp) + hs * 6 + (slRnd(id, t) - 0.5) * 0.9
-  const wA = 1 - 0.65 * hs, wL = 0.6 + 0.4 * hs, k = 1 / Math.hypot(wA, wL)
-  const A = fl * wA * k, Ls = Math.max(fl * wL * k, 1.25 - Math.abs(ac)) + slRnd(t, id) * 0.35, d = Math.hypot(A, Ls) || 1
-  const latOf = (px, pz) => Math.abs((px - cx) * -fz + (pz - cz) * fx)
-  let ux = (fx * A - fz * side * Ls) / d, uz = (fz * A + fx * side * Ls) / d, [x1, z1] = slRamClamp(x0, z0, ux, uz, d)
-  if (Math.hypot(x1 - x0, z1 - z0) < Math.min(1.4, d * 0.35) || latOf(x1, z1) < 1.1) {
-    const ux2 = (fx * A + fz * side * Ls) / d, uz2 = (fz * A - fx * side * Ls) / d, alt = slRamClamp(x0, z0, ux2, uz2, d)
-    if (latOf(alt[0], alt[1]) > latOf(x1, z1) + 0.15) { side = -side; ux = ux2; uz = uz2; x1 = alt[0]; z1 = alt[1] }
-  }
-  if (Math.hypot(x1 - x0, z1 - z0) < d * 0.75) {
-    const rem = Math.max(0, A - ((x1 - x0) * fx + (z1 - z0) * fz), 5.2 - ((x1 - cx) * fx + (z1 - cz) * fz))
-    if (rem > 0.25) [x1, z1] = slRamClamp(x1, z1, fx, fz, rem)
-  }
+  const side = Math.abs(ac) < 0.15 ? ((id & 1) ? 1 : -1) : (ac >= 0 ? 1 : -1)
+  const hit = slCarHit(sp, cyc ? 90 : 78)
+  const dir = slCarDir(fx, fz, al, ac, side, 2.4, 0.95)
+  const launchV = hit.v * (1 - 0.15 * dir.sideMix), d = hit.dist * (1 - 0.15 * dir.sideMix)
+  const ux = dir.ux, uz = dir.uz
+  let [x1, z1] = slRamClamp(x0, z0, ux, uz, d)
   ;[x1, z1] = slRamParkedOut(x1, z1)
-  if (lethal) return [SL_REC.death, id, t, slR2(x0), slR2(z0), slR2(x1), slR2(z1), 2, -1, carId, slR2(al), slR2(ac)]
+  const meta = [sp, launchV, hit.up, ux, uz, dir.sideMix]
+  if (lethal) {
+    const out = [SL_REC.death, id, t, slR2(x0), slR2(z0), slR2(x1), slR2(z1), 2, -1, carId, slR2(al), slR2(ac)]
+    out._car = meta
+    return out
+  }
   const fx2 = ux + (slRnd(id, t) - 0.5) * 0.8, fz2 = uz + (slRnd(t, id) - 0.5) * 0.8, fn = Math.hypot(fx2, fz2) || 1
   const [x2, z2] = slRamClamp(x1, z1, fx2 / fn, fz2 / fn, 20)
   const out = [SL_REC.knock, id, t, slR2(x0), slR2(z0), slR2(x1), slR2(z1), slR2(x2), slR2(z2)]
   if (cyc) { const [bx, bz] = slRamClamp(x0, z0, ux, uz, d * 0.6); out.push(slR2(bx), slR2(bz), slR2(Math.atan2(ux, uz) + (slRnd(id) - 0.5))) }
+  out._car = meta
   return out
 }
 function slRamUnpack(a, local) {
   const carId = a[1], t = Math.round(a[2]), cx = a[3], cz = a[4], vx = a[5], vz = a[6]
-  let lastDead = null
+  let lastDead = null, hitAny = false
   slFromRam = true
   try {
     for (let i = 7; i + 1 < a.length; i += 2) {
@@ -70853,6 +71502,7 @@ function slRamUnpack(a, local) {
       const ca = slRamSolve(x0, z0, cyc, id, t, cx, cz, vx, vz, carId, lethal)
       const rc = slAddRec(ca, true)
       if (!rc) continue
+      hitAny = true
       if (lethal && slRamHuman) rc.human = true
       if (lethal) {
         const bit = goreRamBit(id, t, Math.hypot(rc.x1 - rc.x, rc.z1 - rc.z))
@@ -70864,6 +71514,10 @@ function slRamUnpack(a, local) {
       }
     }
   } finally { slFromRam = false }
+  if (hitAny && !(renderHeadless || NET.serving) && !slMemLoading && !slMemOld({ t })) {
+    const sp = Math.hypot(vx, vz), gy = faustGroundAt(cx, cz) + faustStreetY(cx, cz)
+    comicThump(avatars.get(NET.myId), cx, (Number.isFinite(gy) ? gy : 0) + 1, cz, vx, 0.12, vz, clamp(sp / 16, 0.42, 1))
+  }
   if (!local && lastDead) slMemDirty(lastDead)
 }
 function slAddRec(a, local) {
@@ -71206,8 +71860,24 @@ function slPose(ag, t, o) {
     const P = ck.pose(carrierStateT(ck, t)), w = carrierWorld(P, o.x, ag.ly + o.y, o.z)
     o.x = w[0]; o.y = w[1]; o.z = w[2]; o.yaw = slWrap(P.yaw + o.yaw); o.cv = carrierPointV(P, w[0], w[2])
   }
-  if (!ck && !ag.elev && !o.hidden) o.y += faustGroundAt(o.x, o.z)
-  if (r0 && r0.kind === 11 && o.dead && !slFreezing && !r0.fzTry && t - r0.t > 6000 && ag.y === undefined) slFreeze(ag, r0, t, o)
+  if (!ck && !ag.elev && !o.hidden) {
+    o.y += faustGroundAt(o.x, o.z)
+    if ((o.down || o.dead) && agY === undefined && !ag.inBox && !r0?.wl) {
+      const w0 = GAME.faustland.water?.at?.(o.x, o.z)
+      if (!(w0 && w0.y - w0.floor >= SWIM.deep)) {
+        const gy = slDrawnGround(o.x, o.z)
+        if (Number.isFinite(gy) && o.y < gy) o.y = gy
+      }
+    }
+  }
+  if (r0 && r0.kind === 11) ropeDeathEnsure(ag, r0, t, o)
+  const rfly = ropeFlights.get('fs' + ag.id)
+  if (!rfly && r0 && r0.kind === 11 && o.dead && !slFreezing && !r0.fzTry && t - r0.t > 6000 && ag.y === undefined) slFreeze(ag, r0, t, o)
+  if (rfly) {
+    o.ragdoll = true; o.hidden = false
+    o.x = rfly.px[2]; o.y = Math.max(0, rfly.py[2] - 0.9); o.z = rfly.pz[2]
+    o.yaw = Math.atan2(rfly.px[5] - rfly.px[2], rfly.pz[5] - rfly.pz[2]); o.pitch = rfly.twist || 0
+  }
   return o
 }
 function slFreeze(ag, r, t, o) {
@@ -71274,10 +71944,13 @@ function slClip(ag, o, t) {
 const SL_PUSH = 0.25
 const slPushOff = (tr, v0, v) => tr < SL_PUSH ? v0 * tr + (v - v0) * tr * tr / (2 * SL_PUSH) : v * tr - (v - v0) * SL_PUSH / 2
 const slPushV = (tr, v0, v) => tr < SL_PUSH ? v0 + (v - v0) * tr / SL_PUSH : v
-function slTumble(d, fast) {
-  const w = (Math.sqrt(0.0625 + 0.4 * d) - 0.25) / 0.2, vl = (fast ? 1.55 : 0.75) * w / 0.45, vt = vl / 2, ag = (fast ? 2.6 : 1.25) * vt + (fast ? 3.0 : 1.5)
+function slTumble(d, fast, r) {
+  const car = r?.a?._car
+  const vl = car ? clamp(car[1], 1.5, Math.min(36, car[0] * 1.2)) : (fast ? clamp(2.0 + d * 0.95, 2.5, 30) : clamp(1.4 + d * 0.75, 1.5, 18))
+  const vt = vl * 0.5, ag = (fast ? 2.6 : 1.35) * vt + (fast ? 3.0 : 1.6)
   const s = Math.min(d * 0.45, vt * vt / (2 * ag)), ts = vt / ag, da = d - s, ta = Math.max(0.05, 2 * da / (vl + vt))
-  return { d, vl, vt, ag, aa: (vl - vt) / ta, s, ts, da, ta, T: ta + ts, h: clamp(0.08 + 0.16 * d, 0.1, fast ? 2.4 : 1.2) }
+  const h = car ? clamp(car[2] * car[2] / 44, 0.1, 3.0) : clamp(fast ? 0.28 + 0.13 * d : 0.08 + 0.12 * d, 0.1, fast ? 2.6 : 1.3)
+  return { d, vl, vt, ag, aa: (vl - vt) / ta, s, ts, da, ta, T: ta + ts, h }
 }
 const slTumbleAt = (tb, tau) => tau < tb.ta ? tb.vl * tau - tb.aa * tau * tau / 2 : Math.min(tb.d, tb.da + tb.vt * (tau - tb.ta) - tb.ag * (tau - tb.ta) ** 2 / 2)
 const slStagA = { x: 0, z: 0, yaw: 0, mode: 0, v: 0, s: 0, i: 0, u: 0 }, slStagB = { x: 0, z: 0, yaw: 0, mode: 0, v: 0, s: 0, i: 0, u: 0 }
@@ -71363,7 +72036,7 @@ function slDeadInWater(ag, r, t, o) {
   if (r.noWater || (ag.y || 0) > 3 || ag.carrier) return false
   const Wt = GAME.faustland.water, W = Wt?.at?.(r.x1, r.z1)
   if (!W || W.y - W.floor < SWIM.deep) return false
-  const q = (t - r.t) / 1000, kd = Math.hypot(r.x1 - r.x, r.z1 - r.z), fastCar = (r.cause & 31) === 2 && kd > 4, tb = kd >= 0.05 ? (r.tb ||= slTumble(kd, fastCar)) : null, k0 = tb ? tb.T : 0
+  const q = (t - r.t) / 1000, kd = Math.hypot(r.x1 - r.x, r.z1 - r.z), fastCar = (r.cause & 31) === 2 && kd > 4, tb = kd >= 0.05 ? (r.tb ||= slTumble(kd, fastCar, r)) : null, k0 = tb ? tb.T : 0
   const H = slFemBody(ag.body) ? 1.66 : 1.78, dog = ag.kind === SL_K.stray, sw = W.y - (dog ? 0.3 : 0.15), tf = Math.sqrt(2 * Math.max(0, 0.15 - W.y) / -GRAV)
   const yaw = kd >= 0.05 ? Math.atan2(r.x - r.x1, r.z - r.z1) : 0
   let cx = r.x1, cz = r.z1, y = 0, pitch = 0
@@ -71398,7 +72071,7 @@ function slDetached(ag, r, t, o) {
         slDeadFade(tau, o); return } }
     if (r.kind === 11 && r.cause & 32) { const kr = r.kr !== undefined ? r.kr : (r.kr = (slState.byId.get(ag.id) || []).filter(q => q.kind === 1 && q.t <= r.t).at(-1) || null)
       if (kr) { r.as ||= { kind: 11, t: kr.t, x: kr.x, z: kr.z, x1: kr.x1, z1: kr.z1, bike: kr.bike, cause: 1, tb: kr.tb }; slDetached(ag, r.as, t, o); o.scale = 1; o.hidden = false; slDeadFade(tau, o); return } }
-    const kd = r.kind === 1 || r.kind === 11 ? Math.hypot(r.x1 - r.x, r.z1 - r.z) : 0, fastCar = r.kind === 11 && (r.cause & 31) === 2 && kd > 4, tb = kd >= 0.05 ? (r.tb ||= slTumble(kd, fastCar)) : null
+    const kd = r.kind === 1 || r.kind === 11 ? Math.hypot(r.x1 - r.x, r.z1 - r.z) : 0, fastCar = r.kind === 11 && (r.cause & 31) === 2 && kd > 4, tb = kd >= 0.05 ? (r.tb ||= slTumble(kd, fastCar, r)) : null
     const wl = r.kind === 1 && (r.wl === undefined ? (r.wl = slWaterLanding(r)) : r.wl)
     const k0 = r.kind === 1 || r.kind === 11 ? (r.kind === 11 && r.cause & 32 ? 0 : tb ? tb.T : S.knockS) : 0, k1 = r.kind === 11 ? Infinity : k0 + (r.kind === 1 ? ag.lie ?? S.lieS : 0), k2 = k1 + (r.kind === 1 ? S.getupS : 0), kw = wl ? k0 + wl.T : 0
     const X1 = wl ? wl.xa : r.x1, Z1 = wl ? wl.za : r.z1, X2 = wl ? wl.x2 : r.x2, Z2 = wl ? wl.z2 : r.z2, K2 = wl ? kw : k2
@@ -71591,6 +72264,261 @@ function slRunTo(x, z, dx, dz, d) {
 }
 const slR2 = v => Math.round(v * 100) / 100
 const slFling = v => clamp(0.25 * v * 0.45 + 0.1 * (v * 0.45) ** 2, 0.3, 12)
+function slDrawnGround(x, z) {
+  const a = faustGroundAt(x, z)
+  const b = faustStreetY(x, z)
+  const c = faustGroundY(x, z)
+  const city = Number.isFinite(b) && Number.isFinite(c) ? Math.max(b, c) : (Number.isFinite(b) ? b : Number.isFinite(c) ? c : 0)
+  return (Number.isFinite(a) ? a : 0) + city
+}
+function slCharMass(c) {
+  const R = rowOf(c)
+  const r = c?.r || R?.r || 0.38, h = c?.h || R?.h || 0.52
+  const g = R?.rig?.girth || (R?.shape?.torso ? Math.sqrt(R.shape.torso[0] * R.shape.torso[2]) : 1)
+  return clamp(78 * (r / 0.38) * (r / 0.38) * ((h + r) / 0.9) * g, 42, 190)
+}
+function slCarHit(sp, mass, carMass) {
+  const m = clamp(mass || 78, 25, 220), mc = Math.max(400, (carMass || 12) * 100)
+  const scale = clamp(0.84 * (mc / (mc + m)) * Math.pow(78 / m, 0.14), 0.58, 1.08)
+  const v = Math.min(42, Math.max(0.85, sp * scale))
+  const up = sp < 6 ? clamp(0.42 * sp, 0.8, 2.5) : sp < 10 ? 2.5 + (sp - 6) * 1.125 : Math.min(10.5, 7.0 + (sp - 10) * 0.14)
+  const air = Math.max(0.22, 2 * up / 18.5)
+  const dist = clamp(v * (air * 0.72 + 0.25), 0.7, 30)
+  return { v, up, dist, scale }
+}
+function slCarDir(fx, fz, al, ac, side, hl = 2.4, hw = 0.95) {
+  const frontFrac = clamp((al - hl * 0.25) / Math.max(0.5, hl * 0.65), 0, 1)
+  const latFrac = clamp((Math.abs(ac) - hw * 0.65) / Math.max(0.3, hw * 0.55), 0, 1)
+  const sideMix = latFrac * (1 - frontFrac)
+  const nx = -fz * side, nz = fx * side
+  const latBase = 0.16 * clamp(Math.abs(ac) / Math.max(hw, 0.5), 0, 1)
+  let dx = fx * (1 - 0.52 * sideMix) + nx * (latBase + 0.72 * sideMix)
+  let dz = fz * (1 - 0.52 * sideMix) + nz * (latBase + 0.72 * sideMix)
+  const dn = Math.hypot(dx, dz) || 1
+  return { ux: dx / dn, uz: dz / dn, nx, nz, sideMix }
+}
+function ropeInitVel(px, py, pz, ox, oy, oz, vx, vy, vz, dt, spinY = 0) {
+  const spd = Math.hypot(vx, vz)
+  const tumble = spd > 4.0 ? Math.min(1, (spd - 4.0) / 14) : 0
+  const wx = vz * 0.12 * tumble, wz = -vx * 0.12 * tumble, wy = spinY
+  const cx = px[2], cy = py[2], cz = pz[2]
+  for (let i = 0; i < 11; i++) {
+    const rx = px[i] - cx, ry = py[i] - cy, rz = pz[i] - cz
+    const vix = vx + (wy * rz - wz * ry), viy = vy + (wz * rx - wx * rz), viz = vz + (wx * ry - wy * rx)
+    ox[i] = px[i] - vix * dt; oy[i] = py[i] - viy * dt; oz[i] = pz[i] - viz * dt
+  }
+}
+function ropeSpawnProne(flyKey, x, gy, z, yaw, vx, vy, vz, how, byId, tSec) {
+  if (ropeFlights.has(flyKey)) return ropeFlights.get(flyKey)
+  const L = ROPE_DEFAULT_L, dt = 1 / 60
+  const px = new Float64Array(11), py = new Float64Array(11), pz = new Float64Array(11)
+  const ox = new Float64Array(11), oy = new Float64Array(11), oz = new Float64Array(11)
+  const fx = Math.sin(yaw), fz = Math.cos(yaw), rx = Math.cos(yaw), rz = -Math.sin(yaw)
+  const put = (i, along, across) => {
+    const nx = x + fx * along + rx * across, nz = z + fz * along + rz * across
+    const g = slDrawnGround(nx, nz)
+    px[i] = nx; pz[i] = nz; py[i] = (Number.isFinite(g) ? g : gy) + ROPE_RAD[i]
+  }
+  put(2, 0, 0)
+  put(3, L.spine, 0)
+  put(4, L.spine + L.chest, 0)
+  put(5, L.spine + L.chest + L.head, 0)
+  put(1, -L.thigh, L.hipHalf)
+  put(6, -L.thigh, -L.hipHalf)
+  put(0, -(L.thigh + L.calf), 0)
+  put(7, L.spine + L.chest - L.uarm * 0.4, -(L.shHalf + L.uarm * 0.85))
+  put(8, L.spine + L.chest - (L.uarm + L.larm) * 0.55, -(L.shHalf + L.uarm * 0.85 + L.larm * 0.65))
+  put(9, L.spine + L.chest - L.uarm * 0.4, L.shHalf + L.uarm * 0.85)
+  put(10, L.spine + L.chest - (L.uarm + L.larm) * 0.55, L.shHalf + L.uarm * 0.85 + L.larm * 0.65)
+  for (let i = 0; i < 11; i++) {
+    ox[i] = px[i] - vx * dt; oy[i] = py[i] - vy * dt; oz[i] = pz[i] - vz * dt
+  }
+  const st = {
+    t: tSec, age: 0, lastDt: dt, subDt: dt, how, rest: false, sleep: false, posed: false, by: byId, groundY: gy, hits: new Set(), L,
+    px, py, pz, ox, oy, oz, psi: yaw, twist: 0,
+    tx: fx, ty: 0, tz: fz, rx, ry: 0, rz, vx, vy, vz
+  }
+  ropeFloorUpdate(st)
+  ropeFlights.set(flyKey, st)
+  return st
+}
+function ropeSpawnStand(flyKey, x, baseY, z, yaw, vx, vy, vz, how, byId, tSec, spinY = 0) {
+  if (ropeFlights.has(flyKey)) return ropeFlights.get(flyKey)
+  const L = ROPE_DEFAULT_L, dt = 1 / 60
+  const px = new Float64Array(11), py = new Float64Array(11), pz = new Float64Array(11)
+  const ox = new Float64Array(11), oy = new Float64Array(11), oz = new Float64Array(11)
+  const rx = Math.cos(yaw), rz = -Math.sin(yaw)
+  const gy = slDrawnGround(x, z), g0 = Number.isFinite(gy) ? gy : 0
+  const footY = Math.max(g0, Number.isFinite(baseY) ? baseY : g0)
+  const pelY = footY + L.calf + L.thigh
+  px[2] = x; py[2] = pelY; pz[2] = z
+  px[3] = x; py[3] = pelY + L.spine; pz[3] = z
+  px[4] = x; py[4] = pelY + L.spine + L.chest; pz[4] = z
+  px[5] = x; py[5] = pelY + L.spine + L.chest + L.head; pz[5] = z
+  px[1] = x + rx * L.hipHalf; py[1] = footY + L.calf; pz[1] = z + rz * L.hipHalf
+  px[0] = px[1]; py[0] = footY + ROPE_RAD[0]; pz[0] = pz[1]
+  px[6] = x - rx * L.hipHalf; py[6] = footY + L.calf; pz[6] = z - rz * L.hipHalf
+  px[7] = px[4] - rx * L.shHalf; py[7] = py[4] - L.uarm; pz[7] = pz[4] - rz * L.shHalf
+  px[8] = px[7]; py[8] = py[7] - L.larm; pz[8] = pz[7]
+  px[9] = px[4] + rx * L.shHalf; py[9] = py[4] - L.uarm; pz[9] = pz[4] + rz * L.shHalf
+  px[10] = px[9]; py[10] = py[9] - L.larm; pz[10] = pz[9]
+  ropeInitVel(px, py, pz, ox, oy, oz, vx, vy, vz, dt, spinY)
+  const st = {
+    t: tSec, age: 0, lastDt: dt, subDt: dt, how, rest: false, sleep: false, posed: false, by: byId, groundY: g0, hits: new Set(), L,
+    px, py, pz, ox, oy, oz, psi: yaw, twist: 0,
+    tx: 0, ty: 1, tz: 0, rx, ry: 0, rz, vx, vy, vz
+  }
+  ropeFloorUpdate(st)
+  ropeFlights.set(flyKey, st)
+  return st
+}
+function ropeSpawnFromRig(flyKey, a, x, y, z, yaw, vx, vy, vz, how, byId, tSec) {
+  if (ropeFlights.has(flyKey)) return ropeFlights.get(flyKey)
+  const gy = slDrawnGround(x, z), g0 = Number.isFinite(gy) ? gy : 0
+  const R = a?.rig, rest = R ? ropeRestOf(R) : null, L = rest ? rest.L : ROPE_DEFAULT_L, dt = 1 / 60
+  if (R && R.lod < 2 && R.bones?.get?.('pelvis') && a.mesh?.updateMatrixWorld) {
+    a.mesh.updateMatrixWorld(true)
+    const bp = (nm, out) => { const b = R.bones.get(nm); if (!b) return false; b.getWorldPosition(out); return Number.isFinite(out.x + out.y + out.z) }
+    const v0 = ropeV[0], v1 = ropeV[1], v2 = ropeV[2]
+    if (bp('pelvis', v0) && Math.hypot(v0.x - x, v0.z - z) < 3.5 && Math.abs(v0.y - (Number.isFinite(y) ? y : g0 + 0.9)) < 3.5) {
+      const px = new Float64Array(11), py = new Float64Array(11), pz = new Float64Array(11)
+      const ox = new Float64Array(11), oy = new Float64Array(11), oz = new Float64Array(11)
+      const setV = (i, v) => { px[i] = v.x; py[i] = v.y; pz[i] = v.z }
+      setV(2, v0)
+      if (bp('spine_02', v1)) setV(3, v1); else { px[3] = px[2]; py[3] = py[2] + L.spine; pz[3] = pz[2] }
+      if (bp('neck_01', v1)) setV(4, v1); else { px[4] = px[3]; py[4] = py[3] + L.chest; pz[4] = pz[3] }
+      if (bp('Head', v1)) {
+        const dx = v1.x - px[4], dy = v1.y - py[4], dz = v1.z - pz[4], dn = Math.hypot(dx, dy, dz) || 1
+        const ext = 0.13 * (Math.abs(R.inst?.scale?.y) || 1)
+        px[5] = v1.x + dx / dn * ext; py[5] = v1.y + dy / dn * ext; pz[5] = v1.z + dz / dn * ext
+      } else { px[5] = px[4]; py[5] = py[4] + L.head; pz[5] = pz[4] }
+      if (bp('calf_r', v1)) setV(1, v1); else { px[1] = px[2]; py[1] = py[2] - L.thigh; pz[1] = pz[2] }
+      if (bp('calf_l', v1)) setV(6, v1); else { px[6] = px[2]; py[6] = py[2] - L.thigh; pz[6] = pz[2] }
+      if (bp('foot_r', v1) && bp('foot_l', v2)) { px[0] = (v1.x + v2.x) * 0.5; py[0] = (v1.y + v2.y) * 0.5; pz[0] = (v1.z + v2.z) * 0.5 }
+      else if (bp('foot_r', v1)) setV(0, v1); else { px[0] = px[1]; py[0] = py[1] - L.calf; pz[0] = pz[1] }
+      if (bp('lowerarm_l', v1)) setV(7, v1); else { px[7] = px[4] - Math.cos(yaw) * L.shHalf; py[7] = py[4] - L.uarm; pz[7] = pz[4] + Math.sin(yaw) * L.shHalf }
+      if (bp('hand_l', v1)) setV(8, v1); else { px[8] = px[7]; py[8] = py[7] - L.larm; pz[8] = pz[7] }
+      if (bp('lowerarm_r', v1)) setV(9, v1); else { px[9] = px[4] + Math.cos(yaw) * L.shHalf; py[9] = py[4] - L.uarm; pz[9] = pz[4] - Math.sin(yaw) * L.shHalf }
+      if (bp('hand_r', v1)) setV(10, v1); else { px[10] = px[9]; py[10] = py[9] - L.larm; pz[10] = pz[9] }
+      const tx0 = px[3] - px[2], ty0 = py[3] - py[2], tz0 = pz[3] - pz[2], tn = Math.hypot(tx0, ty0, tz0) || 1
+      const tx = tx0 / tn, ty = ty0 / tn, tz = tz0 / tn
+      let rx = Math.cos(yaw), ry = 0, rz = -Math.sin(yaw)
+      if (bp('upperarm_r', v1) && bp('upperarm_l', v2)) { rx = v1.x - v2.x; ry = v1.y - v2.y; rz = v1.z - v2.z }
+      const dot = rx * tx + ry * ty + rz * tz
+      rx -= tx * dot; ry -= ty * dot; rz -= tz * dot
+      const rn = Math.hypot(rx, ry, rz)
+      if (rn > 1e-4) { rx /= rn; ry /= rn; rz /= rn } else { rx = Math.cos(yaw); ry = 0; rz = -Math.sin(yaw) }
+      ropeInitVel(px, py, pz, ox, oy, oz, vx, vy, vz, dt, 0)
+      const st = {
+        t: tSec, age: 0, lastDt: dt, subDt: dt, how, rest: false, sleep: false, posed: false, by: byId, groundY: g0, hits: new Set(), L,
+        px, py, pz, ox, oy, oz, psi: yaw, twist: 0,
+        tx, ty, tz, rx, ry, rz, vx, vy, vz
+      }
+      ropeFloorUpdate(st)
+      ropeFlights.set(flyKey, st)
+      return st
+    }
+  }
+  if (a?.kdT > 0 || a?.partsWho?.kdT > 0) return ropeSpawnProne(flyKey, x, g0, z, yaw, vx, vy, vz, how, byId, tSec)
+  const capH = (a?.spec?.h || 0.5) + (a?.spec?.r || 0.4)
+  const footY = Number.isFinite(y) ? Math.max(g0, y - capH) : g0
+  return ropeSpawnStand(flyKey, x, footY, z, yaw, vx, vy, vz, how, byId, tSec, 0)
+}
+function ropeDeathEvictFar(newDist) {
+  const cam = camera?.position || null
+  let bestKey = null, bestSt = null, bestD = newDist
+  for (const [k, st] of ropeFlights) {
+    if (!k.startsWith('fs') || st.how !== 'death' || !st.sleep) continue
+    const d = cam ? Math.hypot(st.px[2] - cam.x, st.pz[2] - cam.z) : 0
+    if (d > bestD) { bestD = d; bestKey = k; bestSt = st }
+  }
+  if (!bestKey) return false
+  const agId = +bestKey.slice(2), rec = slDeathOf(agId, slNow())
+  if (rec) {
+    if (!isHost) { rec.x1 = bestSt.px[2]; rec.z1 = bestSt.pz[2] }
+    rec.ragDone = true
+  }
+  ropeFlights.delete(bestKey)
+  const v = ropeStreetRigs.get(bestSt.by)
+  if (v && v.agId === agId) { ropeStreetDispose(v); ropeStreetRigs.delete(bestSt.by) }
+  ropePerf.culled++
+  return true
+}
+function ropeDeathEnsure(ag, r, tMs, pose) {
+  if (renderHeadless || NET.serving) return null
+  if (!ag || !r || r.kind !== 11 || r.ragSkip || r.ragDone || partsGrabbed.has(ag.id) || ag.kind === SL_K.stray || ag.kind === SL_K.pram || ag.carrier || ag.elev) return null
+  const key = 'fs' + ag.id
+  if (ropeFlights.has(key)) return ropeFlights.get(key)
+  if (tMs - r.t > ROPE_DEATH_PERF.maxSpawnAgeMs || slMemLoading || slMemOld(r)) { r.ragSkip = true; return null }
+  if (ag.kind === SL_K.exit && ropeStreetRec(ag.id)) return null
+  if (!r.noWater && !(ag.y > 3)) {
+    const w0 = GAME.faustland?.water?.at?.(r.x1 ?? r.x, r.z1 ?? r.z)
+    if (w0 && w0.y - w0.floor >= SWIM.deep) return null
+  }
+  const cam = camera?.position || null
+  const dist = cam ? Math.min(Math.hypot(r.x - cam.x, r.z - cam.z), Math.hypot((r.x1 ?? r.x) - cam.x, (r.z1 ?? r.z) - cam.z)) : 0
+  if (cam && dist > ROPE_DEATH_PERF.cullDist) return null
+  let streetClones = 0, activeDeaths = 0
+  for (const [k, st] of ropeFlights) {
+    if (st.how !== 'death') continue
+    if (!st.sleep) activeDeaths++
+    if (k.startsWith('fs')) streetClones++
+  }
+  if (streetClones >= ROPE_DEATH_PERF.cloneCap && !ropeDeathEvictFar(dist)) { r.ragSkip = true; return null }
+  if (activeDeaths >= ROPE_DEATH_PERF.activeCap) { r.ragSkip = true; return null }
+  const gy = slDrawnGround(r.x, r.z), g0 = Number.isFinite(gy) ? gy : 0
+  const baseY = Math.max(g0, Number.isFinite(pose?.y) ? pose.y : (Number.isFinite(ag.y) ? ag.y : g0))
+  const kd = Math.hypot((r.x1 ?? r.x) - r.x, (r.z1 ?? r.z) - r.z)
+  if (r.cause & 32) {
+    const yaw = Number.isFinite(pose?.yaw) ? pose.yaw : (kd > 0.05 ? Math.atan2(r.x - (r.x1 ?? r.x), r.z - (r.z1 ?? r.z)) : 0)
+    return ropeSpawnProne(key, r.x, baseY, r.z, yaw, 0, 0, 0, 'death', 1000000 + ag.id, tMs / 1000)
+  }
+  const car = (r.cause & 31) === 2, carMeta = r.a?._car
+  let ux = kd > 0.05 ? ((r.x1 ?? r.x) - r.x) / kd : 0, uz = kd > 0.05 ? ((r.z1 ?? r.z) - r.z) / kd : 0
+  let spd, up, spinY = 0
+  if (car) {
+    if (carMeta) {
+      spd = clamp(carMeta[1], carMeta[0] * 0.5, carMeta[0] * 1.2)
+      up = carMeta[2]
+      ux = carMeta[3]; uz = carMeta[4]
+      spinY = (carMeta[5] > 0.2 ? 1.8 : 0.6) * ((ag.id & 1) ? 1 : -1)
+    } else {
+      spd = clamp(2.0 + kd * 0.96, 2.5, 36)
+      up = kd < 2.2 ? clamp(0.95 * kd, 0.8, 2.5) : clamp(6.6 + (kd - 4) * 0.16, 6.8, 10.5)
+      spinY = 0.8 * ((ag.id & 1) ? 1 : -1)
+    }
+  } else {
+    spd = Math.min(10, 1.15 + kd * 1.05)
+    up = Math.min(2.2, 0.2 + kd * 0.14)
+  }
+  const yaw = Number.isFinite(pose?.yaw) ? pose.yaw : (Math.hypot(ux, uz) > 0.05 ? Math.atan2(ux, uz) : 0)
+  return ropeSpawnStand(key, r.x, baseY, r.z, yaw, ux * spd, up, uz * spd, 'death', 1000000 + ag.id, tMs / 1000, spinY)
+}
+function ropeDeathScan(T) {
+  if (renderHeadless || NET.serving) return
+  if (!slState?.byId) return
+  const tMs = slNow(), cam = camera?.position || null
+  for (const [id, recs] of slState.byId) {
+    if (!recs || !recs.length) continue
+    let jRec = null, dRec = null
+    for (let i = recs.length - 1; i >= 0; i--) {
+      const q = recs[i]
+      if (!jRec && q.kind === 9 && !q.what) jRec = q
+      if (!dRec && q.kind === 11) dRec = q
+      if (jRec && dRec) break
+    }
+    if (jRec && !jRec.roped && jRec.t <= tMs) {
+      const ag = partsAgent(id)
+      if (ag && ag.kind === SL_K.exit) ropeJackEnsure(ag, jRec, tMs)
+    }
+    if (!dRec || dRec.t > tMs || dRec.ragSkip || dRec.ragDone) continue
+    if (partsGrabbed.has(id) || ropeFlights.has('fs' + id)) continue
+    if (tMs - dRec.t > ROPE_DEATH_PERF.maxSpawnAgeMs || slMemLoading || slMemOld(dRec)) { dRec.ragSkip = true; continue }
+    if (cam && Math.min(Math.hypot(dRec.x - cam.x, dRec.z - cam.z), Math.hypot((dRec.x1 ?? dRec.x) - cam.x, (dRec.z1 ?? dRec.z) - cam.z)) > ROPE_DEATH_PERF.cullDist) continue
+    const ag = partsAgent(id)
+    if (ag) ropeDeathEnsure(ag, dRec, tMs)
+  }
+}
 const SL_HP = { adult: 40, kid: 25, dog: 25, heal: 60, car: 0.22 }
 const slHpOf = ag => ag.kind === SL_K.stray ? SL_HP.dog : ag.kid ? SL_HP.kid : SL_HP.adult * (0.85 + 0.275 * slRnd(ag.id, 101))
 function slDeathOf(id, t) { const own = slState?.byId.get(id); if (own) for (const r of own) if (r.kind === 11 && r.t <= t && !slGone.has(r.key)) return r; return null }
@@ -72068,7 +72996,7 @@ function slHostTick() {
       }
       if (sp < 1.5) return slDodge(ag, p, fx + -fz * side * 0.6, fz + fx * side * 0.6, T)
       if (prHit) slPramCar(ag, p, by, T, sp)
-      const hs = clamp((sp - 14) / 20, 0, 1), fl = slFling(sp) + hs * 6
+      const carHit = slCarHit(sp, ag.kind === SL_K.cyclist ? 90 : ag.kid ? 45 : 78, o.K?.mass), fl = carHit.dist
       if (fl < 0.5 && ag.kind !== SL_K.cyclist && !p.rec && !o.riders.some(r => r !== undefined)) {
         const v = o.body.getLinearVelocity(); velVec.setValue(0, v.y(), 0); o.body.setLinearVelocity(velVec); o.body.activate()
         return slKnock(ag, p, -fz * side, fx * side, sp * 0.45, null, T, fl)
@@ -72076,8 +73004,9 @@ function slHostTick() {
       const dmg = SL_HP.car * sp * sp
       if (ag.carrier || vendInTruck(ag) || ag.venue === 'prison' && (p.y || 0) >= 2.0 || slSwimAt(ag, T) || by && !by.bot && ag.undercover && !p.dead && !(dmg >= slHpOf(ag) * 1.45)) {
         const cf = rotq(o.q, [0, 0, -1]), cn = Math.hypot(cf[0], cf[2]) || 1, cx0 = cf[0] / cn, cz0 = cf[2] / cn
-        const wA = 1 - 0.65 * hs, wL = 0.6 + 0.4 * hs, k = 1 / Math.hypot(wA, wL), A = fl * wA * k, Ls = Math.max(fl * wL * k, hw + 0.15 - Math.abs(ac))
-        return slKnock(ag, p, fx * A + -fz * side * Ls, fz * A + fx * side * Ls, sp * 0.45, by, T, Math.hypot(A, Ls), undefined, undefined, dmg, -1, 2, undefined, [o.id, dx * cx0 + dz * cz0, dx * -cz0 + dz * cx0])
+        const dir = slCarDir(fx, fz, al, ac, side, hl, hw)
+        const dist = fl * (1 - 0.15 * dir.sideMix)
+        return slKnock(ag, p, dir.ux * dist, dir.uz * dist, sp * 0.45, by, T, dist, undefined, undefined, dmg, -1, 2, undefined, [o.id, dx * cx0 + dz * cz0, dx * -cz0 + dz * cx0])
       }
       if (slDeathOf(ag.id, tRound)) return
       const lethal = dmg > 0 && slHurtDmg(ag, T, dmg)
@@ -84725,7 +85654,7 @@ function teamUp(c, team) {
   else if (c.bot && c.owner === undefined && !c.bot.squad && c.bot.rare) leaveRare(c)
   else {
     for (const m of team.length ? team.filter(m => m.dead > 0 || m === c).sort((a, b) => !a.bot - !b.bot) : [c]) { m.downT = 0;
-      if (m.bot) botCorpseAdd(m);
+      botCorpseAdd(m);
       if (isHost && !m.bot) rebalance(m);
       respawn(m);
       if (hooked.spawn) hookEmit('spawn', { who: hookWho(m) }) }
@@ -90103,7 +91032,7 @@ function railStrikes(list) {
       const front = ahead > -H.front, side = lx > 1e-3 ? 1 : lx < -1e-3 ? -1 : c.id & 1 ? -1 : 1
       const w = carrierWorld(P, front ? lx : side * (W + r + H.out), ly, front ? lead + sz * (r + H.out) : lz), t = carrierTurn(P, 0, 0, sz), l = carrierTurn(P, side, 0, 0)
       c.x = w[0]; c.z = w[2]
-      if (c.dead > 0) { const [f, a, u] = H.dead; teleportBody(c.body, w[0], c.y, w[2], null, [t[0] * vs * f + l[0] * a, u, t[2] * vs * f + l[2] * a]); c.body.activate(); break }
+      if (c.dead > 0) { const [f, a, u] = H.dead, vx = t[0] * vs * f + l[0] * a, vz = t[2] * vs * f + l[2] * a; if (c.deadSettled || c.out) wakeDeadBody(c); c.vx = vx; c.vy = u; c.vz = vz; teleportBody(c.body, w[0], c.y, w[2], null, [vx, u, vz]); c.body.activate(); break }
       teleportBody(c.body, w[0], c.y, w[2], null); c.body.activate()
       const last = railHitAt.get(c.id), v = c.body.getLinearVelocity(), into = Math.max(0, vs - (v.x() * t[0] + v.z() * t[2]))
       if (!isHost || into < H.min || last !== undefined && T >= last && T - last < H.gap * 1000) break
