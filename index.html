@@ -5553,9 +5553,10 @@ function rigCapeAside(ctx) {
 }
 function rigCape(a, R, dt) {
   if (!R.cape.length || !dt || !capePoints(R)) return
+  if (R.capeGive?.[0] || R.capeGive?.[1]) capeGiveDraw(R, 0, 0)
   const n = Math.min(CAPE_SUB_MAX, Math.ceil(dt / CAPE_SUB - 1e-9)), h = Math.min(CAPE_SUB, dt / n)
   for (let i = 0; i < n; i++) rigCapeStep(a, R, dt, h, i === 0, i === n - 1)
-  capeTwistGive(a, R, dt)
+  capeArmGive(a, R, dt)
 }
 function rigCapeStep(a, R, dt, h, first, last) {
   const mvNow = Math.max(0, a.v || 0), mvWas = R.capeMv ?? mvNow
@@ -48659,6 +48660,7 @@ function capeAxis(R, k, right) {
 }
 const CAPE_SWIM_LIFT = [0.22, 0.1, 0.08], CAPE_SWIM_RIPPLE = [0.02, 0.03, 0.04], CAPE_SWIM_WIDTH = [0.5, 0.4, 0.3], CAPE_SWIM_RATE = 3.2, CAPE_SWIM_LAG = 1.1
 const CAPE_ARM_SKIN = 0.01, CAPE_GIVE_EASE = 2, CAPE_GIVE_TOP = 0.45, CAPE_GIVE_MIN = 0.05, CAPE_GIVE_NEAR = 0.002, CAPE_GIVE_CELL = 0.06, CAPE_GIVE_RIGS = 4
+const CAPE_GIVE_BULGE = 0.35, CAPE_GIVE_STEPS = 6, CAPE_GIVE_IN = 30, CAPE_GIVE_OUT = 3, CAPE_GIVE_WORTH = 0.5, CAPE_GIVE_COLLAR = 0.03, CAPE_GIVE_GRID = 0.05, CAPE_GIVE_DIM = 24, CAPE_GIVE_REACH = 0.35
 const capeStrikeDrawn = R => !!R.over && rigStrike(R.M, R.over.clip.name) && (R.over.drawnW ?? 0) > 0
 const capeArmBases = new WeakMap(), capeSv = new THREE.Vector3(), capeSt = new THREE.Vector3(), capeGiveWant = []
 let capeGiveLeft = CAPE_GIVE_RIGS, capeGiveFar = Infinity
@@ -48672,16 +48674,18 @@ function capeArmBase(mesh, M) {
   if (!g?.index || !g.attributes.skinIndex || !S) return null
   if (capeArmBases.has(g)) return capeArmBases.get(g)
   const sp = S.bones.findIndex(b => b.name === 'spine_03'), SI = g.attributes.skinIndex, SW = g.attributes.skinWeight, P = g.attributes.position, n = P.count
-  const cj = new Set(M.cape.map(c => S.bones.findIndex(b => b.name === c))), armJ = S.bones.map(b => /^(upperarm|lowerarm)_/.test(b.name))
-  const cw = new Float32Array(n), arm = []
+  const cj = new Set(M.cape.map(c => S.bones.findIndex(b => b.name === c))), armJ = S.bones.map(b => /^(upperarm|lowerarm)_/.test(b.name)), upJ = S.bones.map(b => /^upperarm_l$/.test(b.name) ? 1 : /^upperarm_r$/.test(b.name) ? 2 : 0), shJ = S.bones.map(b => /^(neck_01|Head|spine_03)$/.test(b.name) ? 3 : /^(clavicle|upperarm)_l$/.test(b.name) ? 1 : /^(clavicle|upperarm)_r$/.test(b.name) ? 2 : 0)
+  const cw = new Float32Array(n), arm = [], up = [], ex = [], sh = [[], []]
   let yTop = -Infinity, yBot = Infinity, cx = 0, cz = 0, nc = 0, bx = 0, bz = 0, nb = 0
   for (let i = 0; i < n; i++) {
     let c = 0, best = -1, bw = 0
     for (let k = 0; k < 4; k++) { const j = SI.getComponent(i, k), w = SW.getComponent(i, k); if (cj.has(j)) c += w; if (w > bw) { bw = w; best = j } }
     cw[i] = c
     if (c > 0.5) { const y = P.getY(i); yTop = Math.max(yTop, y); yBot = Math.min(yBot, y); cx += P.getX(i); cz += P.getZ(i); nc++ }
-    else if (c < 0.01 && best >= 0 && armJ[best]) { bx += P.getX(i); bz += P.getZ(i); if (nb++ % 2 === 0) arm.push(i) }
+    else if (c < 0.01 && best >= 0 && armJ[best]) { bx += P.getX(i); bz += P.getZ(i); if (nb++ % 2 === 0) { arm.push(i); up.push(upJ[best]) } else if (upJ[best]) ex.push(i, upJ[best] + 2) }
+    if (c < 0.01 && best >= 0 && shJ[best] && i % 3 === 0) for (const k of [0, 1]) if (shJ[best] & k + 1) sh[k].push(shJ[best] === 3 ? -1 - i : i)
   }
+  for (let e = 0; e < ex.length; e += 2) { arm.push(ex[e]); up.push(ex[e + 1]) }
   let base = null
   if (sp >= 0 && nc && nb) {
     const yCut = yTop - (yTop - yBot) * CAPE_GIVE_TOP, ix = g.index.array, tris = [], inT = new Uint8Array(n)
@@ -48692,8 +48696,9 @@ function capeArmBase(mesh, M) {
     const cape = []; for (let i = 0; i < n; i++) if (inT[i]) cape.push(i)
     const inf = list => { const J = new Uint16Array(list.length * 4), W = new Float64Array(list.length * 4)
       list.forEach((i, m) => { for (let k = 0; k < 4; k++) { J[m * 4 + k] = SI.getComponent(i, k); W[m * 4 + k] = SW.getComponent(i, k) } }); return [J, W] }
-    const [aJ, aW] = inf(arm), [cJ, cW] = inf(cape)
-    base = { sp, arm, cape, tris, n, aJ, aW, cJ, cW, back: new THREE.Vector3(cx / nc - bx / nb, 0, cz / nc - bz / nb).transformDirection(mesh.bindMatrix).transformDirection(S.boneInverses[sp]) }
+    const [aJ, aW] = inf(arm), [cJ, cW] = inf(cape), yC = yTop - (yTop - yBot) * CAPE_GIVE_COLLAR, col = []
+    cape.forEach((i, m) => { if (P.getY(i) > yC) col.push(m) })
+    base = { sp, arm, gs: sh.map(l => ({ list: Int32Array.from(l, i => i < 0 ? -1 - i : i), cen: Uint8Array.from(l, i => i < 0 ? 1 : 0) })), col: Int32Array.from(col), armM: Uint8Array.from(up, u => u < 3 ? 1 : 0), upL: Uint8Array.from(up, u => u === 1 || u === 3 ? 1 : 0), upR: Uint8Array.from(up, u => u === 2 || u === 4 ? 1 : 0), cape, tris, n, aJ, aW, cJ, cW, back: new THREE.Vector3(cx / nc - bx / nb, 0, cz / nc - bz / nb).transformDirection(mesh.bindMatrix).transformDirection(S.boneInverses[sp]) }
   }
   capeArmBases.set(g, base)
   return base
@@ -48702,8 +48707,22 @@ function capeArmSet(R) {
   if (R.capeArm !== undefined) return R.capeArm
   const mesh = R.lods?.[0], B = capeArmBase(mesh, R.M)
   if (!B) return R.capeArm = null
-  const n = B.n, na = B.arm.length, nbones = mesh.skeleton.bones.length
-  return R.capeArm = { ...B, mesh, sp: mesh.skeleton.bones[B.sp], W: new Float32Array(n * 3), U: new Float32Array(n), V: new Float32Array(n), D: new Float32Array(n),
+  const n = B.n, na = B.arm.length, nc = B.cape.length, nbones = mesh.skeleton.bones.length, at = R.M.capeGiveAt, mt = mesh.geometry.morphAttributes.position
+  let dB = null
+  if (at !== undefined && mt?.[at + 1]) {
+    capeL3.setFromMatrix4(mesh.bindMatrix); dB = [0, 1].map(k => { const D = new Float64Array(nc * 3); B.cape.forEach((i, m) => { capeSv.fromBufferAttribute(mt[at + k], i).applyMatrix3(capeL3); D[m * 3] = capeSv.x; D[m * 3 + 1] = capeSv.y; D[m * 3 + 2] = capeSv.z }); return D })
+  }
+  const bind = i => new THREE.Vector3().fromBufferAttribute(mesh.geometry.attributes.position, i).applyMatrix4(mesh.bindMatrix)
+  let gs = null
+  if (dB) {
+    const cb = B.cape.map(bind), y = cb.map(v => v.y), reach = (Math.max(...y) - Math.min(...y)) * CAPE_GIVE_REACH
+    gs = B.gs.map((g, k) => { const col = B.col.filter(m => dB[k][m * 3] || dB[k][m * 3 + 1] || dB[k][m * 3 + 2]), keep = []
+      g.list.forEach((i, t) => { if (!g.cen[t] || col.some(m => cb[m].distanceTo(bind(i)) < reach)) keep.push(i) })
+      const SI = mesh.geometry.attributes.skinIndex, SW = mesh.geometry.attributes.skinWeight, J = new Uint16Array(keep.length * 4), Wt = new Float64Array(keep.length * 4)
+      keep.forEach((i, m) => { for (let q = 0; q < 4; q++) { J[m * 4 + q] = SI.getComponent(i, q); Wt[m * 4 + q] = SW.getComponent(i, q) } })
+      return { list: Int32Array.from(keep), J, Wt, col, B: new Float64Array(keep.length * 3), head: new Int32Array(0), item: new Int32Array(keep.length), x0: 0, y0: 0, z0: 0, h: 1, nx: 0, ny: 0, nz: 0 } })
+  }
+  return R.capeArm = { ...B, mesh, dB, gs, cBd: new Float64Array(nc * 3), cW0: new Float64Array(nc * 3), cD: [new Float64Array(nc * 3), new Float64Array(nc * 3)], sp: mesh.skeleton.bones[B.sp], W: new Float32Array(n * 3), U: new Float32Array(n), V: new Float32Array(n), D: new Float32Array(n),
     aB: new Float64Array(na * 3), cB: new Float64Array(B.cape.length * 3), aU: new Float64Array(na), aV: new Float64Array(na), aD: new Float64Array(na), aK: new Int32Array(na),
     Mx: Array.from({ length: nbones }, () => new THREE.Matrix4()), seen: new Uint32Array(nbones), stamp: 0, G: {},
     occ: new Uint8Array(0), head: new Int32Array(0), fill: new Int32Array(0), top: new Float32Array(0), box: new Int32Array(B.tris.length / 3 * 4), list: new Int32Array(0) }
@@ -48746,7 +48765,7 @@ function capeArmFrame(A) {
   A.occ.fill(0, 0, nCell)
   for (let n = 0; n < arm.length; n++) { const k = (Math.floor(aU[n] / cell) - p0) * nv + Math.floor(aV[n] / cell) - q0; aK[n] = k; A.occ[k] = 1 }
 }
-function capeArmDepth(A, stop = Infinity) {
+function capeArmDepth(A, stop = Infinity, only = null) {
   const { W, U, V, D, tris, G, occ, box, aU, aV, aD, aK } = A, cell = CAPE_GIVE_CELL, nt = tris.length
   const { lx, lz, ux, uy, uz, bx, by, bz, p0: P0, q0: Q0, nu, nv, nCell } = G
   for (const i of A.cape) { const x = W[i * 3], y = W[i * 3 + 1], z = W[i * 3 + 2]; U[i] = x * lx + z * lz; V[i] = x * ux + y * uy + z * uz; D[i] = x * bx + y * by + z * bz }
@@ -48768,7 +48787,7 @@ function capeArmDepth(A, stop = Infinity) {
   let worst = -Infinity
   for (let n = 0; n < aK.length; n++) {
     const k = aK[n]
-    if (head[k] === head[k + 1]) continue
+    if (head[k] === head[k + 1] || only && !only[n]) continue
     const x = aU[n], y = aV[n], d = aD[n]
     if (d - top[k] <= worst) continue
     let outer = -Infinity
@@ -48783,29 +48802,102 @@ function capeArmDepth(A, stop = Infinity) {
   }
   return worst
 }
-function capeTwistGive(a, R, dt) {
-  const was = R.capeTwCut || 0, tw = Math.abs((R.capeTw || 0) * (R.capeTwW || 0) * (R.M.capeTwRoot ?? 0.22))
-  let need = 0, posed = false, hold = false
-  if (tw > CAPE_GIVE_MIN && R.lod < 2 && capeStrikeDrawn(R)) {
-    const A = capeArmSet(R)
-    if (A) {
-      const d = camera && a.mesh.parent === avatarGroup ? a.mesh.position.distanceTo(camera.position) : 0
-      capeGiveWant.push(d)
-      if (capeGiveLeft > 0 && d <= capeGiveFar) {
-        capeGiveLeft--
-        R.inst.updateMatrixWorld(true); capeArmBind(A, A.arm, A.aB); capeArmBind(A, A.cape, A.cB); capeArmSkin(A, A.arm, A.aJ, A.aW, A.aB); capeArmFrame(A)
-        const depth = (c, stop) => { posed = true; R.capeTwCut = c; capePose(R, 0); capeArmSkin(A, A.cape, A.cJ, A.cW, A.cB); return capeArmDepth(A, stop) }
-        const none = depth(0)
-        if (none > -CAPE_ARM_SKIN) {
-          const best = depth(tw), goal = best <= -CAPE_ARM_SKIN ? -CAPE_ARM_SKIN : best + CAPE_GIVE_NEAR
-          if (best < none) { let lo = 0, hi = tw; for (let q = 0; q < 5; q++) { const m = (lo + hi) / 2; if (depth(m, goal) > goal) lo = m; else hi = m } need = hi }
-        }
-      } else hold = true
+function capeArmGive(a, R, dt) {
+  const was = R.capeTwCut || 0, tw = Math.abs((R.capeTw || 0) * (R.capeTwW || 0) * (R.M.capeTwRoot ?? 0.22)), G = R.capeGive ||= [0, 0]
+  const strike = capeStrikeDrawn(R), S = R.lod < 2 && (strike || G[0] || G[1]) ? capeArmSet(R) : null
+  let need = 0, posed = false, hold = false, A = null
+  if (S) {
+    const d = camera && a.mesh.parent === avatarGroup ? a.mesh.position.distanceTo(camera.position) : 0
+    capeGiveWant.push(d)
+    if (capeGiveLeft > 0 && d <= capeGiveFar) { capeGiveLeft--; A = S } else hold = true
+  }
+  if (A) {
+    R.inst.updateMatrixWorld(true); capeArmBind(A, A.cape, A.cB)
+    if (strike) { capeArmBind(A, A.arm, A.aB); capeArmSkin(A, A.arm, A.aJ, A.aW, A.aB); capeArmFrame(A) }
+    if (strike && tw > CAPE_GIVE_MIN) {
+      const depth = (c, stop) => { posed = true; R.capeTwCut = c; capePose(R, 0); capeArmSkin(A, A.cape, A.cJ, A.cW, A.cB); return capeArmDepth(A, stop, A.armM) }
+      const none = depth(0)
+      if (none > -CAPE_ARM_SKIN) {
+        const best = depth(tw), goal = best <= -CAPE_ARM_SKIN ? -CAPE_ARM_SKIN : best + CAPE_GIVE_NEAR
+        if (best < none) { let lo = 0, hi = tw; for (let q = 0; q < 5; q++) { const m = (lo + hi) / 2; if (depth(m, goal) > goal) lo = m; else hi = m } need = hi }
+      }
     }
   }
-  const cut = hold ? was : Math.max(need, was - CAPE_GIVE_EASE * dt)
+  const cut = hold && strike && tw > CAPE_GIVE_MIN ? was : Math.max(need, was - CAPE_GIVE_EASE * dt)
   R.capeTwCut = cut > 1e-4 ? cut : 0
   if (posed || was || R.capeTwCut) capePose(R, 0)
+  const next = A?.dB ? G.map(g => Math.max(0, g - CAPE_GIVE_OUT * dt)) : [0, 0]
+  if (A?.dB && (strike || next[0] || next[1])) {
+    const { W, cape, cW0, cD, cBd, cB, dB } = A, got = [false, false], s2 = [0, 0]
+    capeArmSkin(A, cape, A.cJ, A.cW, cB)
+    for (let m = 0; m < cape.length; m++) { const i = cape[m]; cW0[m * 3] = W[i * 3]; cW0[m * 3 + 1] = W[i * 3 + 1]; cW0[m * 3 + 2] = W[i * 3 + 2] }
+    const skinD = k => { if (got[k]) return; got[k] = true; const D = dB[k], C = cD[k]
+      for (let m = 0; m < cBd.length; m++) cBd[m] = cB[m] + D[m]
+      capeArmSkin(A, cape, A.cJ, A.cW, cBd)
+      for (let m = 0; m < cape.length; m++) { const i = cape[m]; C[m * 3] = W[i * 3] - cW0[m * 3]; C[m * 3 + 1] = W[i * 3 + 1] - cW0[m * 3 + 1]; C[m * 3 + 2] = W[i * 3 + 2] - cW0[m * 3 + 2] } }
+    const put = () => { const [x, y] = s2, L = cD[0], Rr = cD[1]
+      for (let m = 0; m < cape.length; m++) { const i = cape[m]; W[i * 3] = cW0[m * 3] + x * L[m * 3] + y * Rr[m * 3]; W[i * 3 + 1] = cW0[m * 3 + 1] + x * L[m * 3 + 1] + y * Rr[m * 3 + 1]; W[i * 3 + 2] = cW0[m * 3 + 2] + x * L[m * 3 + 2] + y * Rr[m * 3 + 2] } }
+    for (const k of [0, 1]) if (next[k]) skinD(k); else cD[k].fill(0)
+    if (strike) {
+      s2[0] = next[0]; s2[1] = next[1]; put()
+      const d0 = [capeArmDepth(A, Infinity, A.upL), capeArmDepth(A, Infinity, A.upR)]
+      for (const k of [0, 1]) if (d0[k] > -CAPE_ARM_SKIN) {
+        skinD(k); s2[0] = next[0]; s2[1] = next[1]
+        const only = k ? A.upR : A.upL, depth = (v, stop) => { s2[k] = v; put(); return capeArmDepth(A, stop, only) }
+        const best = depth(1), goal = best <= -CAPE_ARM_SKIN ? -CAPE_ARM_SKIN : best + CAPE_GIVE_NEAR
+        if (d0[k] - best >= CAPE_GIVE_WORTH * (d0[k] + CAPE_ARM_SKIN)) { let lo = 0, hi = 1; for (let q = 0; q < CAPE_GIVE_STEPS; q++) { const m = (lo + hi) / 2; if (depth(m, goal) > goal) lo = m; else hi = m } next[k] = Math.min(G[k] + CAPE_GIVE_IN * dt, Math.max(hi, next[k])) }
+        s2[k] = next[k]
+      }
+    }
+    if (next[0] || next[1]) {
+      const ks = [0, 1].filter(k => next[k]), collar = (x, y, c) => { for (const k of ks) c = capeGiveCollar(A, k, x, y, c); return c }
+      for (const k of ks) if (A.gs[k].col.length) capeGiveGrid(A, k)
+      const cap = collar(0, 0, 0) + CAPE_ARM_SKIN
+      if (collar(next[0], next[1], cap) > cap) { let lo = 0, hi = 1; for (let q = 0; q < CAPE_GIVE_STEPS; q++) { const m = (lo + hi) / 2; if (collar(next[0] * m, next[1] * m, cap) > cap) hi = m; else lo = m } next[0] *= lo; next[1] *= lo }
+    }
+  }
+  const on = G[0] || G[1]
+  G[0] = next[0] > 1e-4 ? next[0] : 0; G[1] = next[1] > 1e-4 ? next[1] : 0
+  if (on || G[0] || G[1]) capeGiveDraw(R, G[0], G[1])
+}
+function capeGiveGrid(A, k) {
+  const { W } = A, S = A.gs[k], { list } = S, n = list.length
+  capeArmBind(A, list, S.B); capeArmSkin(A, list, S.J, S.Wt, S.B)
+  let x0 = Infinity, y0 = Infinity, z0 = Infinity, x1 = -Infinity, y1 = -Infinity, z1 = -Infinity
+  for (let t = 0; t < n; t++) { const i = list[t] * 3; x0 = Math.min(x0, W[i]); x1 = Math.max(x1, W[i]); y0 = Math.min(y0, W[i + 1]); y1 = Math.max(y1, W[i + 1]); z0 = Math.min(z0, W[i + 2]); z1 = Math.max(z1, W[i + 2]) }
+  const h = Math.max(CAPE_GIVE_GRID, (x1 - x0) / CAPE_GIVE_DIM, (y1 - y0) / CAPE_GIVE_DIM, (z1 - z0) / CAPE_GIVE_DIM), nx = Math.floor((x1 - x0) / h) + 1, ny = Math.floor((y1 - y0) / h) + 1, nz = Math.floor((z1 - z0) / h) + 1, cells = nx * ny * nz
+  if (S.head.length < cells + 1) S.head = new Int32Array(cells + 1)
+  const { head, item } = S, at = i => (Math.floor((W[i] - x0) / h) * ny + Math.floor((W[i + 1] - y0) / h)) * nz + Math.floor((W[i + 2] - z0) / h)
+  head.fill(0, 0, cells + 1)
+  for (let t = 0; t < n; t++) head[at(list[t] * 3) + 1]++
+  for (let q = 0; q < cells; q++) head[q + 1] += head[q]
+  for (let t = 0; t < n; t++) { const q = at(list[t] * 3); item[head[q]++] = list[t] }
+  for (let q = cells; q > 0; q--) head[q] = head[q - 1]
+  head[0] = 0
+  Object.assign(S, { x0, y0, z0, h, nx, ny, nz })
+}
+function capeGiveCollar(A, k, x, y, c) {
+  const { W, cW0, cD } = A, S = A.gs[k], { head, item, x0, y0, z0, h, nx, ny, nz } = S, L = cD[0], Rr = cD[1]
+  for (const m of S.col) {
+    const px = cW0[m * 3] + x * L[m * 3] + y * Rr[m * 3], py = cW0[m * 3 + 1] + x * L[m * 3 + 1] + y * Rr[m * 3 + 1], pz = cW0[m * 3 + 2] + x * L[m * 3 + 2] + y * Rr[m * 3 + 2]
+    const ci = Math.floor((px - x0) / h), cj = Math.floor((py - y0) / h), ck = Math.floor((pz - z0) / h), rmax = Math.max(ci, nx - 1 - ci, cj, ny - 1 - cj, ck, nz - 1 - ck)
+    let best = Infinity
+    const scan = q => { for (let t = head[q]; t < head[q + 1]; t++) { const v = item[t] * 3, d = (px - W[v]) ** 2 + (py - W[v + 1]) ** 2 + (pz - W[v + 2]) ** 2; if (d < best) best = d } }
+    for (let r = 0; r <= rmax; r++) {
+      for (let a = Math.max(0, ci - r); a <= Math.min(nx - 1, ci + r); a++) for (let b = Math.max(0, cj - r); b <= Math.min(ny - 1, cj + r); b++) {
+        const row = (a * ny + b) * nz
+        if (Math.abs(a - ci) === r || Math.abs(b - cj) === r) { for (let e = Math.max(0, ck - r); e <= Math.min(nz - 1, ck + r); e++) scan(row + e) }
+        else { if (ck - r >= 0) scan(row + ck - r); if (ck + r < nz) scan(row + ck + r) }
+      }
+      if (best <= c * c || best <= (r * h) ** 2) break
+    }
+    if (best > c * c) c = Math.sqrt(best)
+  }
+  return c
+}
+function capeGiveDraw(R, l, r) {
+  const at = R.M.capeGiveAt
+  if (at !== undefined) for (const m of R.lods) if (m?.morphTargetInfluences) { m.morphTargetInfluences[at] = l; m.morphTargetInfluences[at + 1] = r }
 }
 function capePose(R, from, to = R.cape.length - 1) {
   for (let k = from; k <= to; k++) {
@@ -48938,7 +49030,11 @@ function capeShade(root, M) {
       lc /= nc
       let hw = 0
       for (let i = 0; i < n; i++) if (w[i] > 0.5) hw = Math.max(hw, Math.abs(P.getX(i) * latX + P.getZ(i) * latZ - lc))
-      const curl = new Float32Array(n * 3), fs = new Float32Array(n * 3), fc = new Float32Array(n * 3), ws = new Float32Array(n * 3), wc = new Float32Array(n * 3)
+      const curl = new Float32Array(n * 3), fs = new Float32Array(n * 3), fc = new Float32Array(n * 3), ws = new Float32Array(n * 3), wc = new Float32Array(n * 3), gA = new Float32Array(n * 3), gB = new Float32Array(n * 3)
+      const rj = o.skeleton.bones.findIndex(b => b.name === 'upperarm_r')
+      let sr = 0
+      for (let i = 0; i < n; i++) { let bj = -1, bw = 0; for (let k = 0; k < 4; k++) if (sw.getComponent(i, k) > bw) { bw = sw.getComponent(i, k); bj = si.getComponent(i, k) } if (bj === rj) sr += P.getX(i) * latX + P.getZ(i) * latZ - lc }
+      const gR = sr > 0 ? gB : gA, gL = sr > 0 ? gA : gB
       let P0 = P
       if (!(P.array instanceof Float32Array) || P.isInterleavedBufferAttribute) {
         const f32 = new Float32Array(n * 3)
@@ -48977,6 +49073,10 @@ function capeShade(root, M) {
           const sW = Math.sin(phW), cW = Math.cos(phW), outW = ampW * Math.sin(1.7 * u), latW = ampW * (0.62 + 0.28 * u * u), yW = ampW * 0.14 * u
           ws[i * 3] = (outX * outW + latX * latW) * sW; ws[i * 3 + 1] = yW * sW; ws[i * 3 + 2] = (outZ * outW + latZ * latW) * sW
           wc[i * 3] = (outX * outW + latX * latW) * cW; wc[i * 3 + 1] = yW * cW; wc[i * 3 + 2] = (outZ * outW + latZ * latW) * cW
+          const gu = clamp((au - 0.05) / 0.40, 0, 1), gt = clamp((0.55 - t) / 0.35, 0, 1), gc = 1 - (1 - clamp(t / 0.08, 0, 1)) * (1 - clamp((au - 0.3) / 0.3, 0, 1)), gk = c * gu * gu * (3 - 2 * gu) * gt * gt * (3 - 2 * gt) * gc * hw * CAPE_GIVE_BULGE
+          const sL = sr > 0 ? -u : u, lu = clamp((sL + 0.1) / 0.3, 0, 1), lt = clamp(t / 0.08, 0, 1), lb = clamp((0.6 - t) / 0.2, 0, 1), lk = c * lu * lu * (3 - 2 * lu) * lt * lt * (3 - 2 * lt) * lb * lb * (3 - 2 * lb) * hw * CAPE_GIVE_BULGE
+          if (sr > 0 ? u >= 0 : u < 0) { gR[i * 3] = outX * gk; gR[i * 3 + 2] = outZ * gk }
+          gL[i * 3] = outX * lk; gL[i * 3 + 2] = outZ * lk
           let dx = 0, dy = 0, dz = 0
           if (t < CAPE_MANTLE[0]) {
             const ua = Math.min(1, au * hw / hwT), m = c * (1 - t / CAPE_MANTLE[0]) ** 2 * ua * ua, ms = hwT * m * Math.sign(u) * CAPE_MANTLE[3], mf = m * ua * ua * CAPE_MANTLE[2]
@@ -49024,9 +49124,9 @@ function capeShade(root, M) {
       P0.needsUpdate = true
       if (M.capeAuthored) curl.fill(0)
       const at = (g.morphAttributes.position ||= []).length
-      g.morphAttributes.position.push(new THREE.BufferAttribute(curl, 3), new THREE.BufferAttribute(fs, 3), new THREE.BufferAttribute(fc, 3), new THREE.BufferAttribute(ws, 3), new THREE.BufferAttribute(wc, 3))
+      g.morphAttributes.position.push(new THREE.BufferAttribute(curl, 3), new THREE.BufferAttribute(fs, 3), new THREE.BufferAttribute(fc, 3), new THREE.BufferAttribute(ws, 3), new THREE.BufferAttribute(wc, 3), new THREE.BufferAttribute(gL, 3), new THREE.BufferAttribute(gR, 3))
       g.morphTargetsRelative = true
-      if (M.capeMorphAt === undefined) M.capeMorphAt = at
+      if (M.capeMorphAt === undefined) { M.capeMorphAt = at; M.capeGiveAt = at + 5 }
     }
     if (g.morphAttributes.position?.length && !o.morphTargetInfluences?.length) o.updateMorphTargets()
     o.material = Array.isArray(o.material) ? o.material.map(capeShadeMaterial) : capeShadeMaterial(o.material)
@@ -67039,7 +67139,7 @@ function coatPipeStep(c, inp, dt) {
   if (c.bot || C.disguise === undefined) return
   if (c.disCool > 0) c.disCool -= dt
   if (c.chgT > 0) c.chgT -= dt
-  if (c.disguised && !seatOf(c) && !(c.dead > 0) && (inp.fire || inp.alt || inp.descend && chainSpec(c) || c.springT > SPRING_TAP || c.leap || c.chain || c.hayReady || c.parts?.act > 0))
+  if (c.disguised && !seatOf(c) && !(c.dead > 0) && (inp.fire || inp.alt || inp.descend && chainSpec(c) || c.springT > SPRING_TAP || c.leap || c.chain || c.hayReady || c.parts?.act > 0 && !(c.parts.act === 10 && c.parts.jack?.empty)))
     GAME.disguise.blow(c, 'violence')
   if (c.smk > 0) {
     if (c.dead > 0 || seatOf(c) || c.hp < c.smkHp - 0.01) { c.smk = 0; c.smkHp = 0 }
