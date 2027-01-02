@@ -84965,7 +84965,51 @@ function airCage() {
   for (const [x, y, z] of AIR.pods) for (const s of [-1, 1]) spheres.push([s * x, y, z, 1.5 * sr])
   const gr = Math.min((yt - yb) / 2, hw / 2), gy = (yt + yb) / 2
   for (let z = z0 + Math.max(gr, Rb), st = Math.max(2, (z1 - z0) / 9); z <= z1 - gr + 1e-6; z += st) for (const s of [-1, 1]) spheres.push([s * (hw - gr + 0.2), gy, z, gr])
-  return AIR_CAGE = { ribs, chords, spheres }
+  const box = [Infinity, Infinity, Infinity, -Infinity, -Infinity, -Infinity]
+  const grow = (s, len) => { for (let a = 0; a < 3; a++) { const u = s[a], v = s[a] + s[a + 3] * len; box[a] = Math.min(box[a], u, v); box[a + 3] = Math.max(box[a + 3], u, v) } }
+  for (const r of ribs) grow(r, r[6] + AIRK.pad + AIRK.reach)
+  for (const c of chords) grow(c, c[6] + AIRK.pad + AIRK.reach)
+  return AIR_CAGE = { ribs, chords, spheres, box }
+}
+const airNearSt = { cb: null, ghost: null, tr: null, v: null, q: null, lo: null, hi: null, me: 0, k: null, seen: new Set(), out: [] }
+function airNear(k, x, y, z, yaw, C) {
+  const S = airNearSt, b = C.box
+  if (!S.cb) {
+    S.ghost = new A.btGhostObject(); S.tr = new A.btTransform(); S.v = new A.btVector3(0, 0, 0); S.q = new A.btQuaternion(0, 0, 0, 1); S.lo = new A.btVector3(0, 0, 0); S.hi = new A.btVector3(0, 0, 0)
+    S.v.setValue((b[3] - b[0]) / 2 + 0.05, (b[4] - b[1]) / 2 + 0.05, (b[5] - b[2]) / 2 + 0.05); S.ghost.setCollisionShape(new A.btBoxShape(S.v)); S.me = A.getPointer(S.ghost)
+    S.cb = new A.ConcreteContactResultCallback()
+    S.cb.needsCollision = p => {
+      const q = A.wrapPointer(p, A.btBroadphaseProxy)
+      if ((q.get_m_collisionFilterGroup() & RAY_GROUP) === 0 || (q.get_m_collisionFilterMask() & RAY_CAST) === 0) return false
+      const co = q.get_m_clientObject(), ptr = typeof co === 'number' ? co : A.getPointer(co)
+      return !S.seen.has(ptr) && carrierBodies.get(ptr)?.c !== S.k
+    }
+    S.cb.addSingleResult = (cp, w0, p0, i0, w1) => {
+      const o0 = A.wrapPointer(w0, A.btCollisionObjectWrapper).getCollisionObject(), o = A.getPointer(o0) === S.me ? A.wrapPointer(w1, A.btCollisionObjectWrapper).getCollisionObject() : o0, ptr = A.getPointer(o)
+      if (S.seen.has(ptr)) return 0
+      S.seen.add(ptr)
+      A.castObject(o, A.btRigidBody).getAabb(S.lo, S.hi)
+      S.out.push(S.lo.x() - 1e-3, S.lo.y() - 1e-3, S.lo.z() - 1e-3, S.hi.x() + 1e-3, S.hi.y() + 1e-3, S.hi.z() + 1e-3)
+      return 0
+    }
+  }
+  const sa = Math.sin(yaw), ca = Math.cos(yaw), cx = (b[0] + b[3]) / 2, cy = (b[1] + b[4]) / 2, cz = (b[2] + b[5]) / 2
+  S.tr.setIdentity(); S.v.setValue(x + ca * cx + sa * cz, y + cy, z - sa * cx + ca * cz); S.tr.setOrigin(S.v); S.q.setValue(0, Math.sin(yaw / 2), 0, Math.cos(yaw / 2)); S.tr.setRotation(S.q); S.ghost.setWorldTransform(S.tr)
+  S.k = k; S.seen.clear(); S.out.length = 0
+  world.contactTest(S.ghost, S.cb)
+  return S.out
+}
+function airSegNear(B, ox, oy, oz, dx, dy, dz, len) {
+  for (let j = 0; j < B.length; j += 6) {
+    let t0 = 0, t1 = len
+    for (let a = 0; a < 3 && t0 <= t1; a++) {
+      const o = a === 0 ? ox : a === 1 ? oy : oz, d = a === 0 ? dx : a === 1 ? dy : dz, lo = B[j + a], hi = B[j + a + 3]
+      if (Math.abs(d) < 1e-12) { if (o < lo || o > hi) t0 = t1 + 1 }
+      else { let u = (lo - o) / d, v = (hi - o) / d; if (u > v) { const w = u; u = v; v = w } if (u > t0) t0 = u; if (v < t1) t1 = v }
+    }
+    if (t0 <= t1) return true
+  }
+  return false
 }
 const airHitBuf = [], airNrmBuf = [0, 1, 0]
 function airBoxDist(px, py, pz, b, out) {
@@ -85005,18 +85049,23 @@ function airContact(k, x, y, z, yaw, T = tickAt || 0, brush = null) {
     take(d, ux, uy, uz)
     if (brush && !dyn && d < AIRK.brush && Math.abs(uy) < 0.55) brush.push([d, wx, wy, wz, ux, uy, uz])
   }
-  for (let i = 0; i < C.ribs.length; i++) {
+  const B = airNear(k, x, y, z, yaw, C)
+  for (let i = 0; B.length && i < C.ribs.length; i++) {
     const r0 = C.ribs[i], r = r0[6] + pad, ox = x + ca * r0[0] + sa * r0[2], oy = y + r0[1], oz = z - sa * r0[0] + ca * r0[2]
-    const dx = ca * r0[3] + sa * r0[5], dy = r0[4], dz = -sa * r0[3] + ca * r0[5], t = airRay(k, ox, oy, oz, dx, dy, dz, r + reach, H)
+    const dx = ca * r0[3] + sa * r0[5], dy = r0[4], dz = -sa * r0[3] + ca * r0[5]
+    if (!airSegNear(B, ox, oy, oz, dx, dy, dz, r + reach)) continue
+    const t = airRay(k, ox, oy, oz, dx, dy, dz, r + reach, H)
     if (t < r + reach) {
       const hasN = H.length >= 6 && (H[3] * dx + H[4] * dy + H[5] * dz) < -0.05
       const ux = hasN ? H[3] : -dx, uy = hasN ? H[4] : -dy, uz = hasN ? H[5] : -dz
       noteHit(t - r, H.length >= 3 ? H[0] : ox + dx * t, H.length >= 3 ? H[1] : oy + dy * t, H.length >= 3 ? H[2] : oz + dz * t, ux, uy, uz, H[6])
     }
   }
-  for (let i = 0; i < C.chords.length; i++) {
+  for (let i = 0; B.length && i < C.chords.length; i++) {
     const c0 = C.chords[i], L = c0[6], span = L + pad, ox = x + ca * c0[0] + sa * c0[2], oy = y + c0[1], oz = z - sa * c0[0] + ca * c0[2]
-    const dx = ca * c0[3] + sa * c0[5], dy = c0[4], dz = -sa * c0[3] + ca * c0[5], t = airRay(k, ox, oy, oz, dx, dy, dz, span + reach, H)
+    const dx = ca * c0[3] + sa * c0[5], dy = c0[4], dz = -sa * c0[3] + ca * c0[5]
+    if (!airSegNear(B, ox, oy, oz, dx, dy, dz, span + reach)) continue
+    const t = airRay(k, ox, oy, oz, dx, dy, dz, span + reach, H)
     if (t < span + reach) {
       const hasN = H.length >= 6 && (H[3] * dx + H[4] * dy + H[5] * dz) < -0.05
       const ux = hasN ? H[3] : -dx, uy = hasN ? H[4] : -dy, uz = hasN ? H[5] : -dz
