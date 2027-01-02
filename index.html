@@ -37398,7 +37398,10 @@ function trafficLockBlocksOne(junction, key, id, o, e, next) {
   if (id === o.id) return false
   const ow = trafficState.cars.get(id)
   if (!ow || !SIM.objs.includes(ow) || !ow.traffic || ow.traffic.lock !== key && ow.traffic.lockHeld?.key !== key || trafficStalled(ow.traffic) || Math.hypot(ow.x - junction.x, ow.z - junction.z) > ROUND.lockFar) {
-    trafficLockDrop(key, id); return false
+    trafficLockDrop(key, id)
+    if (ow?.traffic?.lock === key) ow.traffic.lock = null
+    if (ow?.traffic?.lockHeld?.key === key) ow.traffic.lockHeld = null
+    return false
   }
   return !(false)
 }
@@ -37426,12 +37429,35 @@ function trafficTurn(a) {
   a.path = Array.from({ length: 13 }, (_, i) => { const t = i / 12, s = 1 - t; return { x: s ** 3 * p.x + 3 * s * s * t * c.x + 3 * s * t * t * d.x + t ** 3 * q.x,
     z: s ** 3 * p.z + 3 * s * s * t * c.z + 3 * s * t * t * d.z + t ** 3 * q.z } }); a.index = 0; a.pathStraight = trafficStraight(e, n)
 }
+function trafficBoxR(o, e, n) {
+  const J = e.to
+  let mw = Math.max(e.width || 12, n?.width || 12)
+  for (let i = 0; i < J.out.length; i++) if ((J.out[i].width || 0) > mw) mw = J.out[i].width
+  return mw / 2 + o.V.l / 2 + 1
+}
 function trafficBoxCleared(o, e, n) {
   if (!e || !n) return false
   const J = e.to
-  let mw = Math.max(e.width || 12, n.width || 12)
-  for (let i = 0; i < J.out.length; i++) if ((J.out[i].width || 0) > mw) mw = J.out[i].width
-  return (o.x - J.x) * n.dx + (o.z - J.z) * n.dz > mw / 2 + o.V.l / 2 + 1
+  return (o.x - J.x) * n.dx + (o.z - J.z) * n.dz > trafficBoxR(o, e, n)
+}
+function trafficSegDist(ax, az, bx, bz, cx, cz, dx, dz) {
+  const ux = bx - ax, uz = bz - az, vx = dx - cx, vz = dz - cz, wx = ax - cx, wz = az - cz
+  const a = ux * ux + uz * uz, c = vx * vx + vz * vz
+  if (a < 1e-9 && c < 1e-9) return Math.hypot(wx, wz)
+  const d = ux * wx + uz * wz, e = vx * wx + vz * wz
+  if (a < 1e-9) { const t = clamp(e / c, 0, 1); return Math.hypot(wx - t * vx, wz - t * vz) }
+  if (c < 1e-9) { const s = clamp(-d / a, 0, 1); return Math.hypot(wx + s * ux, wz + s * uz) }
+  const b = ux * vx + uz * vz, D = a * c - b * b
+  let sN, sD = D, tN, tD = D
+  if (D < 1e-9) { sN = 0; sD = 1; tN = e; tD = c }
+  else {
+    sN = b * e - c * d; tN = a * e - b * d
+    if (sN < 0) { sN = 0; tN = e; tD = c } else if (sN > sD) { sN = sD; tN = e + b; tD = c }
+  }
+  if (tN < 0) { tN = 0; if (-d < 0) sN = 0; else if (-d > a) sN = sD; else { sN = -d; sD = a } }
+  else if (tN > tD) { tN = tD; if (-d + b < 0) sN = 0; else if (-d + b > a) sN = sD; else { sN = -d + b; sD = a } }
+  const sc = Math.abs(sN) < 1e-9 ? 0 : sN / sD, tc = Math.abs(tN) < 1e-9 ? 0 : tN / tD
+  return Math.hypot(wx + sc * ux - tc * vx, wz + sc * uz - tc * vz)
 }
 function trafficExitBlocked(o, e) {
   const s = e.length <= 16 ? e.length * 0.5 : Math.min(e.length - 12, trafficTrim(e) + 7), q = trafficPoint(e, s), pad = e.length <= 16 ? 0.5 : 2
@@ -37444,20 +37470,22 @@ function trafficExitBlocked(o, e) {
   })
 }
 function trafficWalkersBlock(e, n) {
-  const J = e.to, list = GAME.streetLife?.obstacles?.(J.x + n.dx * 15, J.z + n.dz * 15, 18, true)
+  const J = e.to, list = GAME.streetLife?.obstacles?.(J.x + n.dx * 10, J.z + n.dz * 10, 15, true)
   if (!list?.length) return false
-  const bx = J.x + n.ox, bz = J.z + n.oz, alMax = Math.min(24, Math.max(6, n.length - 1))
+  const bx = J.x + n.ox, bz = J.z + n.oz, alMax = Math.min(17.5, Math.max(6, n.length - 1))
+  const kerb = Math.max(1.3, (n.width || 8) / 2 - Math.abs(n.ox * -n.dz + n.oz * n.dx))
   for (const p of list) {
     if (p.kind === 'cyclist' || p.dead || p.down) continue
-    const r = p.radius || 0.5, moving = Math.hypot(p.vx || 0, p.vz || 0) >= 0.25, latLim = (moving ? 2.6 : 2.0) + r
+    const r = p.radius || 0.5, moving = Math.hypot(p.vx || 0, p.vz || 0) >= 0.25
+    const latLim = Math.max(1.2, Math.min((moving ? 1.85 : 1.35) + r, kerb - 0.05))
     if (!moving) {
       const x = p.x - bx, z = p.z - bz, al = x * n.dx + z * n.dz, lat = x * -n.dz + z * n.dx
-      if (al > 3 && al < alMax && Math.abs(lat) < latLim) return true
+      if (al > 2 && al < alMax && Math.abs(lat) < latLim) return true
       continue
     }
-    for (const s of [0, 1.2, 2.5]) {
+    for (const s of [0, 1.0, 2.0]) {
       const x = p.x + (p.vx || 0) * s - bx, z = p.z + (p.vz || 0) * s - bz, al = x * n.dx + z * n.dz, lat = x * -n.dz + z * n.dx
-      if (al > 3 && al < alMax && Math.abs(lat) < latLim) return true
+      if (al > 2 && al < alMax && Math.abs(lat) < latLim) return true
     }
   }
   return false
@@ -37538,7 +37566,7 @@ const trafficStalled = a => !!a.prog && trafficClock() - a.prog.t > ROUND.lockSt
 function trafficThink(o, dt, people) {
   const a = o.traffic, e = a.edge, fw = rotq(o.q, [0, 0, -1]), yaw = Math.atan2(-fw[0], -fw[2]), speed = speedOf(o)
   if (dt > 0) a._sk = 0
-  if (a.lockHeld && (a.path || Math.hypot(o.x - a.lockHeld.x, o.z - a.lockHeld.z) > ROUND.lock)) {
+  if (a.lockHeld && (a.path || Math.hypot(o.x - a.lockHeld.x, o.z - a.lockHeld.z) > (a.lockHeld.r || ROUND.lock))) {
     trafficLockDrop(a.lockHeld.key, o.id); a.lockHeld = null
   }
   if (!a.path && !a.next && !a.goal) {
@@ -37569,11 +37597,13 @@ function trafficThink(o, dt, people) {
     target = P[j]; desired = a.urgent ? 9.5 : 4
     if (a.lock && trafficBoxCleared(o, e, n)) { trafficLockDrop(a.lock, o.id); a.lock = null }
     if ((Math.hypot(o.x - P[a.index].x, o.z - P[a.index].z) > 20 || !o.kin && trafficStalled(a)) && trafficClock() - (a.snapT ?? -1e9) > 1) {
+      const stalled = !o.kin && trafficStalled(a)
       if (a.lock) trafficLockDrop(a.lock, o.id)
       const score = q => { const m = Math.min(12, q.length / 2), p = trafficPoint(q, clamp((o.x - q.from.x) * q.dx + (o.z - q.from.z) * q.dz, m, q.length - m)); return Math.hypot(o.x - p.x, o.z - p.z) + (1 - fw[0] * q.dx - fw[2] * q.dz) * 8 }
       let best = n || e, bs = score(best)
       if (!a.route) for (const q of [e, ...e.to.out, ...e.to.out.flatMap(f => f.to.out)]) if (trafficFits(q, o.V)) { const v = score(q); if (v < bs) { bs = v; best = q } }
       a.snapT = trafficClock(); a.lock = null; a.edge = best; a.next = trafficNext(a); a.path = null; a.index = 0
+      if (stalled) { a.lockCool = a.snapT + 3; a.prog = null }
       return trafficThink(o, 0, people)
     }
     if (a.index === last && (Math.hypot(o.x - P[last].x, o.z - P[last].z) < 3 || !n || (o.x - P[last].x) * n.dx + (o.z - P[last].z) * n.dz > -1.5)) {
@@ -37587,9 +37617,10 @@ function trafficThink(o, dt, people) {
     if (left < 35 && (trafficJunction(e.to) || !a.next) && !(a.urgent && a.next && e.dx * a.next.dx + e.dz * a.next.dz > 0.9)) desired = Math.min(desired, (a.urgent ? 9.5 : 5) + Math.max(0, left - 18) * 0.4)
     const junction = e.to, key = junction.key
     const owner = trafficLockBlocker(junction, o, e, a.next), green = !trafficSignalled(junction) || trafficSignal(junction.x, junction.z, e.dx ? 'x' : 'z') === 'green'
-    const stopLine = trafficEffStop(e, o.V.l), past = !o.kin && left < stopLine + o.V.l / 2 - 2 && green && owner === undefined
-    const aheadInLane = !o.kin && !a.lock && left < stopLine + o.V.l / 2 + 4 && trafficLaneAhead(o, e, along, getNear())
+    const stopLine = trafficEffStop(e, o.V.l)
     const lockHoldOff = !o.kin && !a.lock && (!!a.rev || (a.round?.back || 0) > 0 || trafficClock() < (a.lockCool || 0))
+    const past = !o.kin && !lockHoldOff && left < stopLine + o.V.l / 2 - 2 && green && owner === undefined
+    const aheadInLane = !o.kin && !a.lock && left < stopLine + o.V.l / 2 + 4 && trafficLaneAhead(o, e, along, getNear())
     let xb = null
     const crossing = trafficJunction(junction), blockedExit = !a.urgent && !past && crossing && a.next && (o.kin ? left < stopLine + o.V.l / 2 + 3 && trafficYieldBlocked(o, e, a.next) : (xb = trafficExitBlocked(o, a.next)) || trafficYieldBlocked(o, e, a.next) || trafficWalkersBlock(e, a.next))
     const turn = a.urgent || past || !crossing || !a.next || a.lock || !green || aheadInLane || lockHoldOff || left >= stopLine + o.V.l / 2 + 3 || trafficQueueGo(o, a, junction, owner !== undefined && owner !== o.id, () => !blockedExit)
@@ -37600,11 +37631,11 @@ function trafficThink(o, dt, people) {
       if ((a.exitRev || 0) < 2 && trafficBehindClear(o, fw, people)) { a.rev = { x: o.x, z: o.z, t: 4, d: ROUND.unstick.rev }; a.exitRev = (a.exitRev || 0) + 1 }
       else a.exitNo = true
     }
-    if (blockedExit && !a.lock && !a.route && a.wait > ROUND.exit && (xb ?? trafficExitBlocked(o, a.next))) {
-      const alt = trafficOtherExit(a, n => !trafficExitBlocked(o, n))
+    if (blockedExit && !a.lock && !a.route && a.wait > ROUND.exit) {
+      const alt = trafficOtherExit(a, n => !trafficExitBlocked(o, n) && !trafficYieldBlocked(o, e, n) && !trafficWalkersBlock(e, n))
       if (alt) { a.next = alt; return trafficThink(o, 0, people) }
     }
-    if ((!a.next && !a.goal) || (!a.urgent && !past && crossing && !a.lock && (!green || owner !== undefined && owner !== o.id || blockedExit || !turn))) stop = Math.min(stop, Math.max(0, left - stopLine - o.V.l / 2))
+    if ((!a.next && !a.goal) || (!a.urgent && !past && crossing && !a.lock && (!green || owner !== undefined && owner !== o.id || blockedExit || aheadInLane || lockHoldOff || !turn))) stop = Math.min(stop, Math.max(0, left - stopLine - o.V.l / 2))
     else if (!a.urgent && crossing && a.next && !aheadInLane && !lockHoldOff && (past || left < stopLine + o.V.l / 2 + 3) && !a.lock && owner === undefined) { trafficLockTake(key, o.id); a.lock = key }
     if ((a.lock || (past || a.urgent) && crossing && a.next) && left < turnR + 1) { trafficTurnFree(o, a); trafficTurn(a); return trafficThink(o, 0, people) }
   }
@@ -37771,7 +37802,7 @@ function trafficUnstick(o, a, e, fw, speed, obst, hold, man, people, dt) {
   if ((a.tries || 0) < U.tries && (!a.revN || b >= U.drop && a.revN < 2)) {
     if (b >= U.drop) {
       if (a.path) {
-        if (a.lock) { if (a.lockHeld && a.lockHeld.key !== a.lock) trafficLockDrop(a.lockHeld.key, o.id); a.lockHeld = { key: a.lock, x: e.to.x, z: e.to.z }; a.lock = null }
+        if (a.lock) { if (a.lockHeld && a.lockHeld.key !== a.lock) trafficLockDrop(a.lockHeld.key, o.id); a.lockHeld = { key: a.lock, x: e.to.x, z: e.to.z, r: Math.min(ROUND.lock, trafficBoxR(o, e, a.next)) }; a.lock = null }
         a.edge = a.next; a.next = trafficNext(a); a.path = null; a.index = 0; a.round = null; a.blk = U.back; a.revN = 0
         return 'plan'
       }
@@ -37787,12 +37818,29 @@ function trafficUnstick(o, a, e, fw, speed, obst, hold, man, people, dt) {
 }
 function trafficYieldBlocked(o, e, next) {
   const n = e.to, crossing = e.kind !== 'avenue' || next.kind !== 'avenue' || !trafficStraight(e, next)
-  if (crossing) for (const p of GAME.streetLife?.obstacles?.(n.x, n.z, 60, true) || []) {
-    if (p.kind !== 'cyclist' || p.dead || p.down) continue
-    const vx = p.ahead ? (p.ahead[0] - p.x) / 6 : p.vx || 0, vz = p.ahead ? (p.ahead[1] - p.z) / 6 : p.vz || 0
-    const x = p.x - n.x, z = p.z - n.z, v2 = vx * vx + vz * vz
-    const t = v2 ? clamp(-(x * vx + z * vz) / v2, 0, 6) : 0
-    if (Math.hypot(x + vx * t, z + vz * t) < 13 && (v2 > 0.5 || Math.hypot(x, z) < 7)) return true
+  if (crossing) {
+    const r0 = trafficTurnR(e), r1 = trafficTurnR(next)
+    const p0 = trafficPoint(e, e.length - r0), q0 = trafficPoint(next, r1)
+    const mx = 0.5 * (p0.x + q0.x) + 0.2625 * (e.dx * r0 - next.dx * r1)
+    const mz = 0.5 * (p0.z + q0.z) + 0.2625 * (e.dz * r0 - next.dz * r1)
+    const hw = (o.V?.w || 1.9) / 2, H = 3.0
+    for (const p of GAME.streetLife?.obstacles?.(n.x, n.z, 42, true) || []) {
+      if (p.kind !== 'cyclist' || p.dead || p.down) continue
+      const r = p.radius || 0.9, clear = hw + r + 0.5
+      const vx = p.vx !== undefined ? p.vx : (p.ahead ? (p.ahead[0] - p.x) / 6 : 0)
+      const vz = p.vz !== undefined ? p.vz : (p.ahead ? (p.ahead[1] - p.z) / 6 : 0)
+      const v = Math.hypot(vx, vz)
+      if (v <= 0.5) {
+        if (Math.min(trafficSegDist(p.x, p.z, p.x, p.z, p0.x, p0.z, mx, mz), trafficSegDist(p.x, p.z, p.x, p.z, mx, mz, q0.x, q0.z)) < clear) return true
+        continue
+      }
+      const ex = p.x + vx * H, ez = p.z + vz * H
+      if (Math.min(trafficSegDist(p.x, p.z, ex, ez, p0.x, p0.z, mx, mz), trafficSegDist(p.x, p.z, ex, ez, mx, mz, q0.x, q0.z)) < clear) return true
+      if (p.ahead) {
+        const ax = p.x + (p.ahead[0] - p.x) * (H / 6), az = p.z + (p.ahead[1] - p.z) * (H / 6)
+        if (Math.min(trafficSegDist(p.x, p.z, ax, az, p0.x, p0.z, mx, mz), trafficSegDist(p.x, p.z, ax, az, mx, mz, q0.x, q0.z)) < clear) return true
+      }
+    }
   }
   if (e.kind !== 'side' || trafficSignalled(n)) return false
   for (const p of trafficVehicles()) {
@@ -37858,7 +37906,7 @@ function trafficTurnFree(o, a) {
   if (alt) a.next = alt
 }
 function trafficRound(o, a, e, fw, speed, stop, hold, people, dt) {
-  if (a.lockHeld && (a.path || Math.hypot(o.x - a.lockHeld.x, o.z - a.lockHeld.z) > ROUND.lock)) {
+  if (a.lockHeld && (a.path || Math.hypot(o.x - a.lockHeld.x, o.z - a.lockHeld.z) > (a.lockHeld.r || ROUND.lock))) {
     trafficLockDrop(a.lockHeld.key, o.id)
     a.lockHeld = null
   }
@@ -37868,7 +37916,7 @@ function trafficRound(o, a, e, fw, speed, stop, hold, people, dt) {
     if (p && n && speed < 0.3 && stop >= hold.stop - 0.5 && !p.traffic && speedOf(p) < 0.3 && (trafficSolid(p) || p.R > 0.6) && (!p.riders?.some(v => v !== undefined) || a.wait >= ROUND.sat)) {
       const sp = (p.x - n.from.x - n.ox) * n.dx + (p.z - n.from.z - n.oz) * n.dz
       if (sp > -2 && sp < n.length && Math.abs(trafficLaneLat(n, p.x, p.z)) < (n.width || 8) / 2 + 1 && Math.abs(trafficLaneLat(n, o.x, o.z)) < (n.width || 8) / 2 + 2) {
-        if (a.lock) { if (a.lockHeld && a.lockHeld.key !== a.lock) trafficLockDrop(a.lockHeld.key, o.id); a.lockHeld = { key: a.lock, x: e.to.x, z: e.to.z }; a.lock = null }
+        if (a.lock) { if (a.lockHeld && a.lockHeld.key !== a.lock) trafficLockDrop(a.lockHeld.key, o.id); a.lockHeld = { key: a.lock, x: e.to.x, z: e.to.z, r: Math.min(ROUND.lock, trafficBoxR(o, e, n)) }; a.lock = null }
         a.edge = n; a.next = trafficNext(a); a.path = null; a.index = 0
         return 'plan'
       }
@@ -38104,23 +38152,117 @@ function trafficKinGate(o, a, e, along, lane) {
   if (!past && le && trafficLaneAhead(o, e, along, le)) return e.length - line
   const canGo = () => {
     if (past) return true
-    if (trafficKinExitBusy(o, a.next, lane)) {
-      if (!a.route && a.wait > ROUND.exit) { const alt = trafficOtherExit(a, nxt => !trafficKinExitBusy(o, nxt, lane)); if (alt) a.next = alt; else return false }
-      else return false
+    if (trafficKinExitBusy(o, a.next, lane) || trafficYieldBlocked(o, e, a.next) || trafficWalkersBlock(e, a.next)) {
+      if (!a.route && a.wait > ROUND.exit) {
+        const alt = trafficOtherExit(a, nxt => !trafficKinExitBusy(o, nxt, lane) && !trafficYieldBlocked(o, e, nxt) && !trafficWalkersBlock(e, nxt))
+        if (alt) a.next = alt; else return false
+      } else return false
     }
-    return !trafficYieldBlocked(o, e, a.next)
+    return true
   }
   if ((past || green && left < line + 3) && trafficQueueGo(o, a, n, !free, canGo)) { trafficLockTake(key, o.id); a.lock = key; return Infinity }
   return left < line - 0.05 ? along : e.length - line
 }
 function trafficKinStep(o, a, dt, lane) {
-  if (a.lockHeld && (a.path || Math.hypot(o.x - a.lockHeld.x, o.z - a.lockHeld.z) > ROUND.lock)) {
+  if (a.lockHeld && (a.path || Math.hypot(o.x - a.lockHeld.x, o.z - a.lockHeld.z) > (a.lockHeld.r || ROUND.lock))) {
     trafficLockDrop(a.lockHeld.key, o.id); a.lockHeld = null
   }
-  const e = a.edge
-  let v = a.kv, want = a.kd ?? (a.cruise || 8), x = o.x, z = o.z, yawT = a.kYaw
+  const e = a.edge, oy = a.ky + faustGroundAt(o.x, o.z), hw = o.V.w / 2, hl = o.V.l / 2
+  let v = a.kv, want = a.kd ?? (a.cruise || 8), x = o.x, z = o.z, yawT = a.kYaw, corpseBlock = false
   if (a.path) {
-    const P = a.path; let cap = a.urgent ? 9.5 : 4, i = a.index, d = Math.hypot(P[i].x - x, P[i].z - z), step
+    const P = a.path; let cap = a.urgent ? 9.5 : 4, hardCap = Infinity, i = a.index
+    const ptAt = (k, lat) => {
+      const pt = P[k]
+      if (!lat) return pt
+      const pa = P[Math.max(0, k - 1)], pb = P[Math.min(P.length - 1, k + 1)]
+      const sx = pb.x - pa.x, sz = pb.z - pa.z, L = Math.hypot(sx, sz) || 1
+      return { x: pt.x - (sz / L) * lat, z: pt.z + (sx / L) * lat }
+    }
+    let dodgeLat = 0, hasDead = false
+    const tx0 = P[i].x - x, tz0 = P[i].z - z, d0 = Math.hypot(tx0, tz0)
+    const hx = d0 > 1e-3 ? tx0 / d0 : -Math.sin(a.kYaw), hz = d0 > 1e-3 ? tz0 / d0 : -Math.cos(a.kYaw)
+    const slObs = GAME.streetLife?.obstacles?.(x + hx * 8, z + hz * 8, 22, true)
+    const dead = []
+    if (slObs?.length) for (let si = 0; si < slObs.length; si++) {
+      const p = slObs[si]
+      if (Math.abs((p.y || 0) - oy) > 3.5 || !(p.dead || p.down)) continue
+      const r = p.radius || 0.5
+      let s0 = 0
+      const k0 = Math.max(1, i)
+      for (let k = k0; k < P.length && s0 <= 26; k++) {
+        const pa = P[k - 1], pb = P[k], sx = pb.x - pa.x, sz = pb.z - pa.z, L = Math.hypot(sx, sz)
+        if (L > 1e-3) {
+          const ux = sx / L, uz = sz / L, proj = (p.x - pa.x) * ux + (p.z - pa.z) * uz
+          const lat = (p.x - pa.x) * -uz + (p.z - pa.z) * ux
+          const curU = k === k0 ? clamp((x - pa.x) * ux + (z - pa.z) * uz, 0, L) : 0
+          const hiP = k === P.length - 1 ? L + hl + r : L + r
+          if (proj >= -(k === k0 ? hl + r : r) && proj <= hiP && Math.abs(lat) < hw + r + 1.5) {
+            const dAlong = s0 + proj - curU
+            if (dAlong > -(hl + r + 0.8)) { dead.push({ dAlong, lat, r }); break }
+          }
+          s0 += Math.max(0, L - curU)
+        }
+      }
+    }
+    if (dead.length) {
+      hasDead = true
+      const maxSh = Math.min(3.0, Math.max(0.5, Math.max(e.width || 8, a.next?.width || 8) / 2 - hw - 0.3))
+      const cands = [0]
+      for (const dp of dead) { const need = hw + dp.r + 0.85; cands.push(dp.lat + need, dp.lat - need) }
+      cands.sort((u, v2) => Math.abs(u - a.kLat) - Math.abs(v2 - a.kLat))
+      let pick = null
+      for (const sh of cands) {
+        if (Math.abs(sh) > maxSh) continue
+        if (!dead.every(dp => Math.abs(dp.lat - sh) >= hw + dp.r + 0.55)) continue
+        pick = sh; break
+      }
+      if (pick !== null) {
+        dodgeLat = pick
+        for (const dp of dead) if (dp.dAlong > 0 && Math.abs(dp.lat - a.kLat) < hw + dp.r + 0.5) {
+          cap = Math.min(cap, Math.sqrt(Math.max(0, dp.dAlong - hl - dp.r - 1.5) * 6))
+          hardCap = Math.min(hardCap, Math.max(0, dp.dAlong - hl - dp.r - 0.55))
+          if (dp.dAlong - hl - dp.r < 2.2) corpseBlock = true
+        }
+      } else {
+        corpseBlock = true
+        for (const dp of dead) if (dp.dAlong > 0) {
+          cap = Math.min(cap, Math.sqrt(Math.max(0, dp.dAlong - hl - dp.r - 1.5) * 6))
+          hardCap = Math.min(hardCap, Math.max(0, dp.dAlong - hl - dp.r - 0.55))
+        }
+      }
+    }
+    const latRate = hasDead ? (v > 0.3 ? Math.min(3.0, v * 0.7) : 0) : 0.5
+    a.kLat += clamp(dodgeLat - a.kLat, -latRate * dt, latRate * dt)
+    const pathCheck = (qx, qz, qfx, qfz, qhw, qhl, pad, buf) => {
+      let px0 = x, pz0 = z, s0 = 0
+      for (let k = i; k < P.length && s0 <= 28; k++) {
+        const pt = ptAt(k, a.kLat), sx = pt.x - px0, sz = pt.z - pz0, L = Math.hypot(sx, sz)
+        if (L > 1e-3) {
+          const ux = sx / L, uz = sz / L, u = clamp((qx - px0) * ux + (qz - pz0) * uz, 0, L)
+          const al = Math.abs(qfx * ux + qfz * uz), ac = Math.abs(qfx * -uz + qfz * ux)
+          const qw = ac * qhl + al * qhw, ql = al * qhl + ac * qhw
+          const lx = px0 + ux * u - qx, lz = pz0 + uz * u - qz
+          if (lx * lx + lz * lz < (hw + qw + pad) ** 2) {
+            const dAlong = s0 + u
+            if (dAlong > 0.05 || (qx - x) * ux + (qz - z) * uz > 0) {
+              cap = Math.min(cap, Math.sqrt(Math.max(0, dAlong - hl - ql - buf) * 6))
+              hardCap = Math.min(hardCap, Math.max(0, dAlong - hl - ql - 0.55))
+            }
+            return true
+          }
+          s0 += L
+        }
+        px0 = pt.x; pz0 = pt.z
+      }
+      return false
+    }
+    if (slObs?.length) for (let si = 0; si < slObs.length; si++) {
+      const p = slObs[si]
+      if (Math.abs((p.y || 0) - oy) > 3.5 || p.dead || p.down) continue
+      const r = p.radius || 0.5
+      pathCheck(p.x, p.z, 1, 0, r, r, 0.5, 2.0)
+      if (Math.hypot(p.vx || 0, p.vz || 0) > 0.25) pathCheck(p.x + (p.vx || 0) * 0.8, p.z + (p.vz || 0) * 0.8, 1, 0, r, r, 0.5, 2.0)
+    }
     if (a.lock && a.pathStraight) {
       const s0 = trafficState.lockSet?.get(a.lock)
       if (s0 && s0.size > 1) for (const oid of s0) {
@@ -38128,38 +38270,126 @@ function trafficKinStep(o, a, dt, lane) {
         const ow = trafficState.cars.get(oid), oa = ow?.traffic
         if (!oa || oa.edge !== e || oa.next !== a.next) continue
         const fw2 = (ow.x - x) * e.dx + (ow.z - z) * e.dz
-        if (fw2 > 0) cap = Math.min(cap, Math.sqrt(Math.max(0, fw2 - (o.V.l + ow.V.l) / 2 - 3) * 6))
+        if (fw2 > 0) {
+          const g = fw2 - (o.V.l + ow.V.l) / 2
+          cap = Math.min(cap, Math.sqrt(Math.max(0, g - 3) * 6))
+          hardCap = Math.min(hardCap, Math.max(0, g - 0.6))
+        }
       }
     }
-    v += clamp(cap - v, -6 * dt, 2.2 * dt); step = v * dt
+    const alongE = (x - e.from.x - e.ox) * e.dx + (z - e.from.z - e.oz) * e.dz
+    for (const ed of a.next && a.next !== e ? [a.next, e] : [e]) {
+      const ll = lane.get(ed)
+      if (!ll) continue
+      for (let li = 0; li < ll.length; li++) {
+        const q = ll[li].o
+        if (q === o || ed === e && ll[li].s <= alongE || Math.abs(q.x - x) > 32 || Math.abs(q.z - z) > 32) continue
+        const qf = rotqTo(trafficNearF, q.q, 0, 0, -1)
+        pathCheck(q.x, q.z, qf[0], qf[2], q.V.w / 2, q.V.l / 2, 0.35, 2.2)
+      }
+    }
+    let tgt = ptAt(i, a.kLat), d = Math.hypot(tgt.x - x, tgt.z - z)
+    v += clamp(cap - v, -6 * dt, 2.2 * dt)
+    let step = Math.min(v * dt, Math.max(0, hardCap))
+    if (v * dt > step) v = Math.max(0, step / Math.max(dt, 1e-3))
     while (step > 0) {
       if (d <= step) {
-        x = P[i].x; z = P[i].z; step -= d
-        if (i < P.length - 1) { a.index = ++i; d = Math.hypot(P[i].x - x, P[i].z - z) }
+        x = tgt.x; z = tgt.z; step -= d
+        if (i < P.length - 1) { a.index = ++i; tgt = ptAt(i, a.kLat); d = Math.hypot(tgt.x - x, tgt.z - z) }
         else {
           if (a.lock) trafficLockDrop(a.lock, o.id)
-          a.lock = null; a.edge = a.next; a.next = trafficNext(a); a.path = null; a.kLat = 0; break
+          a.lock = null; a.edge = a.next; a.next = trafficNext(a); a.path = null; a.kLat = a.edge ? trafficLaneLat(a.edge, x, z) : 0; break
         }
-      } else { x += (P[i].x - x) / d * step; z += (P[i].z - z) / d * step; step = 0 }
+      } else { x += (tgt.x - x) / d * step; z += (tgt.z - z) / d * step; step = 0 }
     }
     if (a.path) {
       if (a.lock && trafficBoxCleared({ x, z, V: o.V }, e, a.next)) { trafficLockDrop(a.lock, o.id); a.lock = null }
-      yawT = Math.atan2(-(P[i].x - x), -(P[i].z - z))
+      if (d > 1e-3) yawT = Math.atan2(-(tgt.x - x), -(tgt.z - z))
     }
   } else {
     const px = e.from.x + e.ox, pz = e.from.z + e.oz, along = (x - px) * e.dx + (z - pz) * e.dz, le = lane.get(e)
-    for (const q of le || []) if (q.o !== o && q.s > along) want = Math.min(want, Math.sqrt(Math.max(0, q.s - along - (q.l + o.V.l) / 2 - 3) * 6))
-    if (a.next && !trafficJunction(e.to)) for (const q of lane.get(a.next) || []) if (q.o !== o) want = Math.min(want, Math.sqrt(Math.max(0, e.length - along + q.s - (q.l + o.V.l) / 2 - 3) * 6))
+    let slCap = Infinity, kTarget = 0, hasDead = false
+    for (const q of le || []) if (q.o !== o && q.s > along) {
+      const g = q.s - along - (q.l + o.V.l) / 2
+      want = Math.min(want, Math.sqrt(Math.max(0, g - 3) * 6))
+      slCap = Math.min(slCap, along + Math.max(0, g - 0.5))
+    }
+    if (a.next && !trafficJunction(e.to)) for (const q of lane.get(a.next) || []) if (q.o !== o) {
+      const g = e.length - along + q.s - (q.l + o.V.l) / 2
+      want = Math.min(want, Math.sqrt(Math.max(0, g - 3) * 6))
+      slCap = Math.min(slCap, along + Math.max(0, g - 0.5))
+    }
+    const slObs = GAME.streetLife?.obstacles?.(x + e.dx * 12, z + e.dz * 12, 22, true)
+    if (slObs?.length) {
+      const dead = []
+      for (let si = 0; si < slObs.length; si++) {
+        const p = slObs[si]
+        if (Math.abs((p.y || 0) - oy) > 3.5) continue
+        const r = p.radius || 0.5, f = (p.x - x) * e.dx + (p.z - z) * e.dz
+        if (p.dead || p.down) {
+          if (f > -(hl + r + 0.8) && f < 26) {
+            const ml = (p.x - px) * -e.dz + (p.z - pz) * e.dx
+            if (Math.abs(ml) < hw + r + 1.2 || Math.abs(ml - a.kLat) < hw + r + 0.8) dead.push({ f, ml, r })
+          }
+          continue
+        }
+        const side0 = (p.x - x) * -e.dz + (p.z - z) * e.dx
+        const vx = p.vx || 0, vz = p.vz || 0, mv = Math.hypot(vx, vz) > 0.25
+        const vAl = vx * e.dx + vz * e.dz, vLat = vx * -e.dz + vz * e.dx
+        let hit = false, minF = Infinity
+        if (f > -hl * 0.2 && f < 24 && Math.abs(side0) < hw + r + 0.5) { hit = true; minF = Math.min(minF, f) }
+        if (mv) for (const ts of [0.8, 1.6]) {
+          const ft = f + vAl * ts, st = side0 + vLat * ts
+          if (ft > 0 && f > -hl && ft < 24 && Math.abs(st) < hw + r + 0.55) { hit = true; minF = Math.min(minF, Math.max(0, Math.min(f, ft))) }
+        }
+        if (hit) {
+          want = Math.min(want, Math.sqrt(Math.max(0, minF - hl - r - 2.0) * 6))
+          slCap = Math.min(slCap, along + Math.max(0, minF - hl - r - 0.55))
+        }
+      }
+      if (dead.length) {
+        hasDead = true
+        const oL = e.ox * -e.dz + e.oz * e.dx, oneWay = Math.abs(oL) < 0.1, toC = oL > 0 ? -1 : 1
+        const kerb = Math.max(0, (e.width || 2 * Math.abs(oL) + 3) / 2 - Math.abs(oL) - hw - 0.2), over = oneWay ? kerb : 2 * Math.abs(oL)
+        const cands = [0]
+        for (const dp of dead) { const need = hw + dp.r + 0.85; cands.push(dp.ml + need, dp.ml - need) }
+        cands.sort((u, v2) => Math.abs(u - a.kLat) - Math.abs(v2 - a.kLat))
+        let pick = null
+        for (const sh of cands) {
+          const c = sh * toC
+          if (c > over || -c > kerb) continue
+          if (!dead.every(dp => Math.abs(dp.ml - sh) >= hw + dp.r + 0.55)) continue
+          if (sh !== 0 && !trafficOverClear(o, e, sh, null, 28)) continue
+          pick = sh; break
+        }
+        if (pick !== null) {
+          kTarget = pick
+          for (const dp of dead) if (dp.f > 0 && Math.abs(dp.ml - a.kLat) < hw + dp.r + 0.5) {
+            want = Math.min(want, Math.sqrt(Math.max(0, dp.f - hl - dp.r - 1.5) * 6))
+            slCap = Math.min(slCap, along + Math.max(0, dp.f - hl - dp.r - 0.55))
+            if (dp.f - hl - dp.r < 2.2) corpseBlock = true
+          }
+        } else {
+          corpseBlock = true
+          for (const dp of dead) if (dp.f > 0) {
+            want = Math.min(want, Math.sqrt(Math.max(0, dp.f - hl - dp.r - 1.5) * 6))
+            slCap = Math.min(slCap, along + Math.max(0, dp.f - hl - dp.r - 0.55))
+          }
+        }
+      }
+    }
     const gate = trafficKinGate(o, a, e, along, lane)
     if (gate === null) return trafficKinStep(o, a, dt, lane)
     if (gate < Infinity) want = Math.min(want, Math.sqrt(Math.max(0, gate - along) * 6))
     v += clamp(want - v, -6 * dt, 2.2 * dt)
-    const s = Math.min(e.length - 0.5, Math.max(along, gate), along + v * dt)
+    const s = Math.min(e.length - 0.5, Math.max(along, Math.min(gate, slCap)), along + v * dt)
     if (along + v * dt > s) v = Math.max(0, (s - along) / Math.max(dt, 1e-3))
-    a.kLat -= Math.sign(a.kLat) * Math.min(Math.abs(a.kLat), 0.5 * dt)
+    const latRate = hasDead ? (v > 0.3 ? Math.min(3.0, v * 0.7) : 0) : 0.5
+    a.kLat += clamp(kTarget - a.kLat, -latRate * dt, latRate * dt)
     x = px + e.dx * s - e.dz * a.kLat; z = pz + e.dz * s + e.dx * a.kLat; yawT = Math.atan2(-e.dx, -e.dz)
     if (!trafficJunction(e.to) && a.next && e.length - s <= 1.5) { a.edge = a.next; a.next = trafficNext(a); a.kLat = 0 }
   }
+  a.kinWake = corpseBlock && v < 0.3 && (a.wait || 0) > 1.0
   a.wait = v < 0.3 ? a.wait + dt : 0
   if (v >= 0.3) a.stuck = 0; else if (a.wait > 22) a.stuck = (a.stuck || 0) + dt
   a.kv = v; a.kYaw += clamp(wrapPi(yawT - a.kYaw), -3 * dt, 3 * dt)
@@ -38494,8 +38724,8 @@ function trafficTick(dt, all) {
         if (o.jackHold && o.kin) kinOff(o)
         let dMin = Infinity; for (const p of people) dMin = Math.min(dMin, Math.hypot(o.x - p.x, o.z - p.z))
         if (!people.length) dMin = 0
-        if (o.kin) { if (dMin < kinIn || trafficKinHold(o, a) || movers.some(p => Math.hypot(p.x - o.x, p.z - o.z) < 20 + speedOf(p) * 0.6)) kinOff(o) }
-        else if (dMin > kinOut && !a.path && !trafficKinHold(o, a) && Math.abs(trafficLaneLat(a.edge, o.x, o.z)) < 2 && clock - (a.kAt ?? -1e9) > TRAFFIC.kinCool) kinNew.push([o, a, dMin])
+        if (o.kin) { if (dMin < kinIn || a.kinWake && dMin < 130 || trafficKinHold(o, a) || movers.some(p => Math.hypot(p.x - o.x, p.z - o.z) < 20 + speedOf(p) * 0.6)) { if (a.kinWake) { a.kinWake = false; faustEnsure([[o.x, o.z]]) } kinOff(o) } }
+        else if (dMin > kinOut && !a.path && !a.dodge && !a.round && !trafficKinHold(o, a) && Math.abs(trafficLaneLat(a.edge, o.x, o.z)) < 2 && clock - (a.kAt ?? -1e9) > TRAFFIC.kinCool) kinNew.push([o, a, dMin])
         const due = (a.think -= dt) <= 0
         if (due || a.far) {
           const far = o.kin || trafficFar(o, a, people), pri = a.urgent
@@ -71930,7 +72160,7 @@ function slRoadStep(st, job, budget) {
     slPose(ag, T, pose)
     if (pose.hidden || !inPts(P, pose.x, pose.z)) return
     const p = pose
-    if ((p.y || 0) > 2 || !(p.mode === 2 || ag.kind === SL_K.cyclist || p.rec) || seen.has(ag.id)) return
+    if (Math.abs((p.y || 0) - faustGroundAt(p.x, p.z)) > 2 || !(p.mode === 2 || ag.kind === SL_K.cyclist || p.rec) || seen.has(ag.id)) return
     seen.add(ag.id)
     let ahead
     if (ag.kind === SL_K.cyclist && !p.rec) {
