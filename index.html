@@ -3039,23 +3039,39 @@ function rigCloseCapsule(n) {
   }
   return false
 }
-const rigActivePrio = n => Math.max(rigPrio(n), rigOwnAsBase(n) ? 2.7 : rigCloseCapsule(n) ? 2.58 : n === rigOwnDisguise() ? 2 : 0)
+function rigCloseStandIn(n) {
+  if (typeof NET === 'undefined' || NET.phase !== 'playing' || !camera || !avatars.size) return false
+  const cp = camera.position, M = MODELS[n]
+  for (const a of avatars.values()) {
+    if (!a.model || a.spec?.model !== n || a.spec.side !== 'freaks' || !a.src || a.src === M || Object.getPrototypeOf(a.src) !== M || !a.mesh?.visible || a.mesh.parent !== avatarGroup) continue
+    const p = a.mesh.position, dx = p.x - cp.x, dy = p.y - cp.y, dz = p.z - cp.z
+    if (dx * dx + dy * dy + dz * dz <= 2025) return true
+  }
+  return false
+}
+const rigActivePrio = n => Math.max(rigPrio(n), rigOwnAsBase(n) ? 2.7 : rigCloseCapsule(n) ? 2.58 : rigCloseStandIn(n) ? FAUST_HOME_P + 0.05 : n === rigOwnDisguise() ? 2 : 0)
 const RIG_FIRST = ['freak', 'brute', 'thug', 'enforcer', 'feral', 'butcher', 'biker', 'zealot', 'sapper_base', 'sapper', 'teardrop', 'misery_master', 'tony', 'blue_freak']
-function rigStandIn(name, hostile) {
+function rigStandInPick(name, hostile, residentOnly) {
   const M = MODELS[name]
-  if (!M || M.proto || M.kind !== 'rig') return null
-  for (const n of [RIG_STANDIN[name], ...hostile ? RIG_GENERIC : []]) {
-    const S = MODELS[n]
-    if (!S?.proto || S === M) continue
-    if (M.like === n && RIG_STANDIN[name] === n) return S
-    const c = M.standIn
-    if (c && c.proto === S.proto) return c
-    const clips = M.clips?.run === 'run' || M.clips?.run === 'run_planted'
-      ? { ...M.clips, run: name === 'box_freak' ? 'run' : S.clips.run } : M.clips
-    if (!Object.values(clips || {}).flat().every(k => S.anims?.some(a => a.name === k))) continue
-    return M.standIn = Object.assign(Object.create(M), { clips, proto: S.proto, anims: S.anims, height: S.height, footY: S.footY, tpose: S.tpose, gripRest: S.gripRest })
+  if (!M || !residentOnly && M.proto || M.kind !== 'rig') return null
+  const list = [RIG_STANDIN[name], ...hostile ? RIG_GENERIC : []]
+  for (const wantRes of residentOnly ? [true] : [true, false]) {
+    for (const n of list) {
+      const S = MODELS[n]
+      if (!S?.proto || S === M || wantRes && !rigTexReady(S)) continue
+      if (M.like === n && RIG_STANDIN[name] === n) return S
+      const c = M.standIn
+      if (c && c.proto === S.proto) return c
+      const clips = M.clips?.run === 'run' || M.clips?.run === 'run_planted'
+        ? { ...M.clips, run: name === 'box_freak' ? 'run' : S.clips.run } : M.clips
+      if (!Object.values(clips || {}).flat().every(k => S.anims?.some(a => a.name === k))) continue
+      return M.standIn = Object.assign(Object.create(M), { clips, proto: S.proto, anims: S.anims, height: S.height, footY: S.footY, tpose: S.tpose, gripRest: S.gripRest })
+    }
   }
   return null
+}
+function rigStandIn(name, hostile) {
+  return rigStandInPick(name, hostile, false)
 }
 function rigEnsure(name) {
   if (!name || renderHeadless || NET.serving || ENV.isSimWorker) return
@@ -3203,6 +3219,15 @@ function rigTexLive(S) {
   for (const t of S.texs) if (!renderer.properties.get(t).__webglInit || texPacing.has(t)) return false
   return true
 }
+function rigTexReady(M) {
+  if (!M?.proto || M.kind !== 'rig') return false
+  if (renderHeadless || !renderer) return true
+  const S = rigTexOf(M)
+  if (!S) return true
+  if (S.state === 'resident') return rigTexLive(S)
+  if (S.state === 'stand' && rigTexLive(S)) { S.state = 'resident'; return true }
+  return false
+}
 function rigTexRegister(key, root) {
   let S = RIG_TEX.sets.get(key)
   if (!S) RIG_TEX.sets.set(key, S = { key, texs: new Set(), state: 'stand', job: null, lastRef: realNow(), mb: 0 })
@@ -3236,17 +3261,46 @@ function* rigTexUploadSteps(S) {
     if (S.state === 'resident') { RIG_TEX.ev.uploads++; RIG_TEX.ev.uploadMB += S.mb; RIG_TEX.residentMB += S.mb }
     RIG_TEX.lat.push([S.key, Math.round(S.loadAt - S.askAt), Math.round(realNow() - S.loadAt), heldAtStart || rigTexWaited(S) ? 1 : 0]); if (RIG_TEX.lat.length > 16) RIG_TEX.lat.shift()
     rigTexRelease()
+    if (S.state === 'resident' && rigTexSwapWaiting(S)) rebuildAvatars()
   }
 }
 function rigTexEnsure(S) {
   if (!S || S.state !== 'stand' || S.job || renderHeadless || !renderer) return
   if (rigTexLive(S)) { S.state = 'resident'; return }
   S.askAt = realNow()
-  S.job = background.run('rig-tex:' + S.key, () => rigTexUploadSteps(S), { gpu: true, priority: () => rigTexWaited(S) ? 3.2 : 2.6 })
+  S.job = background.run('rig-tex:' + S.key, () => rigTexUploadSteps(S), { gpu: true, priority: () => rigTexClose(S) ? 3.5 : rigTexWaited(S) ? 3.2 : 2.6 })
     .catch(e => { S.state = 'stand'; reportError('rig', 'texUpload', e, 'warn') })
     .finally(() => { S.job = null; rigTexRelease() })
 }
 function rigTexWaited(S) { for (const h of RIG_TEX.held) if (h.wait.has(S)) return true; return false }
+function rigTexClose(S) {
+  if (NET.phase !== 'playing' || !avatars.size) return false
+  const ref = avatars.get(NET.myId)?.mesh?.position || camera?.position
+  if (!ref) return false
+  for (const a of avatars.values()) {
+    if (a.dying >= 0 || !a.mesh?.visible || a.mesh.parent !== avatarGroup) continue
+    const p = a.mesh.position, dx = p.x - ref.x, dy = p.y - ref.y, dz = p.z - ref.z
+    if (dx * dx + dy * dy + dz * dz > 400) continue
+    if (a.rig) {
+      for (const h of RIG_TEX.held) if (h.inst === a.rig.inst && h.wait.has(S)) return true
+    }
+    const M = MODELS[a.spec?.model]
+    if (M?.kind === 'rig' && M.proto && a.src !== M && rigTexOf(M) === S) return true
+  }
+  return false
+}
+function rigTexSwapWaiting(S) {
+  if (!avatars.size) return false
+  for (const a of avatars.values()) {
+    const M = MODELS[a.spec?.model]
+    if (M?.kind === 'rig' && M.proto && a.src !== M && rigTexOf(M) === S) return true
+  }
+  return false
+}
+function rigOwnTexKick(a) {
+  const M = MODELS[a?.spec?.model || 'man']
+  if (M?.kind === 'rig' && M.proto && a.src !== M && !rigTexReady(M)) rigTexEnsure(rigTexOf(M))
+}
 function rigTexGate(inst) {
   if (!inst || renderHeadless || !renderer) return inst
   let wait = null
@@ -39956,7 +40010,7 @@ function codeOf(text, base = linkBase()) {
 }
 const bonesOf = C => 'bones' in C ? C.bones : MODELS[C.model || 'man'].bones
 const standOf = C => { const M = MODELS[C.model || 'man'], S = C.stand !== undefined ? C.stand : bonesOf(C) ? M.stand : undefined; return S && [...S, ...M.rest || []] }
-const modelFor = (id, cid) => { const C = GAME.participant(id, cid), M = MODELS[C.model || 'man'], B = bonesOf(C); return B && M.proto ? rigFor(M, B) : !B && !M.proto && rigStandIn(C.model, C.side === 'freaks') || M }
+const modelFor = (id, cid) => { const C = GAME.participant(id, cid), M = MODELS[C.model || 'man'], B = bonesOf(C); return B && M.proto ? rigFor(M, B) : !B && (!M.proto ? rigStandIn(C.model, C.side === 'freaks') : M.kind === 'rig' && !rigTexReady(M) && rigStandInPick(C.model, C.side === 'freaks', true)) || M }
 
 function animProfile(spec) {
   const M = MODELS[spec.model || 'man']
@@ -47563,6 +47617,7 @@ function* bodySteps(M, id, cid, key, C) {
 function avatarFor(id, cid, cap, body) {
   const a = avatars.get(id) || (botCorpseDue.size ? botCorpseHand(id, cid) : undefined)
   if (a && SWAP_PREP.has(id) && a.cid === cid && a.src === modelFor(id, cid)) swapPrepDrop(id)
+  if (a && a.cid === cid && !offPlay()) rigOwnTexKick(a)
   if (a && a.cid === cid) { const M = modelFor(id, cid); if (a.src === M && a.model === (M.kind === 'built' || !!M.proto)) { updateCap(a, cap, id); return a.mesh }
     if (a.rig && a.src && a.src !== M && Object.getPrototypeOf(a.src) === MODELS[GAME.participant(id, cid).model || 'man'] && rebuildBusy(a, now()) && now() - (a.swapHeld ??= now()) < REBUILD_HOLD_MS) { updateCap(a, cap, id); rebuildLate = true; return a.mesh } }
   if (a && !body && swapHeld(id, a, cid, cap)) return a.mesh
@@ -47596,7 +47651,11 @@ function* avatarSteps(id, cid, cap, body) {
   }
   if (a) { if (a.raging === false && (cap | 0) & RAGE.bit) rageKick(a, id); dropAvatar(id) }
   const C = GAME.participant(id, cid)
-  if (!offPlay() && MODELS[C.model || 'man']?.kind === 'rig' && !MODELS[C.model || 'man'].proto) { rigEnsure(C.model || 'man'); if (C.side === 'freaks' && !RIG_STANDIN[C.model]) rigEnsure(RIG_GENERIC[0]) }
+  if (!offPlay() && MODELS[C.model || 'man']?.kind === 'rig') {
+    const ownM = MODELS[C.model || 'man']
+    if (!ownM.proto) { rigEnsure(C.model || 'man'); if (C.side === 'freaks' && !RIG_STANDIN[C.model]) rigEnsure(RIG_GENERIC[0]) }
+    else if (!rigTexReady(ownM)) rigTexEnsure(rigTexOf(ownM))
+  }
   const tint = GAME.looks.color(id, cid)
   let mesh, mixer = null, actions = null, drop = 0, walkDrop = 0, sprintDrop = 0, ankle = 0, turned = new Map(), rig = null
 
