@@ -5908,8 +5908,8 @@ const GUNS = [
   { name:'Riot gun',     rate:1.40, dmg: 3, spread:0.09, pellets:7, range:14, knock: 1.4, color:0x2e3136, fx:0xffb062, scar:'hole' },
   { name:'Rush',         rate:1.20, dmg:11, spread:0.50, pellets:3, range: 2.7, knock:18.0, color:0x9a948a, melee:true, held:false, punch:'rush',
     wind:['haymaker', 0, 0.42], windS:0.8, strike:['haymaker', 0.42, 1] },
-  { name:'Bottle',       rate:2.20, dmg: 8, spread:0.04, range:20, knock: 4.0, color:0x6f8f5a, punch:'throw', grip:'knife', model:'Bottle', heldScale:1.2, windup:0.65,
-    wind:['block_throw', 0, 0.45], strike:['block_throw', 0.45, 1] },
+  { name:'Bottle',       kind:'toss', rate:2.20, dmg: 8, spread:0.04, range:20, knock: 4.0, color:0x6f8f5a, punch:'throw', grip:'knife', model:'Bottle', heldScale:1.2, windup:0.65,
+    wind:['block_throw', 0, 0.25, 0.35, 0.12], windS:0.65, windHold:0.15, strike:['block_throw', 0.35, 1] },
   { name:'Lunge',        rate:1.10, dmg: 8, spread:0.30, pellets:2, range: 2.5, knock: 6.0, color:0xc9c5bb, melee:true, punch:'slash', grip:'knife', model:'Knife',
     windup:0.4, wind:['knife_lunge', 0, 0.3], strike:['knife_lunge', 0.3, 1] },
   { name:'Flail', rate:1.1, dmg:4, spread:0.2, pellets:2, range:2.4, knock:3, color:0xe8e2d4, melee:true, held:false, punch:'jab', windup:0.6, wind:['guard', 0, 0.3], windS:0.6, windHold:0.2, strike:['jab', 0.02, 1.2] },
@@ -39231,6 +39231,67 @@ function chargeMark(q) {
   q.ex = q.x; q.ey = q.y; q.ez = q.z
 }
 let chargeBooms = 0
+const TOSS = { speed: 16, flight: [0.35, 1.25], r: 0.12, cap: 16, life: 1.6, empty: 700, sub: 3, shards: 0x558c4c }
+const tosses = Array.from({ length: TOSS.cap }, () => ({ on: false }))
+let tossLive = 0, tossSeq = 0
+const clearTosses = () => { for (const q of tosses) q.on = false; tossLive = 0 }
+function tossBottle(c, gunId) {
+  const slot = isHost ? tosses.findIndex(q => !q.on) : -1
+  if (slot < 0) return []
+  const [yaw, pitch] = aimAngles(c), [ex, ey, ez] = eyeAt(c), fx = -Math.sin(yaw), fz = -Math.cos(yaw), t = c.ai ? SIM.players.get(c.ai.tgt) : null
+  const ox = r2(ex + fx * 0.45), oy = r2(ey - 0.1), oz = r2(ez + fz * 0.45)
+  let vx, vy, vz
+  if (t && !(t.dead > 0)) {
+    let T = clamp(Math.hypot(t.x - ox, t.z - oz) / TOSS.speed, ...TOSS.flight), gx = t.x, gz = t.z
+    for (let k = 0; k < 2; k++) { gx = t.x + (t.vx || 0) * T; gz = t.z + (t.vz || 0) * T; T = clamp(Math.hypot(gx - ox, gz - oz) / TOSS.speed, ...TOSS.flight) }
+    vx = (gx - ox) / T; vz = (gz - oz) / T; vy = (t.y + (t.h || 0.5) * 0.4 - oy - 0.5 * GRAV * T * T) / T
+  } else { const [dx, dy, dz] = aimDir(yaw, pitch); vx = dx * TOSS.speed; vy = dy * TOSS.speed + 2; vz = dz * TOSS.speed }
+  const seq = ++tossSeq & 0xffff, skip = seatOf(c)?.[0]?.id ?? shotSkip
+  const q = Object.assign(tosses[slot], { on: true, seq, skip, ox, oy, oz, vx: r2(vx), vy: r2(vy), vz: r2(vz), x: ox, y: oy, z: oz, by: c.id, gun: gunId, age: 0 })
+  tossLive++
+  const rec = [ox, oy, oz, q.vx, q.vy, q.vz, gunId, 14, c.id, 0, seq, 0]
+  tracers.push(rec); GAME.audio.fx([rec])
+  return []
+}
+function tossEnd(q, x, y, z, nx, ny, nz, body) {
+  q.on = false; tossLive--
+  tracers.push([r2(x), r2(y), r2(z), r2(nx), r2(ny), r2(nz), -1, 15, q.by, 0, q.seq, body ? 1 : 0])
+}
+function tossTick(list, dt, credit) {
+  const wall = []
+  for (let i = 0; i < tosses.length; i++) {
+    const q = tosses[i]
+    if (!q.on) continue
+    const T = q.age += dt, x0 = q.x, y0 = q.y, z0 = q.z
+    q.x = q.ox + q.vx * T; q.y = q.oy + q.vy * T + 0.5 * GRAV * T * T; q.z = q.oz + q.vz * T
+    if (!(q.y > VOID_Y) || T > TOSS.life) { q.on = false; tossLive--; continue }
+    const sx = q.x - x0, sy = q.y - y0, sz = q.z - z0, len = Math.hypot(sx, sy, sz) || 1e-6, ux = sx / len, uy = sy / len, uz = sz / len
+    wall.length = 0
+    let bt = staticRay(x0, y0, z0, ux, uy, uz, len + TOSS.r, wall), hitW = wall.length >= 6, bn = hitW ? [wall[3], wall[4], wall[5]] : [-ux, -uy, -uz]
+    const skip = T < 0.25 ? q.skip : null
+    for (const o of SIM.objs) { if (o.id === skip) continue; const u = rayObject(x0, y0, z0, ux, uy, uz, o); if (u < bt) { bt = u; hitW = true; bn = [-ux, -uy, -uz] } }
+    const by = SIM.players.get(q.by)
+    let body = null, bd = bt
+    for (const h of list) {
+      if (h.id === q.by || h.dead > 0 || h.prot > 0 || seatOf(h) || by && mateOf(by, h)) continue
+      const R = (h.r || 0.4) + TOSS.r, hh = h.h || 0.5
+      if (Math.abs(h.x - q.x) > len + R || Math.abs(h.z - q.z) > len + R) continue
+      for (let k = 1; k <= TOSS.sub; k++) { const u = k / TOSS.sub, d = u * len; if (d >= bd) break
+        const px = x0 + sx * u, py = y0 + sy * u, pz = z0 + sz * u
+        if (Math.hypot(px - h.x, py - clamp(py, h.y - hh, h.y + hh), pz - h.z) < R) { bd = d; body = [h, px, py, pz]; break } }
+    }
+    if (body) {
+      const [h, px, py, pz] = body, G = GUNS[q.gun]
+      if (by && G) {
+        strike(by, h, G, ux, uy, uz)
+        for (const f of impactFx(h, q.gun, h.hp <= 0 && h.dead <= 0, [ux, uy, uz])) { f.push(q.by, 0, 0, 1); tracers.push(f) }
+        if (downed(h) && credit) credit(by.id, by)(h, G)
+      }
+      tossEnd(q, px, py, pz, -ux, -uy, -uz, true); continue
+    }
+    if (hitW) tossEnd(q, x0 + ux * bt + bn[0] * 0.08, y0 + uy * bt + bn[1] * 0.08, z0 + uz * bt + bn[2] * 0.08, bn[0], bn[1], bn[2], false)
+  }
+}
 function chargeBlast(q, list, credit) {
   const B = CHARGE, by = SIM.players.get(q.by), G = GUNS[q.gun], at = [q.x, q.y, q.z]
   if (LV.faust) dsBlast(at[0], at[1], at[2], B.radius * 1.4, 2)
@@ -39470,6 +39531,7 @@ function* resetMatchSteps(objects = true) {
   for (const c of SIM.players.values()) { c.kills = 0; respawn(c); yield }
   for (const p of pickups) p.respawn = 0
   clearTornado()
+  clearTosses()
 }
 
 function sprayFx(v, gunId, kind, n, y, ray) {
@@ -39517,6 +39579,7 @@ function deliver(c, P, gunId, aimed, onKill) {
   let hits = 0
   if (P.kind === 'radius') return blast(c, aimed, P, pRange, gunId, onKill)
   if (P.kind === 'lob') return lobCharge(c, gunId)
+  if (P.kind === 'toss') return tossBottle(c, gunId)
   if (P.kind === 'arc') {
     let hitAt = null, bestDot = -Infinity
     const noteHit = (px, py, pz, dot) => { if (dot > bestDot) { bestDot = dot; hitAt = [px, py, pz] } }
@@ -47473,6 +47536,7 @@ function cullFrom(cam) {
   C.s.setFromProjectionMatrix(C.m.multiplyMatrices(sc.projectionMatrix, sc.matrixWorldInverse))
 }
 const posed = p => !culling || cullT.v.intersectsSphere(cullT.b.set(p, 2)) || cullT.s.intersectsSphere(cullT.b)
+const avatarBodyVisible = a => !!(a?.mesh?.visible && (!a.rig || a.rig.inst.visible))
 function drawAvatarShadow(a) {
   if (a.shadow) a.shadow.visible = false
   const F = floors, many = WORLD.boxes.length > 128
@@ -47483,8 +47547,8 @@ function drawAvatarShadow(a) {
     if (F.n < WORLD.boxes.length) return
   }
   const C = a.spec, p = a.mesh.position, H = 2 * (C.h + C.r), foot = p.y - H / 2
-  const subSh = !a.far && foot < -1.5 && a.mesh.visible && !IS_TOUCH && settings.shadows && !!subwayHere({ x: p.x, y: foot + 0.9, z: p.z })
-  if (!subSh && (!a.far || !a.mesh.visible || !sunLight || IS_TOUCH || !settings.shadows ||
+  const subSh = !a.far && foot < -1.5 && avatarBodyVisible(a) && !IS_TOUCH && settings.shadows && !!subwayHere({ x: p.x, y: foot + 0.9, z: p.z })
+  if (!subSh && (!a.far || !avatarBodyVisible(a) || !sunLight || IS_TOUCH || !settings.shadows ||
     renderer && renderer.shadowMap && !renderer.shadowMap.enabled)) return
   let floor = null, top = -Infinity, x = 0, z = 0, ux = 1, uz = 0, reach = 0
   if (subSh) {
@@ -47539,7 +47603,7 @@ function drawAvatarShadow(a) {
 const shellPool = []
 function bodyShell(id, color, opacity, pad) {
   const a = avatars.get(id)
-  if (!a || !a.mesh.visible || (opacity *= ghostOf(a)) < 0.01) return
+  if (!avatarBodyVisible(a) || (opacity *= ghostOf(a)) < 0.01) return
   const m = poolMesh(shellPool, avatarGroup, () => new THREE.Mesh(undefined,
     new THREE.MeshBasicMaterial({ ...FX, blending: THREE.AdditiveBlending })))
   if (m.parent !== avatarGroup) avatarGroup.add(m)
@@ -47553,7 +47617,7 @@ function throwSparks(a, on, dt, t) {
   if (dt > 0 && Math.hypot(dx, dz) < 2) { a.sparkVx += (dx / dt - a.sparkVx) * e; a.sparkVz += (dz / dt - a.sparkVz) * e }
   else a.sparkVx = a.sparkVz = a.sparkN = 0
   a.sparkX = p.x; a.sparkZ = p.z
-  const L = Math.hypot(a.sparkVx, a.sparkVz), s = on && a.mesh.visible ? Math.min(L, C.speed * 1.5) : 0, ux = a.sparkVx / L, uz = a.sparkVz / L
+  const L = Math.hypot(a.sparkVx, a.sparkVz), s = on && avatarBodyVisible(a) ? Math.min(L, C.speed * 1.5) : 0, ux = a.sparkVx / L, uz = a.sparkVz / L
   for (a.sparkN += s > 1 ? s * 8 * dt : 0; a.sparkN >= 1; a.sparkN--) {
     const back = s * (0.2 + 0.4 * Math.random()), side = (Math.random() - 0.5) * (1 + 0.3 * s)
     liveTracers.push({ f: [p.x, p.y - C.h - C.r + 0.015, p.z, -ux * back - uz * side, 1.5 + 3 * Math.random(), -uz * back + ux * side, C.sparks, 8], born: t, fxKey: 'sparks' })
@@ -47685,7 +47749,7 @@ function drawLooks() {
   for (const k in lookMeshes) lookMeshes[k].count = 0
   for (const a of avatars.values()) {
     const P = a.look, L = P && EFFECT_LOOKS[P.look], { h, r } = a.spec
-    if (!L || !a.mesh.visible) continue
+    if (!L || !avatarBodyVisible(a)) continue
     const { O, u, c } = RENDER.lookT ||= { O: new THREE.Object3D(), u: new THREE.Vector3(), c: new THREE.Color() }
     const m = lookMeshes[P.look] ||= lookMesh(L, 16 * L.copies)
     if (!m.parent) avatarGroup.add(m)
@@ -47731,7 +47795,7 @@ function drawRunTrail(a, moving, t, id = 0, ticked) {
   let trail = a.runTrail
   const early = a.runAt
   a.runAt = null
-  if (!trail && (!moving && !early?.some(e => e[4]) || !a.mesh.visible)) return
+  if (!trail && (!moving && !early?.some(e => e[4]) || !avatarBodyVisible(a))) return
   if (!trail) {
     const faces = []
     for (let i = 0; i < 800; i++) { const v = i * 4; faces.push(v, v + 1, v + 2, v + 2, v + 1, v + 3) }
@@ -47750,7 +47814,7 @@ function drawRunTrail(a, moving, t, id = 0, ticked) {
   if (on && !a.dashOn) a.dashAt = t
   a.dashOn = on
   mesh.visible = false; g.setDrawRange(0, 0)
-  if (!a.mesh.visible) { trail.count = 0; return }
+  if (!avatarBodyVisible(a)) { trail.count = 0; return }
   const admit = (x, y, z, t, moving) => {
     const last = trail.count && points[(trail.head + trail.count - 1) % 18]
     const distance = last ? (x - last.x) ** 2 + (y - last.y) ** 2 + (z - last.z) ** 2 : 0
@@ -49425,7 +49489,7 @@ function dropAvatar(id, wait) {
 function perfDraw(id, state, t, fade = 1) {
   const a = avatars.get(id), M = a?.rig?.M
   if (!M?.cup) return
-  const T = isHost ? now() : NET.renderT, s = perfSays.get(id), up = !!state && !(state.dead > 0) && a.mesh.visible
+  const T = isHost ? now() : NET.renderT, s = perfSays.get(id), up = !!state && !(state.dead > 0) && avatarBodyVisible(a)
   a.perfN = id
   if (s && !s.shown && T >= s.at) { s.shown = true; if (up && T - s.at < 1500) { a.sayAt = s.at; playVoice('Street performer', 'demand', s.n, { at: perfPlace(a.mesh.position), cat: 'world' }) } }
   if (!a.cup) { a.cup = propModel('gun', gunNamed(M.cup)).clone(); ownMaterials(a.cup); avatarGroup.add(a.cup) }
@@ -49450,7 +49514,7 @@ function perfBubbles() {
   for (const [id, s] of perfSays) {
     const age = T - s.at, a = avatars.get(id)
     if (age > PERF_SAY_MS + 1000 || !a) { perfSays.delete(id); continue }
-    if (age < 0 || age > PERF_SAY_MS || !a.mesh.visible || !camera || !view) continue
+    if (age < 0 || age > PERF_SAY_MS || !avatarBodyVisible(a) || !camera || !view) continue
     perfAt.copy(a.mesh.position); perfAt.y += a.spec.h + a.spec.r + 0.5
     const d = perfAt.distanceTo(camera.position)
     if (d > 45 || perfAt.project(camera).z > 1 || Math.abs(perfAt.x) > 1.1 || Math.abs(perfAt.y) > 1.1) continue
@@ -49635,7 +49699,8 @@ function drawHeld(id, state, t, view = null, fade = 1) {
     avatarGroup.add(a.held)
   }
   const held = a.held, kick = Math.max(0, 1 - age / 140)
-  if (!view && fade <= 0.001) { held.visible = false; if (a.flash) a.flash.visible = false; return }
+  if (!view && (fade <= 0.001 || !avatarBodyVisible(a))) { held.visible = false; if (a.flash) a.flash.visible = false; return }
+  if (!view && G.kind === 'toss' && a.shotGun === gun && age < TOSS.empty) { held.visible = false; if (a.flash) a.flash.visible = false; return }
   held.visible = true
   if (view) {
     view.updateWorldMatrix(true, false)
@@ -53145,7 +53210,7 @@ function goreSkinFrame(t, dt) {
     if (!S.mesh) continue
     if (S.ready !== activeLook && L > 0.01) goreSkinReady(S)
     S.u.lv.value = L; S.u.dry.value = clamp((t - (av.goreSkinAt || t)) / 1000 / GORE_CFG.dryS, 0, 1)
-    S.mesh.visible = S.ready === activeLook && L > 0.01 && S.m0.visible && S.m0.parent === S.mesh.parent && av.mesh?.visible !== false
+    S.mesh.visible = S.ready === activeLook && L > 0.01 && S.m0.visible && S.m0.parent === S.mesh.parent && avatarBodyVisible(av)
   }
 }
 function goreIntake(list, t) {
@@ -53516,6 +53581,7 @@ function addTracers(list, t) {
   let decor = 0, slash = null
   for (const f of list) {
     if (f[7] === 13) { if (!isHost) fxEvent(f); continue }
+    if (f[7] === 15) for (const o of liveTracers) if (o.f[7] === 14 && o.f[8] === f[8] && o.f[10] === f[10] && o.end === undefined) { o.end = t; break }
     if (f[7] === 9) {
       if (![0, 1, 2, 3, 4, 5, 9].every(i => Number.isFinite(f[i])) || f[9] <= 0 || f[9] > 10000 ||
           [0, 2, 3, 5].some(i => Math.abs(f[i]) > WORLD.half + 8) || [1, 4].some(i => f[i] < -64 || f[i] > LV.theme.lid)) continue
@@ -53545,7 +53611,7 @@ function addTracers(list, t) {
     if(f[7]===10){chainImpactBurst(f,t);continue}
     const a = avatars.get(f[8])
     if (!a && f[9] === 1 && G && !botMark(f) && (G.charge === 'palms' || G.hayWind || G.wind) && !(f[7] === 4 || f[7] === 5 || f[7] === 6 || f[7] === 9 || f[7] === 12 || G.mount)) { for (const [k, v] of chargeLate) if (t - v.at > 2000) chargeLate.delete(k); chargeLate.set(f[8], { at: f.firedAt ?? t, gun: f[6], low: f[10] === 1, pitch: G.hayWind ? Math.asin(clamp(f[4] - f[1], -1, 1)) : undefined }); continue }
-    if (!a || f.lagged || f[7] === 4 || f[7] === 5 || f[7] === 6 || f[7] === 9 || f[7] === 12 || G?.mount) continue
+    if (!a || f.lagged || f[7] === 4 || f[7] === 5 || f[7] === 6 || f[7] === 9 || f[7] === 12 || f[7] === 15 || G?.mount) continue
     a.fightAt = f.firedAt ?? t
     if (f[9] === 1) {
       if (G && !botMark(f) && (G.charge === 'palms' || G.hayWind || G.wind)) { a.chargeAt = f.firedAt ?? t; a.chargeGun = f[6]; a.strikeLow = f[10] === 1; if (G.hayWind) a.strikePitch = Math.asin(clamp(f[4] - f[1], -1, 1)) }
@@ -53566,7 +53632,7 @@ function addTracers(list, t) {
     a.shotAt = f.firedAt ?? t; a.shotGun = f[6]
     if (G?.melee) a.strikeLow = f[10] === 1
     const length = Math.hypot(f[3] - f[0], f[4] - f[1], f[5] - f[2])
-    if (f[7] !== 7 && length > 0.01 && !G?.melee) a.shotPitch = Math.asin((f[4] - f[1]) / length)
+    if (f[7] !== 7 && f[7] !== 14 && length > 0.01 && !G?.melee) a.shotPitch = Math.asin((f[4] - f[1]) / length)
   }
   if (liveTracers.length > FX_LIVE) liveTracers.splice(0, liveTracers.length - FX_LIVE)
 }
@@ -53583,6 +53649,8 @@ const lifeOf = f => {
   if (f[9] === 1) return (G && G.windup ? G.windup : 0.5) * 1000
   if (f[7] === 4) return 550
   if (f[7] === 5) return 600
+  if (f[7] === 14) return TOSS.life * 1000
+  if (f[7] === 15) return 400
   if (f[7] === 6) return BOOM_MS
   if (f[7] === 7) return SLAM_MS
   if (f[7] === 8) return 260
@@ -53664,7 +53732,7 @@ const struckMesh = () => { const g = new THREE.RingGeometry(0.001, 1, 16, 3), p 
   return new THREE.Mesh(g, new THREE.MeshBasicMaterial({ vertexColors: true, ...FX, blending: THREE.AdditiveBlending, toneMapped: false })) }
 function drawStruck(id, t) {
   const a = avatars.get(id), age = t - (a?.struckAt ?? -Infinity)
-  if (!(age < STRUCK_MS) || !a.mesh.visible || a.knock) return
+  if (!(age < STRUCK_MS) || !avatarBodyVisible(a) || a.knock) return
   const m = poolMesh(struckPool, avatarGroup, struckMesh), C = a.spec
   if (m.parent !== avatarGroup) avatarGroup.add(m)
   frontOf(m, a)
@@ -54450,7 +54518,40 @@ const FX_BATCH_MIN = 3
 let fxWarmed = null
 const fxBare = m => new THREE.Mesh(new THREE.BufferGeometry().setAttribute('position', dyn(9, 3)), m)
 
-const fxPools = [...effectSources, effectPool, slashPool, whipPool, ringPool, wordPool, inkOrbPool]
+const tossPool = [], tossV = new THREE.Vector3()
+function tossDraw(o, f, t) {
+  if (o.end !== undefined && t >= o.end || !GUNS[f[6]]) return
+  if (tossPool.ver !== weaponKitVer) { for (const m of tossPool) { m.removeFromParent(); freeMaterials(m) } tossPool.length = 0; tossPool.cur = 0; tossPool.ver = weaponKitVer }
+  const T = Math.max(0, Math.min(t - o.born, TOSS.life * 1000)) / 1000
+  if (o.h0 === undefined) { const a = avatars.get(f[8]), G = GUNS[f[6]]; o.h0 = null; o.sc = G?.heldScale || 1
+    if (a && a.mesh.visible && (!a.rig || a.rig.inst.visible)) { handAt(a, tossV); o.h0 = [tossV.x - f[0], tossV.y - f[1], tossV.z - f[2]]; o.sc = Math.min(1.1, Math.max(0.65, (a.spec.h + a.spec.r) / 0.9)) * (G?.heldScale || 1) } }
+  const m = poolMesh(tossPool, tracerGroup, () => { const g = propModel('gun', f[6]).clone(); ownMaterials(g); return g }), k = o.h0 ? Math.max(0, 1 - T / 0.12) : 0
+  m.position.set(f[0] + f[3] * T + (o.h0 ? o.h0[0] * k : 0), f[1] + f[4] * T + 0.5 * GRAV * T * T + (o.h0 ? o.h0[1] * k : 0), f[2] + f[5] * T + (o.h0 ? o.h0[2] * k : 0))
+  m.rotation.set(T * 15, Math.atan2(f[3], f[5]), 0, 'YXZ')
+  m.scale.setScalar(o.sc)
+}
+function tossShatter(o, f, t) {
+  if (!o.done) {
+    o.done = true
+    burst('shard', f[0], f[1], f[2], f[3], Math.max(0.35, f[4] + 0.5), f[5], TOSS.shards, 1.0)
+    try { sfxPlay('Glass break', { x: f[0], y: f[1], z: f[2] }, 'world', 0.5) } catch (e) { reportError('sfx', 'bottleBreak', e, 'warn') }
+  }
+  const age = (t - o.born) / 1000
+  if (age < 0 || age > 0.4) return
+  const rand = genRng(fxSeed(f) | 0), nx = f[3], ny = Math.max(0.25, f[4]), nz = f[5], nl = Math.hypot(nx, ny, nz) || 1
+  const n = [nx / nl, ny / nl, nz / nl]
+  let u = [n[2], 0, -n[0]], ul = Math.hypot(...u); u = ul < 0.01 ? [1, 0, 0] : [u[0] / ul, 0, u[2] / ul]
+  const v = [n[1] * u[2] - n[2] * u[1], n[2] * u[0] - n[0] * u[2], n[0] * u[1] - n[1] * u[0]], floorY = f[1] - 0.06
+  for (let i = 0; i < 10; i++) {
+    const a = rand() * 6.283, side = 1.1 + rand() * 2.4, out = 0.8 + rand() * 2.2, sz = 0.025 + rand() * 0.035
+    const vx = n[0] * out + (u[0] * Math.cos(a) + v[0] * Math.sin(a)) * side, vy = n[1] * out + (u[1] * Math.cos(a) + v[1] * Math.sin(a)) * side + 0.8, vz = n[2] * out + (u[2] * Math.cos(a) + v[2] * Math.sin(a)) * side
+    const px = f[0] + vx * age, py = Math.max(floorY, f[1] + vy * age - 7 * age * age), pz = f[2] + vz * age
+    const hex = i % 5 === 0 ? 0xe8e4d8 : i % 3 === 0 ? 0xb4dcb0 : TOSS.shards
+    fxBox(px, py, pz, px + vx * 0.025, Math.max(floorY, py + (vy - 14 * age) * 0.025), pz + vz * 0.025, sz, hex, Math.min(1, (0.4 - age) * 4))
+  }
+  if (age < 0.1) fxGlow(f[0], f[1], f[2], 0.35 + age * 1.5, 0xdff2d8, (1 - age / 0.1) * 0.6)
+}
+const fxPools = [...effectSources, effectPool, slashPool, whipPool, ringPool, wordPool, inkOrbPool, tossPool]
 
 const FX_WAIT_MAX = 32
 // A queued hit drained later than this after a long stall still draws, but its sound is dropped so a backlog doesn't start all at once.
@@ -55140,6 +55241,8 @@ function drawTracers(t, me, others, viewId) {
         if (p[0] === 3) { if (activeLook !== 'ink') { const g = glowMesh(p[5], p[6], 0); if (g) { g.position.set(p[1], p[2], p[3]); g.scale.set(p[4] * 2, p[4] * 2, 1); g.quaternion.set(-0.7071068, 0, 0, 0.7071068) } } continue }
         if (p[0] === 2) activeLook === 'ink' ? fxOrb(p[1], p[2], p[3], p[4] * 0.8, p[5], p[6] * k, 1) : fxGlow(p[1], p[2], p[3], p[4] * 2, p[5], p[6] * k, 0)
         else p[0] === 5 ? debrisPut(p, k) : p[0] === 4 ? smokePut(p[1], p[2], p[3], p[4], p[5], p[6] * k, p[7], p[8], p[9], p[10]) : p[0] ? fxOrb(p[1], p[2], p[3], p[4], p[5], p[6] * k, p[7]) : fxBox(p[1], p[2], p[3], p[4], p[5], p[6], p[7], p[8], p[9] * k) } continue }
+    if (f[7] === 14) { tossDraw(o, f, t); continue }
+    if (f[7] === 15) { tossShatter(o, f, t); continue }
     if (f[7] === 12) { shellDraw(f, t - o.born); continue }
     if(f[7]===10){drawChainChips(f,(t-o.born)/1000);continue}
     if (f[7] === 9) {
@@ -61256,7 +61359,7 @@ function clearSession() {
   NET.roster.clear(); rosterSeen = 0
   try { if (NET.peer) NET.peer.destroy() } catch (e) { reportError('net', 'clearPeerDestroy', e, 'expected') }
   NET.peer = null
-  NET.buf.length = 0; NET.snapPk = []; NET.snapTw = null; NET.pkAt = NET.twAt = 0; tracers = []; tracersDrawn = 0; liveTracers = []; NET.fxWait = []; fxLater.length = 0
+  NET.buf.length = 0; NET.snapPk = []; NET.snapTw = null; NET.pkAt = NET.twAt = 0; tracers = []; tracersDrawn = 0; liveTracers = []; NET.fxWait = []; fxLater.length = 0; clearTosses()
   NET.tracks.clear()
   NET.sendRing.length = 0
   GAME.lifecycle.sessionEnd()
@@ -62039,6 +62142,7 @@ const HOST_PHASES = {
     vehicleTick(all, credit, touch, dt)
     simLap('ap vehicle', s)
     if (charges.length) { s = profT(); chargeTick(all, dt, credit); profLap('ap charge', s) }
+    if (tossLive) { s = profT(); tossTick(all, dt, credit); profLap('ap toss', s) }
     profHooks(hostHooks.after, 'after', t)
   },
 }
@@ -67401,7 +67505,7 @@ function dealDraw(id, state, t) {
   if (!B) return
   const a = avatars.get(id)
   if (!a) return
-  const T = isHost ? now() : NET.renderT, s = perfSays.get(id), up = !!state && !(state.dead > 0) && a.mesh.visible
+  const T = isHost ? now() : NET.renderT, s = perfSays.get(id), up = !!state && !(state.dead > 0) && avatarBodyVisible(a)
   if (s && s.g && !s.shown && T >= s.at) {
     s.shown = true
     if (up && T - s.at < 1500) { a.sayAt = s.at; playVoice('Dealer', DEAL_G[s.g - 1], s.n, { at: perfPlace(a.mesh.position), cat: 'world' }) }
@@ -67623,7 +67727,7 @@ function bodyState(id, st, t) {
   if (was !== undefined && was !== on && !(st.dead > 0)) {
     a.chgAt = t
     const p = a.mesh.position
-    if (a.mesh.visible) burst('dust', p.x, p.y + 0.2, p.z, 0, 1, 0, 0xe7e4db, 0.9)
+    if (avatarBodyVisible(a)) burst('dust', p.x, p.y + 0.2, p.z, 0, 1, 0, 0xe7e4db, 0.9)
     sfxPlay('Disguise change', id === NET.myId ? null : { x: p.x, y: p.y, z: p.z }, 'world', 0.8)
     if (id === NET.myId) kick(0.04, p.x, p.y, p.z, 9, 160)
   }
@@ -67786,7 +67890,7 @@ function bodyDraw(id, st, t, dt, view = null, fade = 1) {
   const inhale = smoothS(s, 0.9, 1.5) * (1 - smoothS(s, 2.7, 3.1)), exhale = s > 2.9 && s < 4.3
   const lit = smoothS(s, 0.15, 0.5) * (1 - smoothS(s, 1.95, 2.4)), heat = smoothS(s, 0.5, 1.1) * (1 - smoothS(s, 2.6, 3.6))
   const flick = 0.85 + 0.15 * Math.sin(t * 0.045)
-  const shown = view ? 1 : fade
+  const shown = view ? 1 : avatarBodyVisible(a) ? fade : 0
   P.visible = shown > 0.05; L.visible = lit > 0.02 && shown > 0.05
   U.tongue.visible = flameOn
   U.tongue.scale.set(flick, 1 + 0.05 * Math.sin(t * 0.06 + 1), flick); U.tongue.rotation.z = 0.12 * Math.sin(t * 0.023)
@@ -67824,7 +67928,7 @@ function bodyDraw(id, st, t, dt, view = null, fade = 1) {
   L.updateMatrixWorld(true)
   lamp.copy(L.position); lamp.y += (F.hood + 0.008) * ls
   pipeE.set(0, 0, F.bulb + 0.002).applyQuaternion(P.quaternion).multiplyScalar(sc).add(bowl)
-  if (a.mesh.visible) {
+  if (avatarBodyVisible(a)) {
     const far = view || !camera ? 0 : camera.position.distanceTo(bowl) * Math.tan(camera.fov * Math.PI / 360) * 0.035
     if (far > 0.03) pipeT.copy(camera.position).sub(bowl).setLength(0.14); else pipeT.set(0, 0, 0)
     if (flameOn) burst('flare', lamp.x + pipeT.x, lamp.y + pipeT.y, lamp.z + pipeT.z, 0, 1, 0, 0xffa24a, Math.max(0.03, far * 0.8) * flick)
@@ -67834,7 +67938,7 @@ function bodyDraw(id, st, t, dt, view = null, fade = 1) {
   if (view) fwd.set(0, 0, -1).transformDirection(view.matrixWorld)
   a.smkAcc = (a.smkAcc || 0) + dt * (exhale ? 34 * Math.sin(Math.PI * clamp((s - 2.9) / 1.4, 0, 1)) + 6 : inhale > 0.2 ? 5 : 0)
   const live = a.puffs = (a.puffs || []).filter(e => e > t)
-  while (a.smkAcc >= 1 && a.mesh.visible) {
+  while (a.smkAcc >= 1 && avatarBodyVisible(a)) {
     a.smkAcc -= 1
     if ((live.length + 1) * F.burst > F.cap) { a.smkAcc = 0; break }
     live.push(t + F.life)
@@ -92931,7 +93035,7 @@ const FACE_MS = 400, FACE_RATE = 14, FACE_MOVE = 0.5, FACE_FIX_S = 0.15, FACE_TI
 const FACE_PUNCH = { rate: 30, ok: 0.17, max: 0.05 }, HAY_HOLD = 0.76
 const FACE_TURN = { attack: 0.7, ease: 0.52, floor: 0.12 }
 function faceFire(f, at) {
-  if (f[7] === 4 || f[7] === 5 || f[7] === 6 || f[7] === 9 || f[7] === 10 || f[7] === 12) return
+  if (f[7] === 4 || f[7] === 5 || f[7] === 6 || f[7] === 9 || f[7] === 10 || f[7] === 12 || f[7] === 15) return
   const c = SIM && isHost ? SIM.players.get(f[8]) : VIEW.actorById(f[8]), G = GUNS[f[6]]
   if (!c) return
   if (f[9] === 1) {
