@@ -60512,7 +60512,7 @@ function clearSession() {
   setRoomTag(false)
   if (ENV.isPage) clearHistory()
   for (const id of [...avatars.keys()]) dropAvatar(id)
-  NET.predicted = null; NET.haveT = false; NET.renderT = 0; NET.predLost = false; carrierOff = null; seatClaim = seatLeft = null
+  NET.predicted = null; NET.haveT = false; NET.renderT = 0; NET.predLost = false; carrierOff = null; carrierCand = null; seatClaim = seatLeft = null
   NET.snapArr = []; NET.snapLastT = 0; NET.snapGap = 1000 / 30; NET.offBase = 0; NET.interpD = INTERP_MS; NET.viewAt = null; NET.viewLast = -Infinity; NET.viewLeads.length = 0; NET.viewObjT = NaN; NET.viewObjL = null; NET.viewFxArr = null; NET.viewFxN = 0
   NET.connected = false; isHost = false; NET.myId = 0
   dropSim()
@@ -86199,7 +86199,7 @@ const carriers = new Map(), carrierBodies = new Map()
 let carrierKeys = null
 const carrierIndex = id => (carrierKeys ||= [...carriers.keys()].sort()).indexOf(id)
 const carrierNumbered = n => Number.isInteger(n) && n >= 0 ? carriers.get((carrierKeys ||= [...carriers.keys()].sort())[n]) : undefined
-let carrierT = 0, carrierOff = null, carrierSnapT = NaN, carrierPredT = NaN, carrierPredPrev = NaN, carrierTick = 0, carrierLed = false
+let carrierT = 0, carrierOff = null, carrierFresh = false, carrierCand = null, carrierSnapT = NaN, carrierPredT = NaN, carrierPredPrev = NaN, carrierTick = 0, carrierLed = false
 function carrierAdd(spec) {
   carrierDel(spec.id); carrierKeys = null
   const c = { radius: 80, volume: [], parts: [], ...spec, chunks: null, memoT: NaN, memo: null }
@@ -86426,13 +86426,13 @@ function carrierCarry(c, dt) {
   return c.carryV
 }
 function carrierLead() {
-  if (carrierOff === null) carrierOff = NET.renderT + (NET.interpD || INTERP_MS) + Math.max(rtt, 0) - tickAt
+  if (carrierOff === null) { carrierOff = NET.renderT + (NET.interpD || INTERP_MS) + Math.max(rtt, 0) - tickAt; carrierFresh = true; carrierCand = null }
   return tickAt + carrierOff
 }
 function carrierRebase(c, t) {
-  if (!Number.isFinite(carrierSnapT) || !Number.isFinite(t) || Math.abs(t - carrierSnapT) > 1000) return NaN
+  if (!Number.isFinite(carrierSnapT) || !Number.isFinite(t) || Math.abs(t - carrierSnapT) > 5000) return NaN
   const hit = carrierAt(c.x, c.y, c.z, carrierSnapT + TICK * 1000), k = hit?.c
-  if (!k || k.lair || k.boat !== undefined || !k.chunks) return NaN
+  if (!k || k.lair || k.boat !== undefined || !k.chunks || !k.rail && Math.abs(t - carrierSnapT) > 1000) return NaN
   const a = k.pose(carrierStateT(k, carrierSnapT)), b = k.pose(carrierStateT(k, t))
   if (!a || !b) return NaN
   const W = carrierWorld(b, ...carrierLocal(a, c.x, c.y, c.z)), pa = carrierPointV(a, c.x, c.z, c.y), pb = carrierPointV(b, W[0], W[2], W[1])
@@ -86440,10 +86440,19 @@ function carrierRebase(c, t) {
   restoreChar(c, W[0], W[1], W[2], r[0] + pb[0], r[1] + pb[1], r[2] + pb[2])
   return t + TICK * 1000
 }
+const CARRIER_STEP_MS = 400, CARRIER_STEP_CONFIRM = 3
+// A late input reads as a positive step: any normal reading ends it, and only inputs predicted after it can confirm it.
 function carrierLearn(snapT, e) {
   if (!Number.isFinite(snapT) || !Number.isFinite(e?.ct) || carrierOff === null) return
-  const err = snapT - (e.ct + (Number.isFinite(e.co) ? carrierOff - e.co : 0))
-  carrierOff += Math.abs(err) > 400 ? err : clamp(err, -60, 60) * 0.15
+  const err = snapT - (e.ct + (Number.isFinite(e.co) ? carrierOff - e.co : 0)), fresh = carrierFresh
+  carrierFresh = false
+  if (carrierCand) {
+    if (err <= CARRIER_STEP_MS) carrierCand = null
+    else if (!(e.seq > carrierCand.seq) || ++carrierCand.n < CARRIER_STEP_CONFIRM) return
+    else { carrierCand = null; carrierOff += err; return }
+  }
+  if (err > CARRIER_STEP_MS && !fresh) { carrierCand = { seq: NET.outSeq, n: 0 }; return }
+  carrierOff += Math.abs(err) > CARRIER_STEP_MS ? err : clamp(err, -60, 60) * 0.15
 }
 let carrierShiftAt = 0
 function carrierShift(me, d, subT = 0) {
