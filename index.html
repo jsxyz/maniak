@@ -3903,12 +3903,11 @@ function rigHitDefer(list, t) {
   for (const f of list) if (!f.lagged && f[9] !== 1 && f[7] !== 11 && f[8] >= BOT_ID0 && GUNS[f[6]]?.melee) {
     const k = f[8] + ':' + f[6]; if (!(lag ||= new Map()).has(k)) lag.set(k, rigHitLag(f, t)) }
   if (!lag || ![...lag.values()].some(v => v > 20)) return list
-  const guns = new Map(), keep = [], shot = new Set(), hits = []
-  for (const [k, v] of lag) if (v > 20) guns.set(+k.split(':')[1], v)
-  for (const f of list) { const v = f[7] !== 11 && f[9] !== 1 && lag.get(f[8] + ':' + f[6]); if (v > 20) hits.push([f[3], f[5], v]) }
-  const goreLag = f => { let m; for (const [x, z, v] of hits) if (Math.hypot(f[0] - x, f[2] - z) < 1.5) m = Math.max(m ?? 0, v); return m }
+  const keep = [], shot = new Set(), hits = []
+  for (const f of list) if (f[7] !== 11 && f[9] !== 1) hits.push([f.length > 14 ? f[12] : f[3], f.length > 14 ? f[14] : f[5], lag.get(f[8] + ':' + f[6]) || 0])
+  const goreLag = f => { let best = 1.5, v = 0; for (const [x, z, l] of hits) { const d = Math.hypot(f[0] - x, f[2] - z); if (d < best) { best = d; v = l } } return v }
   for (const f of list) {
-    const v = f[7] === 11 ? guns.get(f[6]) ?? goreLag(f) : f[9] !== 1 && lag.get(f[8] + ':' + f[6])
+    const v = f[7] === 11 ? goreLag(f) : f[9] !== 1 && lag.get(f[8] + ':' + f[6])
     if (!(v > 20)) { keep.push(f); continue }
     f.lagged = true; fxLater.push([t + v, f])
     const a = f[7] !== 11 && avatars.get(f[8])
@@ -3928,7 +3927,7 @@ function hitHoldFor(p, r, t) {
   let ms = 0
   const near = f => f[8] >= BOT_ID0 && f[9] !== 1 && f[7] !== 11 && GUNS[f[6]]?.melee && Math.hypot(f[3] - p.x, f[5] - p.z) < r
   for (const [d, f] of fxLater) if (near(f)) ms = Math.max(ms, d - t)
-  if (isHost) { for (const f of tracers) if (near(f)) ms = Math.max(ms, rigHitLag(f, t)) }
+  if (isHost) { for (let i = tracersDrawn; i < tracers.length; i++) if (near(tracers[i])) ms = Math.max(ms, rigHitLag(tracers[i], t)) }
   else for (const e of NET.fxWait) for (const f of e.fx) if (near(f)) ms = Math.max(ms, e.t - NET.renderT + rigHitLag(f, t))
   return ms
 }
@@ -3940,13 +3939,15 @@ function hpDrawn(me, t) {
   S.cid = me.cid
   return S.v
 }
+const RIG_CONTACT_HOLD = 0.12
 function rigWindKnots(G, d, s, A, go) {
-  const [, w0, w1, w2, , mid = []] = G.wind, c = rigContact(G), due = s - TICK
+  const [, w0, w1, w2, , mid = []] = G.wind, c = rigContact(G)
   const K = [[0, w0], [A, w1], ...mid.map(([u, v]) => [A + u * go, v])]
-  if (c === undefined) return [...K, [due, w2]]
-  const sp = G.strike[2] ?? 1, top = due - Math.max(0, c - w2) / sp
-  return [...K.filter(k => k[0] < top).map(([u, v]) => [u, Math.min(v, c)]), ...(c > w2 ? [[top, w2]] : []), [due, c], [due + (d - c) / sp, d]]
+  if (c === undefined) return [...K, [s - TICK, w2]]
+  const sp = G.strike[2] ?? 1, top = s - Math.max(0, c - w2) / sp, on = s + RIG_CONTACT_HOLD
+  return Object.assign([...K.filter(k => k[0] < top).map(([u, v]) => [u, Math.min(v, c)]), ...(c > w2 ? [[top, w2]] : []), [s, c], [on, c], [on + (d - c) / sp, d]], { hold: [s, on] })
 }
+const rigShotPending = a => !isHost && NET.fxWait.some(e => e.fx.some(f => f[9] !== 1 && f[11] !== 1 && avatars.get(f[8]) === a))
 const rigFrom = (M, o, t, next) => !o || o.hit || !M.boxGuard && !rigStrike(M, o.clip.name) && !o.wind ? null : t - o.at < 90 ? o.from || null :
   { clip: o.clip, w: o.drawnW ?? 1, ct: o.wind || M.boxGuard && o.knots ? overCt(o, t) : Math.min(o.clip.duration, o.clock ?? o.t0 + (t - o.at) / 1000 * (o.speed || 1)) }
 function rigStopState(R) {
@@ -47815,7 +47816,9 @@ const swRamp = (t, a, b) => { const x = Math.min(1, Math.max(0, (t - a) / (b - a
 const swBump = (t, a, b) => Math.sin(Math.PI * Math.min(1, Math.max(0, (t - a) / (b - a))))
 function overCt(o, t, a) {
   if (!o.knots) return Math.min(o.clock ?? o.t0 + (a ? rigOverAge(a, o, t) : t - o.at) / 1000 * (o.speed || 1), o.stop ?? Infinity)
-  const e = (a && o.blow ? rigOwnAge(a, o, t) : t - o.at) / 1000, K = o.knots
+  const K = o.knots, H = K.hold
+  let e = (a && o.blow ? rigOwnAge(a, o, t) : t - o.at) / 1000
+  if (H && e >= H[0]) { if (a) o.held = rigShotPending(a); if (!o.held) e += H[1] - H[0] }
   for (let i = 1; i < K.length; i++) if (e < K[i][0]) return K[i - 1][1] + (K[i][1] - K[i - 1][1]) * Math.max(0, e - K[i - 1][0]) / (K[i][0] - K[i - 1][0])
   return K.at(-1)[1]
 }
@@ -58630,7 +58633,7 @@ Object.defineProperty(globalThis, 'gameHooks', { value: Object.freeze({
 }) })
 
 let isHost = false
-let tracers = []
+let tracers = [], tracersDrawn = 0
 const LINK_DEAD_MS = 8000
 let fpsCap = ENV.fpsCap, fpsDrawnAt = 0
 const IDLE_FPS = { menu: 20, menuAway: 10, away: 30, quietMs: 2000, sibMenu: 2, sibAway: 2 }
@@ -60334,7 +60337,7 @@ function clearSession() {
   NET.roster.clear(); rosterSeen = 0
   try { if (NET.peer) NET.peer.destroy() } catch (e) { reportError('net', 'clearPeerDestroy', e, 'expected') }
   NET.peer = null
-  NET.buf.length = 0; NET.snapPk = []; NET.snapTw = null; NET.pkAt = NET.twAt = 0; tracers = []; liveTracers = []; NET.fxWait = []; fxLater.length = 0
+  NET.buf.length = 0; NET.snapPk = []; NET.snapTw = null; NET.pkAt = NET.twAt = 0; tracers = []; tracersDrawn = 0; liveTracers = []; NET.fxWait = []; fxLater.length = 0
   NET.tracks.clear()
   NET.sendRing.length = 0
   GAME.lifecycle.sessionEnd()
@@ -90160,6 +90163,7 @@ function stepSim(t) {
   if ((steps || viewIn) && !isHost && NET.connected && NET.predicted) sendHost({ k: 'i', s: NET.lastSeqOut, a: NET.sendRing })
 
   if (isHost && NET.conns.size) {
+    if (tracers.length > tracersDrawn) { if (drawing()) addTracers(tracers.slice(tracersDrawn), t); tracersDrawn = tracers.length }
     let rowsNow = null
     const rowsOf = () => rowsNow ||= [...SIM.players].map(([id, c]) => packPlayer(id, c))
     if (ENV.isSimWorker && steps && [...NET.conns.values()].some(c => c.local && c.viewOn && c.open)) sendSnapshot({ t: tickAt, P: rowsOf(), ...viewEvents() }, true)
@@ -90174,9 +90178,9 @@ function stepSim(t) {
         ...GAME.lifecycle.snapshot(),
         lv: WORLD.levelId, ...levelWire(),
         fx: tracers })
-      if (tracers.length) { if (drawing()) addTracers(tracers, t); tracers = [] }
+      tracers = []; tracersDrawn = 0
     }
-  } else if (isHost && tracers.length) { if (drawing()) addTracers(tracers, t); tracers = [] }
+  } else if (isHost && tracers.length) { if (drawing() && tracers.length > tracersDrawn) addTracers(tracers.slice(tracersDrawn), t); tracers = []; tracersDrawn = 0 }
 
   if (isHost && NET.conns.size && t - SIM.inqAt >= INQ_WINDOW_MS) {
     SIM.inqAt = t
@@ -91337,6 +91341,7 @@ const VIEW = Object.freeze({
 function drawCheckStruck(p, id, me, others, t) {
   const a = avatars.get(id), was = hpSeen.get(id)
   if (a?.mesh && was !== undefined && p.hp < was - 2.5 && !(p.dead > 0)) {
+    if (hitHoldFor(p, 3, t) > 0) return
     const fresh = t - (a.struckAt ?? -Infinity) <= 80
     a.struckAt = t; a.struckDmg = was - p.hp
     let src = null, sd = KNOCK.near
