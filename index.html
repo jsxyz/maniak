@@ -92721,7 +92721,7 @@ const MAP_PAL = { ink: '#080b10', land: '#101419', field: ['#151a14', '#181a15',
   road: { hwy: '#dfd09c', ramp: '#a89a78', boulevard: '#a2987c', avenue: '#8a8268', diag: '#b8a672', street: '#58554b', plain: '#524f46', lane: '#424039', alley: '#32312c' },
   ico: { club: '#c96b7c', liquor: '#d69a4e', conv: '#58b4c0', theatre: '#d8b86a', cathedral: '#d8b86a', hotel: '#d8b86a', park: '#6fae7a', site: '#c4885a', prison: '#c97458', dock: '#7fb0c4', dam: '#d8d2be', station: '#e3b04b', airfield: '#eab854' } }
 const MAP_FONT = "'Futura','Century Gothic','Josefin Sans','Trebuchet MS',ui-sans-serif,sans-serif", MAP_TITLE = "'Maniak Display',Impact,'Arial Black',sans-serif"
-const MAP_ZOOM = { max: 3, fit: 0.72 }, MAP_MS = { free: 20000, plan: 5, slice: 6, show: 900, ready: 10000, idle: 1500 }, MAP_PX = { screen: 3.2e6, tile: 4.2e6, tileLow: 1.7e6 }, MAP_AREA_R = 6000
+const MAP_ZOOM = { max: 3, fit: 0.72 }, MAP_MS = { free: 20000, plan: 5, slice: 6, show: 900, ready: 10000, idle: 1500, add: 2 }, MAP_PX = { screen: 3.2e6, tile: 4.2e6, tileLow: 1.7e6 }, MAP_AREA_R = 6000
 const MAP_NATIVE = new Set(['highways', 'channels', 'water', 'rings'])
 const MAP_WORDS = ['Aurora', 'Meridian', 'Zenith', 'Orchid', 'Cobalt', 'Lantern', 'Marlowe', 'Verity', 'Halcyon', 'Sable', 'Garnet', 'Vesper', 'Quill', 'Ember', 'Pelham', 'Corbin', 'Dunmore', 'Larkin', 'Ashby', 'Fenwick', 'Gilded', 'Hartley', 'Ivory',
   'Juniper', 'Kestrel', 'Linden', 'Mercer', 'Nolan', 'Onyx', 'Prism', 'Radiant', 'Sterling', 'Tiber', 'Umber', 'Vandyke', 'Whitlock', 'Yarrow', 'Alder', 'Beacon', 'Crescent', 'Eclipse', 'Fairmont', 'Galena', 'Harlan', 'Iris', 'Jasper', 'Kingsley',
@@ -93103,7 +93103,7 @@ function* mapBuildSteps(seed, S, onCore) {
       for (const c of m.courts) D.courts.push(c)
       for (const c of m.alleys) D.alleys.push(c)
       for (const c of m.pools) D.pools.push(c)
-      if (mapShouldYield()) { if (performance.now() - shownAt > MAP_MS.show) { mapRingsShown(D); shownAt = performance.now() } yield }
+      if (mapShouldYield()) { if (performance.now() - shownAt > MAP_MS.show) { yield* mapRingsShownSteps(D); shownAt = performance.now() } yield }
     }
   }
   ;['roads', 'courts', 'alleys', 'pools'].forEach((n, q) => { D[n].length = base[q] })
@@ -93170,13 +93170,29 @@ function mapPumpPlan(budgetMs) {
   while (!P.done && performance.now() - t0 < budgetMs) P.step()
 }
 const mapRingFocus = () => UI.mapOpen ? { x: UI.mapView.cx, z: UI.mapView.cz } : mapMe || { x: 0, z: 0 }
-function mapRingsShown(D) {
+function* mapRingsShownSteps(D) {
   if (UI.mapData !== D) return
-  mapTilesDirty()
-  if (!UI.mapWorker || !UI.mapWReady || !UI.mapSent) return
-  const add = { t: 'add' }
-  for (const n of ['roads', 'courts', 'alleys', 'pools', 'huts']) { add[n] = D[n].slice(UI.mapSent[n]); UI.mapSent[n] = D[n].length }
-  try { UI.mapWorker.postMessage(add) } catch (e) { reportError('map', 'workerAdd', e, 'warn') }
+  const w = UI.mapWorker
+  if (!w || !UI.mapWReady || !UI.mapSent) { mapTilesDirty(); return }
+  const names = ['roads', 'courts', 'alleys', 'pools', 'huts'], from = names.map(n => UI.mapSent[n]), to = names.map(n => D[n].length)
+  names.forEach((n, i) => { UI.mapSent[n] = to[i] })
+  let k = 0, cap = 256
+  for (;;) {
+    const add = { t: 'add', part: true }
+    for (let left = cap; k < names.length && left > 0;) {
+      const n = names[k], m = Math.min(to[k], from[k] + left)
+      add[n] = D[n].slice(from[k], m); left -= m - from[k]; from[k] = m
+      if (from[k] >= to[k]) k++
+    }
+    if (k >= names.length) add.part = false
+    const t0 = performance.now()
+    try { w.postMessage(add) } catch (e) { reportError('map', 'workerAdd', e, 'warn'); break }
+    cap = clamp(Math.round(cap * MAP_MS.add / Math.max(performance.now() - t0, 0.05)), 32, 65536)
+    if (!add.part) break
+    yield
+    if (UI.mapWorker !== w || UI.mapData !== D) break
+  }
+  if (UI.mapData === D) mapTilesDirty()
 }
 function mapEnsure() {
   if (!UI) return
@@ -93880,16 +93896,20 @@ function mapWorkerUpdateRings() {
   try { UI.mapWorker.postMessage({ t: 'rings', roads: UI.mapData.roads, courts: UI.mapData.courts, alleys: UI.mapData.alleys, pools: UI.mapData.pools, huts: UI.mapData.huts, labels: UI.mapData.labels, ringsReady: !!UI.mapData.ringsReady }) } catch (e) { reportError('map', 'workerUpdateRings', e, 'warn') }
 }
 function mapWorkerMain() {
+  let addQ = []
   self.onmessage = async e => {
     const m = e.data
     try {
       if (m.t === 'init') {
-        D = m.D; D.band.cv = m.bandBmp; FAUST.world = m.world
+        D = m.D; D.band.cv = m.bandBmp; FAUST.world = m.world; addQ = []
         self.postMessage({ t: 'ready' })
       } else if (m.t === 'rings' && D) {
-        D.roads = m.roads; D.courts = m.courts; D.alleys = m.alleys; D.pools = m.pools; D.huts = m.huts; D.labels = m.labels; D.ringsReady = m.ringsReady
+        D.roads = m.roads; D.courts = m.courts; D.alleys = m.alleys; D.pools = m.pools; D.huts = m.huts; D.labels = m.labels; D.ringsReady = m.ringsReady; addQ = []
       } else if (m.t === 'add' && D) {
-        for (const n of ['roads', 'courts', 'alleys', 'pools', 'huts']) for (const x of m[n]) D[n].push(x)
+        addQ.push(m)
+        if (m.part) return
+        for (const a of addQ) for (const n of ['roads', 'courts', 'alleys', 'pools', 'huts']) if (a[n]) for (const x of a[n]) D[n].push(x)
+        addQ = []
       } else if (m.t === 'paint') {
         mapSize = m.size; mapMe = m.me; mapPlaces = new Map(m.places)
         const cv = new OffscreenCanvas(Math.max(1, Math.round(m.CW * m.sc)), Math.max(1, Math.round(m.CH * m.sc))), g = cv.getContext('2d')
