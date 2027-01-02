@@ -30955,8 +30955,7 @@ const background = (() => {
   const livePlay = () => typeof NET.phase !== 'undefined' && NET.phase === 'playing' && !(typeof startingGame !== 'undefined' && startingGame) && !(landingBusy()) && !(loadRush())
   const uploadCapKB = () => (peerPlaying() || !loadRush() && !ENV.focused()) ? UPLOAD_AWAY_KB : livePlay() ? UPLOAD_LIVE_KB : UPLOAD_KB
   const gpuEvent = e => { gpuLog.push({ t: Math.round(performance.now()), i: frameNo + 1, ...e }); if (gpuLog.length > 3000) gpuLog.shift() }
-  const UPLOAD_KB = 4096, UPLOAD_LIVE_KB = 1024, LOAD_AWAY_MS = 20, UPLOAD_AWAY_KB = 256, PEND_YIELD_MAX = 1, PEND_MAX = 8, LEASE_MS = 800, GPU_PHASE = /warm|upload|shadow|menu hold|^compile draw/, YIELD_DUTY = 10, YIELD_MIN_MS = 16, YIELD_SIB_DUTY = 2, YIELD_SIB_MAX_MS = 50, SIB_BATCH = 3, PLAY_BATCH = 4, UP_HOLD_FRAMES = 6
-  let strict = false
+  const UPLOAD_KB = 4096, UPLOAD_LIVE_KB = 1024, LOAD_AWAY_MS = 20, UPLOAD_AWAY_KB = 256, PEND_YIELD_MAX = 1, PEND_MAX = 8, LEASE_MS = 800, GPU_PHASE = /warm|upload|shadow|menu hold|^compile draw/, YIELD_DUTY = 10, YIELD_MIN_MS = 16, PLAY_BATCH = 4, UP_HOLD_FRAMES = 6
   const leases = new Map()
   const leaseBusy = () => { const n = realNow(); for (const [k, u] of leases) if (u <= n) leases.delete(k); return leases.size > 0 }
   const leasePost = ms => { try { if (typeof peerChan !== 'undefined' && peerChan) peerChan.postMessage({ k: ms ? 'lease' : 'free', id: PEER.id, ms }) } catch (e) { reportError('perf', 'leasePost', e, 'expected') } }
@@ -31071,11 +31070,10 @@ const background = (() => {
     const gated = !rush && !rest && !soft && fenceOn && signaledFrame < gateFrame && gateHeld < 120 && realNow() - gateAt < 100
     if (gated) { if (!inFrame) gateHeld++; stats.gated = (stats.gated || 0) + 1 }
     else if (!rest && !inFrame) gateHeld = 0
-    const yieldGpu = peerPlaying()
-    strict = yieldGpu && peerStrict()
+    const yieldGpu = gpuYield()
     yielding = yieldGpu
     if (yieldGpu) heldAt = realNow()
-    gpuPause = rest || gated || yieldGpu && (realNow() < yieldUntil || gpuWaiting >= (strict ? PEND_YIELD_MAX : SIB_BATCH) || leaseBusy())
+    gpuPause = rest || gated || yieldGpu && (realNow() < yieldUntil || gpuWaiting >= PEND_YIELD_MAX || leaseBusy())
     const fast = play && !inFrame && !onlyLook && !rush && camFast(), fastLeft = fast && jsAvg < bgPeriod * 0.95 ? fastBudget() - (lastFr?.js || 0) : Infinity
     let fastHeld = false
     const fair = !(fastLeft < Infinity) && !inFrame && !onlyLook && !rush && !hostLoading && !hidden && livePlay() && fairTurn && (lastFr?.js || 0) >= 11
@@ -31131,7 +31129,7 @@ const background = (() => {
         } catch (e) { finish(j, false, e) }
         if (yielding && gpuWork() !== w0) {
           const now = realNow(); yieldAccMs += now - t; yieldAccKB += gpuOpen.upKB - k0
-          if (gpuOpen.links + gpuOpen.shaders !== l0 || yieldAccMs >= YIELD_BATCH_MS || yieldAccKB >= YIELD_BATCH_KB) { yieldUntil = Math.max(yieldUntil, now + (strict ? Math.max(YIELD_MIN_MS, yieldAccMs * YIELD_DUTY) : Math.min(YIELD_SIB_MAX_MS, Math.max(YIELD_MIN_MS, yieldAccMs * YIELD_SIB_DUTY)))); gpuPause = true; if (!gpuWaiting) leasePost(Math.max(YIELD_MIN_MS, yieldAccMs * 3)); yieldAccMs = 0; yieldAccKB = 0 }
+          if (gpuOpen.links + gpuOpen.shaders !== l0 || yieldAccMs >= YIELD_BATCH_MS || yieldAccKB >= YIELD_BATCH_KB) { yieldUntil = Math.max(yieldUntil, now + Math.max(YIELD_MIN_MS, yieldAccMs * YIELD_DUTY)); gpuPause = true; if (!gpuWaiting) leasePost(Math.max(YIELD_MIN_MS, yieldAccMs * 3)); yieldAccMs = 0; yieldAccKB = 0 }
         }
         const stepMs = realNow() - t;
         j.lastMs = stepMs;
@@ -31283,9 +31281,8 @@ const background = (() => {
     get fastCam() { return camFast() },
     get camSpeed() { return camV },
     get yielding() { return yielding },
-    get strict() { return strict },
     lease(d) { if (d.ms > 0) leases.set(d.id, realNow() + Math.min(d.ms, LEASE_MS)); else leases.delete(d.id) },
-    get pendCap() { return yielding ? (strict ? PEND_YIELD_MAX : SIB_BATCH) : livePlay() ? PLAY_BATCH : PEND_MAX },
+    get pendCap() { return yielding ? PEND_YIELD_MAX : livePlay() ? PLAY_BATCH : PEND_MAX },
   }
 })()
 GAME.background = background
@@ -31509,7 +31506,7 @@ function* compileObjects(root, cam = camera, target = scene, setup = null, lit =
     const rush = loadRush(), maxBatch = background.yielding ? 1 : rush ? 8 : 1
     if (made && !softGL() && (heavy || made >= maxBatch) || realNow() - t0 > (rush ? 10 : 1.5)) {
       if (pend) { if (pendAdd(pend, batch)) yield* pendRoom(pend); else yield } else if (batch.length) yield Promise.all(batch); else yield
-      if (made && !rush && (background.strict || !background.yielding) && (background.frames(1)[0]?.ms || 0) >= QUIET_FRAME_MS) yield* quietFrames()
+      if (made && !rush && (background.frames(1)[0]?.ms || 0) >= QUIET_FRAME_MS) yield* quietFrames()
       batch = []; made = 0; heavy = false; t0 = realNow()
     }
   }
@@ -59109,6 +59106,7 @@ function peerTick() {
 }
 function peerStrict() { return performance.now() - peerAt < PEER.hold }
 function sibPlaying() { return !PEER.noYield && peerStrict() }
+function gpuYield() { return ENV.isPage && !PEER.noYield && (PEER.away || !ENV.focused()) && peerStrict() }
 function peerPlaying() { if (!ENV.isPage) return false; const t = performance.now(); return !PEER.noYield && (PEER.away || !ENV.focused()) && (t - peerAt < PEER.hold || t - sibAt < PEER.hold) }
 const idleHeld = new Set()
 if (ENV.isPage) {
