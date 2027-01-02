@@ -4224,7 +4224,7 @@ function rigAnimate(a, want, dt, t) {
     name = K[R.gait]; rate = clamp(v / (P[R.gait] * H), lo, hi)
   }
   if (M.dances && name === K.idle && !(a.dying >= 0)) { name = perfDance(a); fade = 0.35 }
-  if (R.over?.land && t - R.over.at > LAND_CANCEL.hold && v > 0.6 && (R.brakeDv ?? 0) > LAND_CANCEL.dv && !(R.over.until <= t + LAND_CANCEL.fade)) R.over.until = t + LAND_CANCEL.fade
+  if (R.over?.land && t - R.over.at > LAND_CANCEL.hold && v > 0.6 && (R.brakeDv ?? 0) > LAND_CANCEL.dv && (R.coastT ?? Infinity) >= LAND_CANCEL.coast && !(R.over.until <= t + LAND_CANCEL.fade)) R.over.until = t + LAND_CANCEL.fade
   if (R.over?.settle && (name !== K.idle || airborne || !a.halt)) { const out = a.halt ? 150 : 60; if (airborne) R.over = null; else if (!(R.over.until <= t + out)) R.over.until = t + out }
   if (airborne && !R.wasAir) { R.airAt = t; R.airVyMin = 0 }
   if (airborne) R.airVyMin = Math.min(R.airVyMin || 0, a.airVy || 0)
@@ -4361,6 +4361,7 @@ function rigAnimate(a, want, dt, t) {
   R.lungeT = stepAge >= 0 && stepAge < lead + 0.18 ? stepAge / lead : R.hayStood && a.hayAge > 0.22 && a.hayAge < 0.62 ? (a.hayAge - 0.22) / 0.2 : -1
   R.lungeK = R.lungeT >= 0 && R.over && rigStrike(M, R.over.clip.name) ? 1 : 0
   R.stand = (R.stand ?? 0) + ((R.name === K.idle ? 1 : 0) - (R.stand ?? 0)) * Math.min(1, dt * 12)
+  if (R.lastOver !== R.over) { const p = R.lastOver; if (p?.land && R.over && !R.over.full && a.dying < 0 && !airborne) R.legHold = { clip: p.clip, ct: Math.min(p.clip.duration, overCt(p, t, a)), at: t, w: p.w ?? 1 }; R.lastOver = R.over }
   let overW = 0
   if (R.over && a.dying < 0) {
     const o = R.over, ct = overCt(o, t, a), d = o.clip.duration, body = !o.full && rigStrike(M, o.clip.name)
@@ -4382,6 +4383,7 @@ function rigAnimate(a, want, dt, t) {
     if (w > 0.001) rigPosture(R, M.posture.bones, w)
   }
   if (M.stops) rigStopLean(R, t, a.dying < 0 && !down && !stag && !airborne && !swimReq && !hold, R.over && !R.over.settle ? 1 - overW : 1)
+  if (R.legHold) { const e = (t - R.legHold.at) / LAND_BRACE.legMs; if (e >= 1 || a.dying >= 0 || airborne || down) R.legHold = null; else rigPose(R, R.legHold.clip, R.legHold.ct, R.legHold.w * (1 - e * e * (3 - 2 * e)), RIG_LOWER) }
   R.overLift = overA === null ? 0 : overMark(a, R, airborne, hold) - overA
   if (R.over && a.dying < 0) {
     const o = R.over, fx = SWING_FX[o.clip.name]
@@ -47653,8 +47655,9 @@ function drawRunTrail(a, moving, t, id = 0, ticked) {
 
 const LAND_MS = 600
 const HARD_LAND = { from: 20, full: 45 }
-const LAND_CANCEL = { hold: 120, fade: 150, dv: -3 }
-const LAND_BRACE = { ct: 0.5, v: 0.6, max: 1400, late: 0.05 }
+const LAND_CANCEL = { hold: 120, fade: 150, dv: -3, coast: 0.2 }
+const LAND_BRACE = { ct: 0.5, v: 0.6, max: 1400, late: 0.05, legMs: 130, rise: 1.5 }
+const V_EASE = { rise: 0.15, fall: 0.04, band: 0.5 }
 function rigLandBrace(a, R, t, v, airborne) {
   const o = R.over, ct = overCt(o, t, a)
   if (!o.braceDone && a.halt && !airborne && v > LAND_BRACE.v && t - o.at < LAND_BRACE.max && !(o.until <= t)) {
@@ -47662,7 +47665,9 @@ function rigLandBrace(a, R, t, v, airborne) {
     return
   }
   if (!o.braced || a.holdFrom !== undefined && t < (a.holdTo || 0)) return
-  o.braced = false; o.braceDone = true; o.stop = undefined; o.at = t - (ct - o.t0) / (o.speed || 1) * 1000; o.ramp = 1
+  o.braced = false; o.braceDone = true; o.stop = undefined
+  if (a.halt && !airborne) o.speed = Math.min(o.speed || 1, LAND_BRACE.rise)
+  o.at = t - (ct - o.t0) / (o.speed || 1) * 1000; o.ramp = 1
   if (!a.halt || airborne) o.until = Math.min(o.until ?? Infinity, t + LAND_CANCEL.fade)
 }
 const HOLD_TILT = { dive: -Math.PI, hover: 0, ascend: 0, descend: 0, fly: FLY_TILT }
@@ -47919,7 +47924,7 @@ function setAnim(id, want, dt, t, hold, still, ticks, shift) {
       const cv = !carriers.size ? null : ticks[i]?.cv || carrierVelAt(x, y, z), cx = cv ? cv[0] * h : 0, cz = cv ? cv[2] * h : 0
       a.cv = cv
       const rl = ticks[i]?.rel, d = !a.at ? 0 : ticks[i].fresh ? Infinity : rl ? Math.hypot(rl[0], rl[1]) * h : Math.hypot(x - a.at.x - cx, z - a.at.z - cz)
-      if (d < 240 * Math.max(h, TICK)) a.v += (d / Math.max(h, 1e-3) - a.v) * timeShare(h, id >= BOT_ID0 || (d < 0.6 * h || a.v < 0.6) ? 1 : TICK / 0.15)
+      if (d < 240 * Math.max(h, TICK)) a.v += (d / Math.max(h, 1e-3) - a.v) * timeShare(h, id >= BOT_ID0 || a.v < 0.6 || !a.halt && d < 0.6 * h ? 1 : TICK / (a.halt && !(a.moveState >= 2) && d / Math.max(h, 1e-3) < a.v - V_EASE.band ? V_EASE.fall : V_EASE.rise))
       a.stepD = (a.stepD || 0) + (d < 240 * Math.max(h, TICK) ? d : 0); a.stepH = (a.stepH || 0) + h
       if (a.stepH >= 2 * TICK) { a.stepV = a.stepD / a.stepH; a.stepD = a.stepH = 0 }
       ;(a.at ||= new THREE.Vector3()).set(x, y, z)
@@ -47952,7 +47957,7 @@ function setAnim(id, want, dt, t, hold, still, ticks, shift) {
       a.cLoc = null
       if (a.at && h > 1e-4 && !(a.hold === 'sit' && hold !== 'sit')) {
         const d = Math.hypot(x0 - a.at.x, z0 - a.at.z)
-        if (d < 240 * Math.max(h, TICK)) a.v += (d / h - a.v) * timeShare(h, id >= BOT_ID0 ? 1 : TICK / 0.15)
+        if (d < 240 * Math.max(h, TICK)) a.v += (d / h - a.v) * timeShare(h, id >= BOT_ID0 ? 1 : TICK / (a.halt && !(a.moveState >= 2) && d / h < a.v - V_EASE.band ? V_EASE.fall : V_EASE.rise))
         a.stepD = (a.stepD || 0) + (d < 240 * Math.max(h, TICK) ? d : 0); a.stepH = (a.stepH || 0) + h
         if (a.stepH >= 2 * TICK) { a.stepV = a.stepD / a.stepH; a.stepD = a.stepH = 0 }
       }
