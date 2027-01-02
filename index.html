@@ -3500,6 +3500,7 @@ function rigParts(inst, M) {
   const bones = new Map()
   inst.traverse(n => { if (n.isBone) bones.set(n.name, n) })
   const cape = (M.cape || []).map(n => bones.get(n)).filter(Boolean), lods = rigLods(inst), fx = M === MODELS.faust ? faustRigInit(inst, lods) : null
+  if (cape.length) capeArmBase(lods[0], M)
   return { M, inst, bones, lods, lod: -1, mixer: new THREE.AnimationMixer(inst), acts: new Map(), base: null, name: '',
     gait: 'walk', cape, capeRest: cape.map(b => b.quaternion.clone()), capeAt: cape[0]?.position.clone(), capeT: cape.map(() => 0), capeW: cape.map(() => 0), capeG: cape.map(() => 1), capeOff: 0, capeSw: 0, capeSwV: 0, capeL: cape.map(() => new THREE.Vector3()), capeB: new THREE.Vector3(),
     eyeFire: fx?.eyeFire || null, disrobeLods: fx?.disrobeLods || null, disrobed: false,
@@ -5446,6 +5447,7 @@ function rigCape(a, R, dt) {
   if (!R.cape.length || !dt || !capePoints(R)) return
   const n = Math.min(CAPE_SUB_MAX, Math.ceil(dt / CAPE_SUB - 1e-9)), h = Math.min(CAPE_SUB, dt / n)
   for (let i = 0; i < n; i++) rigCapeStep(a, R, dt, h, i === 0, i === n - 1)
+  capeTwistGive(R, dt)
 }
 function rigCapeStep(a, R, dt, h, first, last) {
   const mvNow = Math.max(0, a.v || 0), mvWas = R.capeMv ?? mvNow
@@ -48465,6 +48467,107 @@ function capeAxis(R, k, right) {
   return L
 }
 const CAPE_SWIM_LIFT = [0.22, 0.1, 0.08], CAPE_SWIM_RIPPLE = [0.02, 0.03, 0.04], CAPE_SWIM_WIDTH = [0.5, 0.4, 0.3], CAPE_SWIM_RATE = 3.2, CAPE_SWIM_LAG = 1.1
+const CAPE_ARM_SKIN = 0.01, CAPE_GIVE_EASE = 2, CAPE_GIVE_TOP = 0.45, CAPE_GIVE_MIN = 0.05, CAPE_GIVE_NEAR = 0.002
+const capeStrikeDrawn = R => !!R.over && rigStrike(R.M, R.over.clip.name) && (R.over.drawnW ?? 0) > 0
+const capeArmBases = new WeakMap()
+function capeArmBase(mesh, M) {
+  const g = mesh?.geometry, S = mesh?.skeleton
+  if (!g?.index || !g.attributes.skinIndex || !S) return null
+  if (capeArmBases.has(g)) return capeArmBases.get(g)
+  const sp = S.bones.findIndex(b => b.name === 'spine_03'), SI = g.attributes.skinIndex, SW = g.attributes.skinWeight, P = g.attributes.position, n = P.count
+  const cj = new Set(M.cape.map(c => S.bones.findIndex(b => b.name === c))), armJ = S.bones.map(b => /^(upperarm|lowerarm)_/.test(b.name))
+  const cw = new Float32Array(n), arm = []
+  let yTop = -Infinity, yBot = Infinity, cx = 0, cz = 0, nc = 0, bx = 0, bz = 0, nb = 0
+  for (let i = 0; i < n; i++) {
+    let c = 0, best = -1, bw = 0
+    for (let k = 0; k < 4; k++) { const j = SI.getComponent(i, k), w = SW.getComponent(i, k); if (cj.has(j)) c += w; if (w > bw) { bw = w; best = j } }
+    cw[i] = c
+    if (c > 0.5) { const y = P.getY(i); yTop = Math.max(yTop, y); yBot = Math.min(yBot, y); cx += P.getX(i); cz += P.getZ(i); nc++ }
+    else if (c < 0.01 && best >= 0 && armJ[best]) { bx += P.getX(i); bz += P.getZ(i); if (nb++ % 2 === 0) arm.push(i) }
+  }
+  let base = null
+  if (sp >= 0 && nc && nb) {
+    const yCut = yTop - (yTop - yBot) * CAPE_GIVE_TOP, ix = g.index.array, tris = [], inT = new Uint8Array(n)
+    for (let f = 0; f < ix.length; f += 3) {
+      const a = ix[f], b = ix[f + 1], c = ix[f + 2]
+      if (cw[a] > 0.5 && cw[b] > 0.5 && cw[c] > 0.5 && Math.max(P.getY(a), P.getY(b), P.getY(c)) > yCut) { tris.push(a, b, c); inT[a] = inT[b] = inT[c] = 1 }
+    }
+    const cape = []; for (let i = 0; i < n; i++) if (inT[i]) cape.push(i)
+    base = { sp, arm, cape, tris, n, back: new THREE.Vector3(cx / nc - bx / nb, 0, cz / nc - bz / nb).transformDirection(mesh.bindMatrix).transformDirection(S.boneInverses[sp]) }
+  }
+  capeArmBases.set(g, base)
+  return base
+}
+function capeArmSet(R) {
+  if (R.capeArm !== undefined) return R.capeArm
+  const mesh = R.lods?.[0], B = capeArmBase(mesh, R.M)
+  if (!B) return R.capeArm = null
+  const n = B.n
+  return R.capeArm = { mesh, arm: B.arm, cape: B.cape, tris: B.tris, back: B.back, sp: mesh.skeleton.bones[B.sp], W: new Float32Array(n * 3), U: new Float32Array(n), V: new Float32Array(n), D: new Float32Array(n), head: new Int32Array(0), fill: new Int32Array(0), top: new Float32Array(0), list: new Int32Array(0) }
+}
+function capeArmSkin(A, list) {
+  const { mesh, W } = A
+  for (const i of list) { mesh.getVertexPosition(i, capeP); capeP.applyMatrix4(mesh.matrixWorld); W[i * 3] = capeP.x; W[i * 3 + 1] = capeP.y; W[i * 3 + 2] = capeP.z }
+}
+function capeArmDepth(A, stop = Infinity) {
+  const { W, U, V, D, tris } = A, cell = 0.06, nt = tris.length
+  A.sp.getWorldQuaternion(rigW)
+  capeY.copy(A.back).applyQuaternion(rigW).normalize(); capeX.set(capeY.z, 0, -capeY.x).normalize(); capeP.crossVectors(capeY, capeX)
+  const lx = capeX.x, lz = capeX.z, ux = capeP.x, uy = capeP.y, uz = capeP.z, bx = capeY.x, by = capeY.y, bz = capeY.z
+  let u0 = Infinity, u1 = -Infinity, v0 = Infinity, v1 = -Infinity
+  for (const i of A.cape) { const x = W[i * 3], y = W[i * 3 + 1], z = W[i * 3 + 2], u = x * lx + z * lz, v = x * ux + y * uy + z * uz; U[i] = u; V[i] = v; D[i] = x * bx + y * by + z * bz
+    if (u < u0) u0 = u; if (u > u1) u1 = u; if (v < v0) v0 = v; if (v > v1) v1 = v }
+  const nu = Math.floor((u1 - u0) / cell) + 1, nv = Math.floor((v1 - v0) / cell) + 1, nCell = nu * nv
+  if (A.head.length < nCell + 1) { A.head = new Int32Array(nCell + 1); A.fill = new Int32Array(nCell); A.top = new Float32Array(nCell) }
+  const head = A.head, fill = A.fill, top = A.top
+  head.fill(0, 0, nCell + 1); top.fill(Infinity, 0, nCell)
+  for (let t = 0; t < nt; t += 3) { const a = tris[t], b = tris[t + 1], c = tris[t + 2], dm = Math.min(D[a], D[b], D[c])
+    const p0 = Math.floor((Math.min(U[a], U[b], U[c]) - u0) / cell), p1 = Math.floor((Math.max(U[a], U[b], U[c]) - u0) / cell), q0 = Math.floor((Math.min(V[a], V[b], V[c]) - v0) / cell), q1 = Math.floor((Math.max(V[a], V[b], V[c]) - v0) / cell)
+    for (let p = p0; p <= p1; p++) for (let q = q0; q <= q1; q++) { const k = p * nv + q; head[k + 1]++; if (dm < top[k]) top[k] = dm } }
+  for (let k = 0; k < nCell; k++) head[k + 1] += head[k]
+  if (A.list.length < head[nCell]) A.list = new Int32Array(head[nCell] * 2)
+  const list = A.list
+  fill.set(head.subarray(0, nCell))
+  for (let t = 0; t < nt; t += 3) { const a = tris[t], b = tris[t + 1], c = tris[t + 2]
+    const p0 = Math.floor((Math.min(U[a], U[b], U[c]) - u0) / cell), p1 = Math.floor((Math.max(U[a], U[b], U[c]) - u0) / cell), q0 = Math.floor((Math.min(V[a], V[b], V[c]) - v0) / cell), q1 = Math.floor((Math.max(V[a], V[b], V[c]) - v0) / cell)
+    for (let p = p0; p <= p1; p++) for (let q = q0; q <= q1; q++) list[fill[p * nv + q]++] = t }
+  let worst = -Infinity
+  for (const i of A.arm) {
+    const x0 = W[i * 3], y0 = W[i * 3 + 1], z0 = W[i * 3 + 2], x = x0 * lx + z0 * lz, y = x0 * ux + y0 * uy + z0 * uz
+    if (x < u0 || x > u1 || y < v0 || y > v1) continue
+    const k = Math.floor((x - u0) / cell) * nv + Math.floor((y - v0) / cell), d = x0 * bx + y0 * by + z0 * bz
+    if (d - top[k] <= worst) continue
+    let outer = -Infinity
+    for (let e = head[k]; e < head[k + 1]; e++) {
+      const t = list[e], a = tris[t], b = tris[t + 1], c = tris[t + 2], den = (V[b] - V[c]) * (U[a] - U[c]) + (U[c] - U[b]) * (V[a] - V[c])
+      if (Math.abs(den) < 1e-12) continue
+      const l0 = ((V[b] - V[c]) * (x - U[c]) + (U[c] - U[b]) * (y - V[c])) / den, l1 = ((V[c] - V[a]) * (x - U[c]) + (U[a] - U[c]) * (y - V[c])) / den, l2 = 1 - l0 - l1
+      if (l0 < 0 || l1 < 0 || l2 < 0) continue
+      const o = l0 * D[a] + l1 * D[b] + l2 * D[c]; if (o > outer) outer = o
+    }
+    if (outer > -Infinity && d - outer > worst) { worst = d - outer; if (worst > stop) return worst }
+  }
+  return worst
+}
+function capeTwistGive(R, dt) {
+  const was = R.capeTwCut || 0, tw = Math.abs((R.capeTw || 0) * (R.capeTwW || 0) * (R.M.capeTwRoot ?? 0.22))
+  let need = 0, posed = false
+  if (tw > CAPE_GIVE_MIN && R.lod < 2 && capeStrikeDrawn(R)) {
+    const A = capeArmSet(R)
+    if (A) {
+      R.inst.updateMatrixWorld(true); capeArmSkin(A, A.arm)
+      const depth = (c, stop) => { posed = true; R.capeTwCut = c; capePose(R, 0); capeArmSkin(A, A.cape); return capeArmDepth(A, stop) }
+      const none = depth(0)
+      if (none > -CAPE_ARM_SKIN) {
+        const best = depth(tw), goal = best <= -CAPE_ARM_SKIN ? -CAPE_ARM_SKIN : best + CAPE_GIVE_NEAR
+        if (best < none) { let lo = 0, hi = tw; for (let q = 0; q < 5; q++) { const m = (lo + hi) / 2; if (depth(m, goal) > goal) lo = m; else hi = m } need = hi }
+      }
+    }
+  }
+  const cut = Math.max(need, was - CAPE_GIVE_EASE * dt)
+  R.capeTwCut = cut > 1e-4 ? cut : 0
+  if (posed || was || R.capeTwCut) capePose(R, 0)
+}
 function capePose(R, from, to = R.cape.length - 1) {
   for (let k = from; k <= to; k++) {
     const b = R.cape[k], X = R.M.capeAx[k]
@@ -48473,8 +48576,8 @@ function capePose(R, from, to = R.cape.length - 1) {
     b.quaternion.copy(R.capeRest[k])
     const twW = R.capeTwW || 0, bkTw = R.capeBkTw || 0
     if (R.capeTw && k < 2) {
-      const twK = !k ? twW * (R.M.capeTwRoot ?? 0.22) : Math.max(twW * 0.18, bkTw * 0.90)
-      if (twK) b.quaternion.premultiply(rigQ.setFromAxisAngle(capeX.set(0, 1, 0).applyQuaternion(capeR), -R.capeTw * twK))
+      const twK = !k ? twW * (R.M.capeTwRoot ?? 0.22) : Math.max(twW * 0.18, bkTw * 0.90), tw = -R.capeTw * twK, cut = !k && R.capeTwCut || 0
+      if (twK) b.quaternion.premultiply(rigQ.setFromAxisAngle(capeX.set(0, 1, 0).applyQuaternion(capeR), cut ? Math.sign(tw) * Math.max(0, Math.abs(tw) - cut) : tw))
     }
     if (k && R.capeStr?.[k]) b.quaternion.premultiply(rigQ.setFromAxisAngle(X.B, R.capeStr[k]))
     b.quaternion.premultiply(rigQ.setFromAxisAngle(capeX.copy(R.capeL[k]).applyQuaternion(capeR), -R.capeT[k]))
@@ -53555,6 +53658,8 @@ const fxBare = m => new THREE.Mesh(new THREE.BufferGeometry().setAttribute('posi
 const fxPools = [...effectSources, effectPool, slashPool, whipPool, ringPool, wordPool, inkOrbPool]
 
 const FX_WAIT_MAX = 32
+// A queued hit drained later than this after a long stall still draws, but its sound is dropped so a backlog doesn't start all at once.
+const FX_SOUND_LATE_MS = 400
 const groupUsed = group => { for (const list of group) if (list.used) return true; return false }
 const spareEffect = (kind, boom) => { for (const m of effectPool) if (!m.visible && m.fxKind === kind && !!m.boomSpare === !!boom) return m }
 const byFxDepth = (a, b) => a.fxDepth - b.fxDepth
@@ -91333,7 +91438,7 @@ function draw(dt, t) {
     if (NET.fxWait.length) {
       let n = 0
       while (n < NET.fxWait.length && NET.fxWait[n].t <= NET.renderT) n++
-      if (n) { for (let i = 0; i < n; i++) { NET.fxWait[i].fx.ft = NET.fxWait[i].t; addTracers(NET.fxWait[i].fx, t); GAME.audio.fx(NET.fxWait[i].fx, 2) }
+      if (n) { for (let i = 0; i < n; i++) { NET.fxWait[i].fx.ft = NET.fxWait[i].t; addTracers(NET.fxWait[i].fx, t); if (NET.renderT - NET.fxWait[i].t <= FX_SOUND_LATE_MS) GAME.audio.fx(NET.fxWait[i].fx, 2) }
                NET.fxWait.splice(0, n) }
     }
     const all = remoteAt(NET.renderT)
