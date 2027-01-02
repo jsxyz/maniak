@@ -64974,7 +64974,6 @@ function ropeSyncDeadSim(cur, who, tSec) {
   if (!Number.isFinite(wx + wy + wz)) return
   const wvx = Number.isFinite(who.vx) ? who.vx : 0, wvy = Number.isFinite(who.vy) ? who.vy : 0, wvz = Number.isFinite(who.vz) ? who.vz : 0
   let shifted = false
-  cur.syncLast = null
   if (cur.simX !== undefined) {
     const dx = wx - cur.simX, dy = wy - cur.simY, dz = wz - cur.simZ, dp = Math.hypot(dx, dy, dz)
     const hPrev = Math.hypot(cur.simVx, cur.simVz), hNow = Math.hypot(wvx, wvz), dvh = Math.hypot(wvx - cur.simVx, wvz - cur.simVz)
@@ -65000,8 +64999,6 @@ function ropeSyncDeadSim(cur, who, tSec) {
         }
       }
       cur.posed = false
-      cur.syncShifts = (cur.syncShifts || 0) + 1
-      cur.syncLast = flung ? 'flung' : 'moved'
       shifted = true
     }
   }
@@ -65015,7 +65012,7 @@ function ropeFlightStepSt(st, tSec, allowSolve = true) {
   if (st.sleep) { ropePerf.sleepers++; return st }
   const dt = clamp(tSec - st.t, 0, 0.06)
   const isDeath = st.how === 'death'
-  if (isDeath && !allowSolve) {
+  if ((isDeath || (st.dead && st.rest)) && !allowSolve) {
     ropeFloorUpdate(st)
     const fl = Math.max(st.groundY || 0, Number.isFinite(st.floorY) ? st.floorY : -Infinity)
     if (st.py[2] <= fl + 0.6) {
@@ -65032,7 +65029,7 @@ function ropeFlightStepSt(st, tSec, allowSolve = true) {
   }
   const lim = st.how === 'drop' ? ROPE_FLIGHT.settleT : ROPE_FLIGHT.T
   if (st.age > lim) st.rest = true
-  if (isDeath && dt > 1e-5) {
+  if ((isDeath || (st.dead && st.rest)) && dt > 1e-5) {
     const vDt = Math.max(st.subDt || dt, 1e-4)
     let maxSpd = 0
     for (let i = 0; i < 11; i++) {
@@ -65349,8 +65346,10 @@ function ropeFlightFrame(T) {
   for (let i = 0; i < fsKeys.length; i++) {
     const key = fsKeys[i], st = ropeFlights.get(key)
     if (!st) continue
-    if (st.how === 'death' && cam && Math.hypot(st.px[2] - cam.x, st.pz[2] - cam.z) > ROPE_DEATH_PERF.cullDist + 8) {
-      const agId = +key.slice(2), dr = slDeathOf(agId, tSl)
+    const agId = +key.slice(2)
+    if (st.how !== 'death' && !st.dead && slDeathOf(agId, tSl)) st.dead = true
+    if ((st.how === 'death' || (st.dead && st.sleep)) && cam && Math.hypot(st.px[2] - cam.x, st.pz[2] - cam.z) > ROPE_DEATH_PERF.cullDist + 8) {
+      const dr = slDeathOf(agId, tSl)
       if (dr) {
         if (!isHost) { dr.x1 = st.px[2]; dr.z1 = st.pz[2] }
         dr.ragDone = true
@@ -65361,7 +65360,7 @@ function ropeFlightFrame(T) {
       ropePerf.culled++
       continue
     }
-    ropeFlightStep(key, tSec, st.how !== 'death' || ropePerf.activeSolves < ROPE_DEATH_PERF.activeCap)
+    ropeFlightStep(key, tSec, (st.how !== 'death' && !(st.dead && st.rest)) || ropePerf.activeSolves < ROPE_DEATH_PERF.activeCap)
   }
   const flyingBy = new Set()
   for (const [key, live] of ropeFlights) {
@@ -65370,7 +65369,7 @@ function ropeFlightFrame(T) {
     let v = ropeStreetRigs.get(live.by)
     const ag = partsAgent(agId)
     if (!ag) {
-      if (live.how === 'death') { const dr = slDeathOf(agId, tSl); if (dr) dr.ragDone = true }
+      if (live.how === 'death' || live.dead) { const dr = slDeathOf(agId, tSl); if (dr) dr.ragDone = true }
       ropeFlights.delete(key)
       if (v && v.agId === agId) { ropeStreetDispose(v); ropeStreetRigs.delete(live.by) }
       continue
@@ -65387,7 +65386,7 @@ function ropeFlightFrame(T) {
     if (live.rest) {
       const rec = ropeStreetRec(agId)
       if (rec) { rec.x1 = live.px[2]; rec.z1 = live.pz[2]; rec.x0 = rec.x1; rec.z0 = rec.z1 }
-      if (live.how === 'death' && !live.wroteBack) {
+      if ((live.how === 'death' || live.dead) && !live.wroteBack) {
         if (!isHost) {
           const dr = slDeathOf(agId, tSl)
           if (dr) { dr.x1 = live.px[2]; dr.z1 = live.pz[2] }
@@ -72432,7 +72431,7 @@ function ropeDeathEvictFar(newDist) {
   const cam = camera?.position || null
   let bestKey = null, bestSt = null, bestD = newDist
   for (const [k, st] of ropeFlights) {
-    if (!k.startsWith('fs') || st.how !== 'death' || !st.sleep) continue
+    if (!k.startsWith('fs') || (st.how !== 'death' && !st.dead) || !st.sleep) continue
     const d = cam ? Math.hypot(st.px[2] - cam.x, st.pz[2] - cam.z) : 0
     if (d > bestD) { bestD = d; bestKey = k; bestSt = st }
   }
@@ -72464,7 +72463,7 @@ function ropeDeathEnsure(ag, r, tMs, pose) {
   if (cam && dist > ROPE_DEATH_PERF.cullDist) return null
   let streetClones = 0, activeDeaths = 0
   for (const [k, st] of ropeFlights) {
-    if (st.how !== 'death') continue
+    if (st.how !== 'death' && !st.dead) continue
     if (!st.sleep) activeDeaths++
     if (k.startsWith('fs')) streetClones++
   }
